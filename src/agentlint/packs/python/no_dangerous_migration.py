@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import ast
 import re
+from collections.abc import Iterator
 
+from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 
 _WRITE_TOOLS = {"Write", "Edit"}
@@ -19,7 +21,6 @@ _WRITE_TOOLS = {"Write", "Edit"}
 _DEFAULT_MIGRATION_MARKERS = {"migration", "alembic", "versions"}
 
 _DROP_TABLE_RE = re.compile(r"\bop\.drop_table\s*\(")
-_CREATE_TABLE_RE = re.compile(r"\bop\.create_table\s*\(")
 _DROP_COLUMN_RE = re.compile(r"\bop\.drop_column\s*\(")
 _ALTER_NULLABLE_RE = re.compile(r"\bop\.alter_column\s*\([^)]*nullable\s*=\s*False", re.DOTALL)
 _DATETIME_NO_TZ_RE = re.compile(r"\bsa\.DateTime\b(?![^)]*timezone\s*=\s*True)")
@@ -31,58 +32,115 @@ def _is_migration_file(file_path: str, migration_paths: list[str]) -> bool:
     return any(marker in lower for marker in markers)
 
 
-def _extract_function_source(content: str, name: str) -> str | None:
-    """Return the source segment of a top-level function with ``name``.
+_WARNINGS = {
+    "drop_table": (
+        "op.drop_table() in upgrade() without a matching op.create_table() in downgrade()",
+        "Check that the downgrade recreates the same table and schema.",
+    ),
+    "drop_column": (
+        "op.drop_column() in upgrade() is destructive and hard to reverse",
+        "Consider a two-step migration. Deprecate the column before dropping it.",
+    ),
+    "alter_column": (
+        "op.alter_column() with nullable=False may fail on existing NULLs",
+        "Add a data migration to fill NULLs before setting nullable=False.",
+    ),
+    "datetime": (
+        "sa.DateTime without timezone=True",
+        "Use sa.DateTime(timezone=True) to store timezone-aware datetimes.",
+    ),
+}
 
-    Uses ``ast`` so comments, string literals and indented defs nested
-    inside other constructs can't fool the matcher. Returns ``None`` when
-    the function is not found OR the file fails to parse — in that case
-    the caller should fall back to whole-file scanning so a malformed
-    migration still gets best-effort checks rather than crashing.
-    """
-    try:
-        tree = ast.parse(content)
-    except SyntaxError:
-        return None
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
-            segment = ast.get_source_segment(content, node)
-            return segment if segment is not None else ""
+
+def _fallback_findings(content: str) -> Iterator[tuple[int, str]]:
+    """Preserve whole-file checks for broken migrations and incomplete edits."""
+    for name, pattern in (
+        ("drop_table", _DROP_TABLE_RE),
+        ("drop_column", _DROP_COLUMN_RE),
+        ("alter_column", _ALTER_NULLABLE_RE),
+        ("datetime", _DATETIME_NO_TZ_RE),
+    ):
+        for match in pattern.finditer(content):
+            yield content.count("\n", 0, match.start()) + 1, name
+
+
+def _member(node: ast.AST, owner: str) -> str | None:
+    match node:
+        case ast.Attribute(value=ast.Name(id=name) | ast.Attribute(attr=name), attr=attr) if (
+            name == owner
+        ):
+            return attr
     return None
 
 
-def _function_line_range(content: str, name: str) -> tuple[int, int] | None:
-    """Return (start_line, end_line) inclusive of a top-level function.
+def _has_flag(call: ast.Call, name: str, value: bool) -> bool:
+    return any(
+        kw.arg == name and isinstance(kw.value, ast.Constant) and kw.value.value is value
+        for kw in call.keywords
+    )
 
-    Both line numbers are 1-based to match the line counting we use when
-    reporting violations. Returns ``None`` when parsing fails or the
-    function is missing — callers should treat that as "unknown scope"
-    and fall back to permissive behaviour.
-    """
-    try:
-        tree = ast.parse(content)
-    except SyntaxError:
+
+def _table_key(call: ast.Call) -> tuple[str, str | None] | None:
+    """Only literal identifiers establish that the rollback recreates this table."""
+    kwargs = {kw.arg: kw.value for kw in call.keywords}
+    name = call.args[0] if call.args else kwargs.get("table_name")
+    schema = kwargs.get("schema")
+    if None in kwargs or not isinstance(name, ast.Constant) or not isinstance(name.value, str):
         return None
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
-            end = getattr(node, "end_lineno", None) or node.lineno
-            return node.lineno, end
+    if schema is None or isinstance(schema, ast.Constant) and schema.value is None:
+        return name.value, None
+    if isinstance(schema, ast.Constant) and isinstance(schema.value, str):
+        return name.value, schema.value
     return None
 
 
-def _is_line_in_function(content: str, char_offset: int, name: str) -> bool:
-    """Return True when the character offset falls within a function's body.
+def _migration_findings(tree: ast.Module) -> Iterator[tuple[int, str]]:
+    functions = {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    upgrade: ast.AST | None = functions.get("upgrade")
+    downgrade = functions.get("downgrade")
+    restored = set()
+    if downgrade:
+        for stmt in downgrade.body:
+            if isinstance(stmt, (ast.Raise, ast.Return)):
+                break
+            if not isinstance(stmt, (ast.Expr, ast.Assign, ast.AnnAssign)):
+                continue
+            call = stmt.value
+            if (
+                isinstance(call, ast.Call)
+                and _member(call.func, "op") == "create_table"
+                and (key := _table_key(call))
+            ):
+                restored.add(key)
+    elif not upgrade:
+        # Standalone operations and snippets have no Alembic function wrappers.
+        upgrade = tree
 
-    When we can't determine the function range (parse error / function
-    missing), assume True — that preserves the historical "whole-file"
-    behaviour so malformed migrations still get checked.
-    """
-    rng = _function_line_range(content, name)
-    if rng is None:
-        return True
-    line_num = content[:char_offset].count("\n") + 1
-    start, end = rng
-    return start <= line_num <= end
+    if upgrade:
+        for node in ast.walk(upgrade):
+            if not isinstance(node, ast.Call):
+                continue
+            name = _member(node.func, "op")
+            if (
+                name == "drop_column"
+                or (name == "drop_table" and _table_key(node) not in restored)
+                or (name == "alter_column" and _has_flag(node, "nullable", False))
+            ):
+                yield node.lineno, name
+
+    # Schema types may appear anywhere, including as an uncalled sa.DateTime.
+    aware = {
+        node.func
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and _has_flag(node, "timezone", True)
+    }
+    for node in ast.walk(tree):
+        if _member(node, "sa") == "DateTime" and node not in aware:
+            yield node.lineno, "datetime"
 
 
 class NoDangerousMigration(Rule):
@@ -102,97 +160,35 @@ class NoDangerousMigration(Rule):
         if not file_path or not file_path.endswith(".py"):
             return []
 
-        migration_paths = context.config.get("migration_paths", [])
-        if not _is_migration_file(file_path, migration_paths):
+        migration_paths = get_rule_setting(context.config, self.id, "migration_paths", [])
+        if not _is_migration_file(context.relative_file_path or file_path, migration_paths):
             return []
 
-        content = context.tool_input.get("content", "")
+        content = (
+            context.file_content
+            if context.file_content is not None
+            else context.tool_input.get("content", "")
+        )
         if not content:
             return []
 
-        require_timezone = context.config.get("require_timezone", True)
+        require_timezone = get_rule_setting(context.config, self.id, "require_timezone", True)
         violations: list[Violation] = []
 
-        # Scope-aware extraction. If parsing fails or functions aren't found,
-        # the upgrade/downgrade sources fall back to the whole file, preserving
-        # legacy whole-file behaviour for malformed migrations.
-        upgrade_src = _extract_function_source(content, "upgrade")
-        downgrade_src = _extract_function_source(content, "downgrade")
-        if upgrade_src is None and downgrade_src is None:
-            upgrade_src = content
-            downgrade_src = ""
-        else:
-            upgrade_src = upgrade_src or ""
-            downgrade_src = downgrade_src or ""
-
-        # drop_table in upgrade is irreversible unless downgrade re-creates the table.
-        # drop_table in downgrade is the expected inverse of an upgrade create_table —
-        # it's not a forward-direction destructive op, so we don't fire on it.
-        if _DROP_TABLE_RE.search(upgrade_src) and not _CREATE_TABLE_RE.search(downgrade_src):
-            for match in _DROP_TABLE_RE.finditer(content):
-                line_num = content[: match.start()].count("\n") + 1
-                # Only flag occurrences that fall within the upgrade body.
-                # We re-scan content to keep accurate line numbers.
-                if _is_line_in_function(content, match.start(), "upgrade"):
-                    violations.append(
-                        Violation(
-                            rule_id=self.id,
-                            message="op.drop_table() in upgrade() without op.create_table() in downgrade()",
-                            severity=self.severity,
-                            file_path=file_path,
-                            line=line_num,
-                            suggestion="Add a create_table in the downgrade() to make migration reversible.",
-                        )
-                    )
-
-        # drop_column — only flag when it sits in upgrade(). drop_column in
-        # downgrade() is the expected inverse of an upgrade add_column and
-        # tests need it for state-reset workflows.
-        for match in _DROP_COLUMN_RE.finditer(content):
-            if not _is_line_in_function(content, match.start(), "upgrade"):
+        tree = context.analysis.python_tree(content, self.id, file_path, status="partial")
+        findings = _migration_findings(tree) if tree is not None else _fallback_findings(content)
+        for line, kind in sorted(findings):
+            if kind == "datetime" and not require_timezone:
                 continue
-            line_num = content[: match.start()].count("\n") + 1
+            message, suggestion = _WARNINGS[kind]
             violations.append(
                 Violation(
                     rule_id=self.id,
-                    message="op.drop_column() in upgrade() is destructive and hard to reverse",
+                    message=message,
                     severity=self.severity,
                     file_path=file_path,
-                    line=line_num,
-                    suggestion="Consider a two-step migration: deprecate then drop.",
+                    line=line,
+                    suggestion=suggestion,
                 )
             )
-
-        # alter_column with nullable=False — only enforce in upgrade().
-        for match in _ALTER_NULLABLE_RE.finditer(content):
-            if not _is_line_in_function(content, match.start(), "upgrade"):
-                continue
-            line_num = content[: match.start()].count("\n") + 1
-            violations.append(
-                Violation(
-                    rule_id=self.id,
-                    message="op.alter_column() with nullable=False may fail on existing NULLs",
-                    severity=self.severity,
-                    file_path=file_path,
-                    line=line_num,
-                    suggestion="Add a data migration to fill NULLs before setting nullable=False.",
-                )
-            )
-
-        # DateTime without timezone — file-wide check (it's a schema concern,
-        # not a direction concern).
-        if require_timezone:
-            for match in _DATETIME_NO_TZ_RE.finditer(content):
-                line_num = content[: match.start()].count("\n") + 1
-                violations.append(
-                    Violation(
-                        rule_id=self.id,
-                        message="sa.DateTime without timezone=True",
-                        severity=self.severity,
-                        file_path=file_path,
-                        line=line_num,
-                        suggestion="Use sa.DateTime(timezone=True) to store timezone-aware datetimes.",
-                    )
-                )
-
         return violations

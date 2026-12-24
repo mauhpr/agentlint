@@ -19,6 +19,93 @@ def _ctx(tool_name: str, tool_input: dict, config: dict | None = None) -> RuleCo
 class TestNoUnnecessaryAsync:
     rule = NoUnnecessaryAsync()
 
+    def check_source(self, content, **settings):
+        ctx = _ctx(
+            "Write", {"file_path": "api/service.py", "content": content}, {self.rule.id: settings}
+        )
+        return self.rule.evaluate(ctx)
+
+    def test_tracks_def_line_and_own_scope_only(self):
+        source = '''
+
+async def outer(
+    value: int,
+) -> int:
+    """Don't await here."""
+    async def inner():
+        await worker()
+    return value
+
+async def comment():  # await worker()
+    return 0
+async def string(): return "await"
+async def good():
+    async def nested(): return "data"
+    await worker()
+'''
+        findings = self.check_source(source)
+        assert [v.line for v in findings] == [3, 11, 13, 15]
+        for v, name in zip(findings, ["outer", "comment", "string", "nested"], strict=True):
+            assert name in v.message
+
+    def test_multiline_methods_async_operations_and_protocol_stubs(self):
+        assert (
+            self.check_source('''
+class Port(Protocol):
+    async def send(self, payload: Payload) -> str: ...
+    async def listen(self):
+        """Wait for the next event."""
+        raise NotImplementedError("interface")
+    @typing.overload
+    async def sign(self): return "abstract"
+
+class Service:
+    async def send(
+        self, payload: Payload,
+    ):
+        return await self.queue(payload)
+    async def close(self):
+        async with self.lock:
+            self.closed = True
+    async def process(self):
+        async for item in self:
+            process(item)
+    async def collect(self):
+        return [row async for row in self]
+    async def events(self):
+        yield self.first
+''')
+            == []
+        )
+
+    def test_fastapi_callbacks_and_per_rule_opt_out(self):
+        source = """
+from fastapi import APIRouter, Depends as Inject
+endpoints = APIRouter()
+@endpoints.get(
+    "/status",
+)
+async def status(): return "ok"
+@app.exception_handler(ValueError)
+async def on_error(request, exc): return response()
+async def actor(user: Annotated[User, Inject(current_user)]): return user
+async def owner(user=Depends(actor)): return user
+async def unrelated(user=ordinary(actor)): return user
+@cache.get("key")
+async def cached(): return cached_value
+"""
+        assert [v.line for v in self.check_source(source)] == [12, 14]
+        assert len(self.check_source(source, ignore_fastapi_routes=False)) == 6
+        assert len(self.check_source(source, ignore_decorators=["get"])) == 1
+
+    def test_post_edit_uses_actual_file_and_project_relative_test_path(self):
+        ctx = _ctx("Edit", {"file_path": "/tmp/test-work/app.py", "new_string": "return 2"})
+        ctx.project_dir = "/tmp/test-work"
+        ctx.file_content = "\nasync def changed(): return 2"
+        assert self.rule.evaluate(ctx)[0].line == 2
+        ctx.tool_input["file_path"] = "/tmp/test-work/tests/helpers.py"
+        assert self.rule.evaluate(ctx) == []
+
     def test_detects_async_without_await(self):
         ctx = _ctx(
             "Write",
@@ -31,6 +118,49 @@ class TestNoUnnecessaryAsync:
         assert len(violations) == 1
         assert violations[0].severity == Severity.INFO
         assert "fetch_data" in violations[0].message
+
+    def test_nested_definition_expressions_run_in_the_outer_scope(self):
+        source = """
+async def outer():
+    async def nested(value=await ready()): return value
+    return nested
+async def wrapper():
+    class Nested:
+        async def method(self): await ready()
+    return Nested
+async def with_lambda():
+    callback = lambda: "await"
+    return callback
+"""
+        assert [v.line for v in self.check_source(source)] == [3, 5, 9]
+
+    def test_stubs_and_decorators_are_syntax_aware(self):
+        source = '''
+async def documented():
+    """Protocol declaration."""
+@custom
+async def fail():
+    raise ValueError()
+@decorators[0]
+async def separate():
+    return "await"
+async def dependency_named_in_body():
+    return Depends(call)
+'''
+        assert [v.line for v in self.check_source(source)] == [5, 8, 10]
+        assert not self.check_source("")
+
+    def test_nested_declarations_inside_handlers_and_match_arms(self):
+        source = """
+try:
+    configure()
+except ImportError:
+    async def fallback(): return 1
+match backend:
+    case "local":
+        async def fetch(): return 2
+"""
+        assert [v.line for v in self.check_source(source)] == [5, 8]
 
     def test_allows_async_with_await(self):
         ctx = _ctx(

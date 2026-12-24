@@ -1,0 +1,54 @@
+"""File-local Python parsing and source-free diagnostics for incomplete checks."""
+
+from __future__ import annotations
+
+import ast
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True)
+class AnalysisDiagnostic:
+    rule_id: str
+    file_path: str
+    snapshot: str
+    status: str
+    reason: str
+    line: int | None = None
+
+    def describe(self) -> str:
+        location = f"{self.file_path}:{self.line}" if self.line else self.file_path
+        return f"{location}  [{self.rule_id}] {self.status} ({self.snapshot}, {self.reason})"
+
+
+@dataclass
+class FileAnalysis:
+    """Share one parse per source within an edit, never across projects or scans."""
+
+    snapshot: str = "after"
+    diagnostics: list[AnalysisDiagnostic] = field(default_factory=list)
+    _trees: dict[str, ast.Module | tuple[str, int | None]] = field(default_factory=dict, repr=False)
+
+    def python_tree(
+        self,
+        source: str,
+        rule_id: str,
+        file_path: str,
+        *,
+        snapshot: str | None = None,
+        status: str = "skipped",
+    ) -> ast.Module | None:
+        if source not in self._trees:
+            try:
+                self._trees[source] = ast.parse(source)
+            except (SyntaxError, ValueError, RecursionError) as exc:
+                # A SyntaxError's message and traceback can contain private source.
+                self._trees[source] = (type(exc).__name__, getattr(exc, "lineno", None))
+        parsed = self._trees[source]
+        if isinstance(parsed, ast.Module):
+            return parsed
+        diagnostic = AnalysisDiagnostic(
+            rule_id, file_path, snapshot or self.snapshot, status, *parsed
+        )
+        if diagnostic not in self.diagnostics:
+            self.diagnostics.append(diagnostic)
+        return None

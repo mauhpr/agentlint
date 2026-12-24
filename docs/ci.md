@@ -12,6 +12,7 @@ From the repository root:
 agentlint ci                              # staged, unstaged and untracked changes
 agentlint ci --staged                     # HEAD to index, including a partial stage
 agentlint ci --diff origin/main...HEAD    # a pull request's changes
+agentlint ci --staged --show-existing     # include unchanged findings in the text report
 agentlint ci --format json
 ```
 
@@ -33,10 +34,50 @@ CI passes original and resulting file content to the rules. Git supplies actual
 additions and removals, even when the total length stays the same. Modified files
 use Edit and new paths use Write. Identical findings across phases appear once.
 
-JSON reports `files_changed`, `files_evaluated`, `files_binary`, `files_deleted`,
+JSON reports `files_changed`, `files_evaluated`, `files_incomplete`, `files_binary`, `files_deleted`,
 `files_unreadable`, `lines_added` and `lines_removed`. The compatibility field
 `files_scanned` equals `files_evaluated`. Non-regular entries such as symlinks
-are counted as unreadable. Line totals include text deletions.
+are counted as unreadable. An evaluated file with one or more incomplete checks
+also counts once toward `files_incomplete`. Line totals include text deletions.
+
+### New and existing findings
+
+CI checks complete changed files and lists new findings first. It compares
+stateless Python, frontend, React and SEO checks against the original file
+using the active policy. An async function counts as unchanged when its
+enclosing scope and syntax tree match, even after reformatting or a line shift.
+Other comparable rules match messages and the source line when available.
+Each previous finding can match only once.
+
+The text report collapses unchanged advisory findings. Use `--show-existing`
+to expand them. **Every error stays visible and fails CI**, including an
+existing warning promoted to an error under strict policy.
+
+JSON retains every finding in `violations`. Each has a `status` of `new`,
+`existing` or `current`. The matching totals are `new_findings`,
+`existing_findings` and `current_findings`. A current finding has no reliable
+baseline comparison. For example, CI keeps migration warnings visible and
+does not replay external commands, session checks or custom policies.
+
+### Incomplete analysis
+
+AgentLint uses the Python interpreter running the engine to parse Python
+files. A project environment can use a different interpreter from a globally
+installed hook. For a project using Python 3.14 syntax, run both commands
+with Python 3.14. These examples use uv to select the interpreter explicitly.
+
+```bash
+uvx --python 3.14 --from agentlint==2.14.0 agentlint ci --staged
+uvx --python 3.14 --from agentlint==2.14.0 agentlint ci --diff origin/main...HEAD
+```
+
+If a rule cannot parse a file, CI identifies the rule, path, snapshot, error
+type and line when available. JSON includes `python_version` and
+`analysis_diagnostics`. A `skipped` check could not evaluate that snapshot.
+A `partial` check still ran a fallback, such as scanning an entire migration.
+A skipped comparison cannot prove that a guard was removed. These diagnostics
+are advisory and separate from violations. Jobs that require complete analysis
+can also check that `analysis_diagnostics` is empty.
 
 ### External commands
 
@@ -78,7 +119,7 @@ stay in the checkout. For a whole-project check that must see a specific
 revision, run in a clean checkout of that revision. AgentLint reports the input
 it supplies and cannot trace the files a program actually opens.
 
-CI prints the active engine and policy layers. JSON includes `engine_version`,
+CI prints the active engine and policy layers. JSON includes `engine_version`, `python_version`,
 `policy_sources`, `snapshot`, `diff` and `external_checks`. Each check lists
 its name, file (or null for project scope), input and status. A checkout
 mismatch adds a diagnostic and disables `diff_only` filtering for that result.
@@ -108,8 +149,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - run: pip install agentlint==2.13.0
-      - run: agentlint ci --diff origin/${{ github.base_ref }}...HEAD
+      - run: python -m pip install agentlint==2.14.0
+      - run: python -m agentlint ci --diff origin/${{ github.base_ref }}...HEAD
 ```
 
 `fetch-depth: 0` makes the base branch history available for the diff.

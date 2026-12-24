@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import re
 
+from agentlint.core.analysis import FileAnalysis
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 
 _FILE_TOOLS = {"Write", "Edit"}
@@ -61,13 +62,14 @@ def _is_js_ts_file(path: str) -> bool:
     return any(path.endswith(ext) for ext in (".js", ".jsx", ".ts", ".tsx"))
 
 
-def _find_unused(file_path: str, content: str) -> list[str]:
-    """Find unused import names in file content. Returns list of unused names."""
+def _find_unused(
+    file_path: str, content: str, analysis: FileAnalysis | None = None
+) -> list[str] | None:
+    """Return unused names, or None if the file could not be analyzed."""
     if _is_python_file(file_path):
-        try:
-            tree = ast.parse(content)
-        except (SyntaxError, ValueError, RecursionError):
-            return []
+        tree = (analysis or FileAnalysis()).python_tree(content, NoDeadImports.id, file_path)
+        if tree is None:
+            return None
         names = _python_import_names(tree)
         used = {
             node.id
@@ -136,7 +138,9 @@ class NoDeadImports(Rule):
         if basename in ignore_files:
             return []
 
-        unused = _find_unused(file_path, content)
+        unused = _find_unused(file_path, content, context.analysis)
+        if unused is None:
+            return []
 
         # Grace period: defer first detection, fire on second consecutive
         if grace and context.session_state is not None:

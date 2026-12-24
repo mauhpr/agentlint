@@ -101,11 +101,17 @@ automatically.
 
 ## Verification and file writes
 
+`agentlint status`, `agentlint evidence` and `agentlint ci` report the running
+engine's Python version. When parsing fails, hook messages name the affected
+file and check. CI also identifies which Git snapshot failed. Compare the
+reported versions and [select a compatible interpreter](ci.md#incomplete-analysis)
+before treating an empty result as evidence that a check passed.
+
 `max-file-size` previews Write content and deterministic Edit replacements
 before the tool runs, keeping the post-tool check for results it could not
 preview. It remains a warning in standard mode; strict mode turns it into a
 pre-tool error. Existing oversized files remain exempt from threshold-crossing
-warnings, and valid JSON data remains exempt by default.
+warnings. Valid JSON data and recognized test filenames are exempt by default.
 
 Requirements installs such as `uv pip install --python .docs-venv/bin/python -r
 requirements-docs.txt` are recognized even when options appear before `-r` or

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import platform
 import subprocess
 import sys
 
@@ -265,6 +266,103 @@ class TestCiEndToEnd:
 
 
 class TestGitSnapshots(GitRepo):
+    def test_incomplete_python_analysis_visible_without_false_removal(self, tmp_path):
+        self._run_ci(
+            tmp_path,
+            files={"service.py": "try:\n    call()\nexcept ValueError:\n    recover()\n"},
+            config="packs: [python, quality]\n",
+        )
+        (tmp_path / "service.py").write_text("def incomplete(private_marker\n")
+        self.git(tmp_path, "add", "service.py")
+        (tmp_path / "service.py").write_text("pass\n")
+        data = self.scan(tmp_path, "--staged")
+        assert data["python_version"] == platform.python_version()
+        assert data["files_evaluated"] == data["files_incomplete"] == 1
+        (warning,) = data["violations"]
+        assert warning["rule_id"] == "no-error-handling-removal"
+        assert warning["status"] == "current"
+        assert "Could not verify" in warning["message"] and "removed" not in warning["message"]
+        issues = data["analysis_diagnostics"]
+        assert {d["rule_id"] for d in issues} == {
+            "no-error-handling-removal",
+            "no-dead-imports",
+            "no-unnecessary-async",
+        }
+        assert len(issues) == 3
+        for issue in issues:
+            assert issue["file_path"].endswith("service.py") and issue["line"] == 1
+            assert issue["snapshot"] == "after" and issue["status"] == "skipped"
+            assert issue["reason"] == "SyntaxError"
+        result = CliRunner().invoke(main, ["ci", "--staged", "--project-dir", str(tmp_path)])
+        assert result.exit_code == 0
+        assert f"Python {platform.python_version()}" in result.output
+        assert "service.py:1" in result.output and "skipped" in result.output
+        assert "Clean" not in result.output
+        assert "private_marker" not in result.output + json.dumps(data)
+
+    def test_python_314_exception_syntax_in_base(self, tmp_path):
+        self._run_ci(
+            tmp_path,
+            files={"service.py": "try:\n    f()\nexcept ValueError, TypeError:\n    recover()\n"},
+            config="packs: [python, quality]\n",
+        )
+        (tmp_path / "service.py").write_text("f()\n")
+        result = self.scan(tmp_path)
+        if sys.version_info >= (3, 14):
+            assert result["analysis_diagnostics"] == []
+            assert [v["rule_id"] for v in result["violations"]] == ["no-error-handling-removal"]
+            assert result["violations"][0]["line"] == 3
+        else:
+            assert not result["violations"]
+            (issue,) = result["analysis_diagnostics"]
+            assert issue["snapshot"] == "before"
+            assert issue["rule_id"] == "no-error-handling-removal"
+
+    def test_malformed_migration_preserves_fallback(self, tmp_path):
+        self._run_ci(tmp_path, config="packs: [python, quality]\n")
+        (tmp_path / "migration.py").write_text("op.drop_table('items')\nif (\n")
+        data = self.scan(tmp_path)
+        assert [v["rule_id"] for v in data["violations"]] == ["no-dangerous-migration"]
+        assert {(d["rule_id"], d["status"]) for d in data["analysis_diagnostics"]} == {
+            ("no-dangerous-migration", "partial"),
+            ("no-unnecessary-async", "skipped"),
+            ("no-dead-imports", "skipped"),
+        }
+
+    def test_existing_structural_findings_are_collapsed_but_retained(self, tmp_path):
+        self._run_ci(
+            tmp_path,
+            config="packs: [python]\n",
+            files={
+                "app.py": "from api import *\nasync def old(): return 1\nasync def changed(): return 2\n"
+            },
+        )
+        (tmp_path / "app.py").write_text(
+            "# shifted\nfrom api import *\nasync def old():\n    return 1  # same\n"
+            "async def changed(): return 3\nasync def fresh(): return 4\n"
+        )
+        self.git(tmp_path, "add", ".")
+        self.git(tmp_path, "commit", "-m", "change")
+        (tmp_path / "app.py").write_text("this working copy is invalid\n")
+        args = ["--diff", "HEAD~1...HEAD"]
+        data = self.scan(tmp_path, *args)
+        assert [(v["status"], v["line"]) for v in data["violations"]] == [
+            ("new", 5),
+            ("new", 6),
+            ("existing", 2),
+            ("existing", 3),
+        ]
+        assert data["new_findings"] == data["existing_findings"] == 2
+        assert not data["analysis_diagnostics"]
+        cmd = ["ci", "--project-dir", str(tmp_path), *args]
+        brief = CliRunner().invoke(main, cmd)
+        assert "line 5" in brief.output and "fresh()" in brief.output
+        assert "old()" not in brief.output and "--show-existing" in brief.output
+        full = CliRunner().invoke(main, [*cmd, "--show-existing"])
+        assert full.exit_code == 0
+        assert full.output.index("fresh()") < full.output.index("old()")
+        assert "app.py:3" in full.output
+
     def test_partial_stage_and_real_crossing(self, tmp_path):
         self._run_ci(
             tmp_path,

@@ -29,6 +29,7 @@ class ReactEmptyState(Rule):
     severity = Severity.INFO
     events = [HookEvent.PRE_TOOL_USE]
     pack = "react"
+    compare_snapshots = True
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
         if context.tool_name not in _WRITE_TOOLS:

@@ -7,8 +7,10 @@ import os
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatch
 
+from agentlint.ci_changes import classify_findings
 from agentlint.circuit_breaker import apply_circuit_breaker
 from agentlint.config import AgentLintConfig, get_rule_setting
+from agentlint.core.analysis import AnalysisDiagnostic
 from agentlint.exceptions import applies as exception_applies
 from agentlint.exceptions import audit_use
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
@@ -82,6 +84,7 @@ class EvaluationResult:
     violations: list[Violation] = field(default_factory=list)
     rules_evaluated: int = 0
     rule_ids_evaluated: list[str] = field(default_factory=list)
+    analysis_diagnostics: list[AnalysisDiagnostic] = field(default_factory=list)
 
     @property
     def is_blocking(self) -> bool:
@@ -98,6 +101,7 @@ class Engine:
     def evaluate(self, context: RuleContext) -> EvaluationResult:
         """Evaluate all applicable rules against the context."""
         result = EvaluationResult()
+        diagnostic_start = len(context.analysis.diagnostics)
         required = set(self.config.required_rules)
         mutation_context = context
         operations: list[Operation] | None = None
@@ -246,8 +250,14 @@ class Engine:
                     )
                 else:
                     violations = rule.evaluate(checked)
-            except Exception:
+            except Exception as exc:
                 logger.exception("Rule %s raised an exception", rule.id)
+                if context.file_path:
+                    context.analysis.diagnostics.append(
+                        AnalysisDiagnostic(
+                            rule.id, context.file_path, "after", "skipped", type(exc).__name__
+                        )
+                    )
                 if rule.id in required:
                     result.violations.append(
                         Violation(
@@ -257,6 +267,14 @@ class Engine:
                         )
                     )
                 continue
+
+            if (
+                context.ci_scan is not None
+                and rule.id not in required
+                and not getattr(rule, "locked", False)
+                and type(rule).__module__.startswith("agentlint.packs.")
+            ):
+                classify_findings(rule, checked, violations)
 
             for v in violations:
                 if not getattr(rule, "locked", False) and rule.id not in required:
@@ -363,6 +381,7 @@ class Engine:
                     if v.rule_id not in newly_suppressed or v.severity == Severity.ERROR
                 ]
 
+        result.analysis_diagnostics = context.analysis.diagnostics[diagnostic_start:]
         return result
 
     @staticmethod

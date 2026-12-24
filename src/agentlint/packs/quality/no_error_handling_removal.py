@@ -19,24 +19,15 @@ _JS_ERROR_BOUNDARY_RE = re.compile(r"<ErrorBoundary\b", re.MULTILINE)
 _TEST_PATTERNS = re.compile(r"test[_/]|spec[_/]|_test\.|\.test\.|\.spec\.", re.IGNORECASE)
 
 
-def _count_error_handling(content: str, file_path: str) -> int:
-    """Count error handling patterns in content."""
-    count = 0
-    if file_path.endswith(".py"):
-        return len(_python_guards(content))
-    else:
-        count += len(_JS_TRY_RE.findall(content))
-        count += len(_JS_CATCH_RE.findall(content))
-        count += len(_JS_ERROR_BOUNDARY_RE.findall(content))
-    return count
+def _js_guard(content: str) -> re.Match | None:
+    for pattern in (_JS_TRY_RE, _JS_CATCH_RE, _JS_ERROR_BOUNDARY_RE):
+        if match := pattern.search(content):
+            return match
+    return None
 
 
-def _python_guards(content: str) -> list[ast.AST]:
+def _python_guards(tree: ast.Module) -> list[ast.AST]:
     """Only executable handlers and None guards, never comments or strings."""
-    try:
-        tree = ast.parse(content)
-    except (SyntaxError, ValueError, RecursionError):
-        return []
     return [
         node
         for node in ast.walk(tree)
@@ -70,7 +61,7 @@ def _bindings(tree: ast.AST) -> Counter:
     return Counter(names)
 
 
-def _verified_relocation(context: RuleContext, before: str, after: str) -> bool:
+def _verified_relocation(context: RuleContext, old: ast.Module, new: ast.Module) -> bool:
     """Recognize a direct extraction only from the same inspected patch.
 
     Require the same guard AST, direct invocation in the original scope, exact
@@ -78,7 +69,6 @@ def _verified_relocation(context: RuleContext, before: str, after: str) -> bool:
     not evidence that handling survived.
     """
     try:
-        old, new = ast.parse(before), ast.parse(after)
         new_bindings = _bindings(new)
         root = Path(context.project_dir).resolve()
         current = (root / (context.file_path or "")).resolve()
@@ -101,7 +91,16 @@ def _verified_relocation(context: RuleContext, before: str, after: str) -> bool:
             ]
             if len(targets) != 1:
                 continue
-            module = ast.parse(inspected[targets[0]])
+            path = targets[0]
+            module = context.analysis.python_tree(
+                inspected[path],
+                NoErrorHandlingRemoval.id,
+                str(path),
+                snapshot="related",
+                status="partial",
+            )
+            if module is None:
+                return False
             module_bindings = _bindings(module)
             for alias in stmt.names:
                 functions = [
@@ -119,7 +118,7 @@ def _verified_relocation(context: RuleContext, before: str, after: str) -> bool:
         def scopes(tree):
             return [tree, *(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef))]
 
-        for guard in _python_guards(before):
+        for guard in _python_guards(old):
             # A helper has its own frame: exits and local bindings cannot be
             # moved there without changing the caller's behavior.
             if any(
@@ -232,52 +231,50 @@ class NoErrorHandlingRemoval(Rule):
         if not rule_config.get("enabled", True):
             return []
 
-        old_count = _count_error_handling(old_content, file_path)
-        new_count = _count_error_handling(new_content, file_path)
-
-        if old_count > 0 and new_count == 0:
-            if (
-                file_path.endswith(".py")
-                and context.related_files
-                and _verified_relocation(context, old_content, new_content)
-            ):
+        if file_path.endswith(".py"):
+            old = context.analysis.python_tree(old_content, self.id, file_path, snapshot="before")
+            new = context.analysis.python_tree(new_content, self.id, file_path)
+            guards = _python_guards(old) if old is not None else []
+            if not guards:
                 return []
-            if file_path.endswith(".py"):
-                node = _python_guards(old_content)[0]
-                if isinstance(node, ast.Try | ast.TryStar) and node.handlers:
-                    node = node.handlers[0]
-                line = node.lineno
-                evidence = old_content.splitlines()[line - 1].strip()
-                kind = "guard" if isinstance(node, ast.If) else "handler"
-            else:
-                match = next(
-                    (
-                        pattern.search(old_content)
-                        for pattern in (
-                            _JS_TRY_RE,
-                            _JS_CATCH_RE,
-                            _JS_ERROR_BOUNDARY_RE,
-                        )
-                        if pattern.search(old_content)
-                    ),
-                    None,
-                )
-                line = old_content.count("\n", 0, match.start()) + 1 if match else None
-                evidence = old_content.splitlines()[line - 1].strip() if line else ""
-                kind = "handler"
-            return [
-                Violation(
-                    rule_id=self.id,
-                    message=f"Local {kind} removed or relocated: {evidence}",
-                    severity=self.severity,
-                    file_path=file_path,
-                    line=line,
-                    suggestion=(
-                        "Verify equivalent handling in the called helper. This per-file "
-                        "check cannot establish removal across files; preserve the guard "
-                        "or confirm its relocation."
-                    ),
-                )
-            ]
-
-        return []
+            if new is None:
+                return [
+                    Violation(
+                        rule_id=self.id,
+                        message="Could not verify that existing error handling survived this edit",
+                        severity=self.severity,
+                        file_path=file_path,
+                        suggestion="Check the Python syntax and verify the original guard is preserved.",
+                    )
+                ]
+            if _python_guards(new):
+                return []
+            if context.related_files and _verified_relocation(context, old, new):
+                return []
+            node = guards[0]
+            if isinstance(node, ast.Try | ast.TryStar) and node.handlers:
+                node = node.handlers[0]
+            line = node.lineno
+            evidence = old_content.splitlines()[line - 1].strip()
+            kind = "guard" if isinstance(node, ast.If) else "handler"
+        else:
+            match = _js_guard(old_content)
+            if match is None or _js_guard(new_content):
+                return []
+            line = old_content.count("\n", 0, match.start()) + 1
+            evidence = old_content.splitlines()[line - 1].strip()
+            kind = "handler"
+        return [
+            Violation(
+                rule_id=self.id,
+                message=f"Local {kind} removed or relocated: {evidence}",
+                severity=self.severity,
+                file_path=file_path,
+                line=line,
+                suggestion=(
+                    "Verify equivalent handling in the called helper. This per-file "
+                    "check cannot establish removal across files; preserve the guard "
+                    "or confirm its relocation."
+                ),
+            )
+        ]

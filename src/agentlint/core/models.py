@@ -8,6 +8,8 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from agentlint.core.analysis import FileAnalysis
+
 if TYPE_CHECKING:
     from agentlint.ci_changes import CIScan
 
@@ -263,6 +265,9 @@ class Violation:
     operation: str | None = None
     policy_source: str | None = None
     finding_id: str | None = None
+    # CI compares independent file snapshots without changing rule identity or approvals.
+    comparison_key: str | None = field(default=None, repr=False, compare=False)
+    status: str | None = field(default=None, compare=False)
 
     def to_dict(self) -> dict:
         result = {
@@ -279,6 +284,8 @@ class Violation:
             result["operation"] = self.operation
         if self.policy_source is not None:
             result["policy_source"] = self.policy_source
+        if self.status is not None:
+            result["status"] = self.status
         return result
 
 
@@ -319,6 +326,7 @@ class RuleContext:
     diff_counts: tuple[int, int] | None = None
     ci_scan: CIScan | None = None
     ci_snapshot_bytes: bytes | None = None
+    analysis: FileAnalysis = field(default_factory=FileAnalysis, repr=False, compare=False)
 
     @property
     def file_path(self) -> str | None:
@@ -362,6 +370,8 @@ class Rule(ABC):
     severity: Severity
     events: list[HookEvent]
     pack: str
+    # Opt in only for stateless rules that read a single file and have no side effects.
+    compare_snapshots = False
 
     @abstractmethod
     def evaluate(self, context: RuleContext) -> list[Violation]:

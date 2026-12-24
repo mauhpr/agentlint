@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 
 from agentlint.models import Severity, Violation
@@ -304,18 +304,7 @@ def apply_circuit_breaker(
         if new_severity != v.severity:
             msg = f"[degraded after {cb_data['fire_count']} fires — see summary] {v.message}"
 
-        # Return a new violation with the downgraded severity
-        result.append(
-            Violation(
-                rule_id=v.rule_id,
-                message=msg,
-                severity=new_severity,
-                file_path=v.file_path,
-                line=v.line,
-                suggestion=v.suggestion,
-                operation=v.operation,
-                policy_source=v.policy_source,
-            )
-        )
+        # Preserve the finding identity, comparison status and policy evidence.
+        result.append(replace(v, message=msg, severity=new_severity))
 
     return result
