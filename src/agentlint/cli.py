@@ -647,13 +647,14 @@ def _record_test_evidence(context) -> None:
         from agentlint.session import operation_workspace
 
         assessment = assess_test(context)
-        if not assessment or assessment.result != "passed":
+        if not assessment or assessment[1] != "passed":
             return
-        repo = operation_workspace(context, assessment.command)
+        command, _ = assessment
+        repo = operation_workspace(context, command)
         if repo:
             write_receipt(
                 "test-run",
-                command=assessment.command,
+                command=command,
                 exit_code=exit_status(context.tool_response),
                 repo=repo,
                 agent_id=context.agent_id,

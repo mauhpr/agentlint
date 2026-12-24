@@ -216,7 +216,13 @@ def _report(command: str, response: dict, runner: str) -> TestAssessment | None:
     return None
 
 
-def assess_test(context) -> TestAssessment | None:
+def assess_test(context) -> tuple[str, str] | None:
+    """Keep the command and result pair available to existing integrations."""
+    assessment = assess_test_run(context)
+    return (assessment.command, assessment.result) if assessment else None
+
+
+def assess_test_run(context) -> TestAssessment | None:
     """Single verdict for reminders and receipts. Discovery alone is never proof."""
     from agentlint.models import HookEvent
 

@@ -119,14 +119,17 @@ CONNECTED = "./gradlew :app:connectedDebugAndroidTest"
     ],
 )
 def test_only_conclusive_success_clears_reminder(tmp_path, command, response, expected):
-    from agentlint.evidence import test_result_is_reliable
+    from agentlint.evidence import assess_test, test_result_is_reliable
     from agentlint.models import HookEvent
 
     rule, ctx, state = _drift_state(tmp_path)
     if command != "pytest":
         assert not test_result_is_reliable(command)
     response["exit_code"] = 0
-    rule.evaluate(ctx(HookEvent.POST_TOOL_USE, "Bash", {"command": command}, response))
+    call = ctx(HookEvent.POST_TOOL_USE, "Bash", {"command": command}, response)
+    recognized, result = assess_test(call)
+    assert recognized == find_test_command(command) and result == expected
+    rule.evaluate(call)
     assert state["_drift_last_test"]["result"] == expected
     assert bool(state["_drift_last_test"]["reason"]) == (expected in {"skipped", "unknown"})
     assert bool(state["edited_files"]) == (expected != "passed")

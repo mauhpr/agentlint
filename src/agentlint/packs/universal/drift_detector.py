@@ -60,13 +60,13 @@ class DriftDetector(Rule):
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
         state = context.drift_state if context.drift_state is not None else context.session_state
-        from agentlint.evidence import assess_test
+        from agentlint.evidence import assess_test_run
         from agentlint.session import _session_key, operation_workspace, workspace_dir
 
         assessment = None
         if context.tool_name in _BASH_TOOLS:
             if context.event != HookEvent.PRE_TOOL_USE:
-                assessment = assess_test(context)
+                assessment = assess_test_run(context)
                 if not assessment:
                     return []
             worktree = operation_workspace(context, assessment.command if assessment else None)
