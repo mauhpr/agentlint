@@ -488,11 +488,11 @@ class TestCliIntegrationSecurity:
         )
         rule.evaluate(ctx)
         assert len(captured_commands) == 1
-        # The semicolon must be quoted, not interpreted as shell separator
-        assert (
-            ";" not in captured_commands[0].replace("'", "").replace(";", "", 1)
-            or "'" in captured_commands[0]
-        )
+        # Untrusted data must never be embedded in the shell program.
+        argv = captured_commands[0]
+        assert argv[:2] == ["/bin/sh", "-c"]
+        assert "whoami" not in argv[2]
+        assert argv[-1] == "/project/src/foo;whoami;.py"
 
     def test_subprocess_runs_in_project_dir(self, monkeypatch):
         captured_kwargs = {}

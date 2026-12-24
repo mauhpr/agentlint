@@ -12,7 +12,17 @@ from agentlint.cli import main
 from agentlint.models import Severity, Violation
 
 
-class TestCiCommand:
+class GitRepo:
+    def git(self, root, *args):
+        subprocess.run(["git", *args], cwd=root, capture_output=True, check=True)
+
+    def scan(self, root, *args):
+        result = CliRunner().invoke(
+            main, ["ci", "--project-dir", str(root), "--format", "json", *args]
+        )
+        assert result.exit_code == 0, (result.output, result.exception)
+        return json.loads(result.output)
+
     def _run_ci(self, tmp_path, args=None, files=None, config=None):
         """Helper to set up a git repo with files and run ci."""
         # Create agentlint.yml
@@ -40,6 +50,8 @@ class TestCiCommand:
             cmd_args.extend(args)
         return runner.invoke(main, cmd_args)
 
+
+class TestCiCommand(GitRepo):
     def test_ci_no_changes_exits_zero(self, tmp_path):
         result = self._run_ci(tmp_path, files={"app.py": "x = 1\n"})
         assert result.exit_code == 0
@@ -252,19 +264,9 @@ class TestCiEndToEnd:
         assert "no-secrets" in result.stdout
 
 
-class TestGitSnapshots:
-    def git(self, root, *args):
-        subprocess.run(["git", *args], cwd=root, capture_output=True, check=True)
-
-    def scan(self, root, *args):
-        result = CliRunner().invoke(
-            main, ["ci", "--project-dir", str(root), "--format", "json", *args]
-        )
-        assert result.exit_code == 0, (result.output, result.exception)
-        return json.loads(result.output)
-
+class TestGitSnapshots(GitRepo):
     def test_partial_stage_and_real_crossing(self, tmp_path):
-        TestCiCommand()._run_ci(
+        self._run_ci(
             tmp_path,
             files={"old.swift": "x\n" * 512, "new.swift": "x\n" * 499},
             config="packs: [universal, quality]\n",
@@ -288,7 +290,7 @@ class TestGitSnapshots:
             assert "501" in data["violations"][0]["message"]
 
     def test_rename_replacements_and_counts(self, tmp_path):
-        TestCiCommand()._run_ci(
+        self._run_ci(
             tmp_path,
             files={"old.swift": "x\n" * 600, "bye": "bye\n"},
             config="packs: [universal, quality]\n",
@@ -310,7 +312,7 @@ class TestGitSnapshots:
         ]
 
     def test_project_command_once_per_scan(self, tmp_path):
-        TestCiCommand()._run_ci(
+        self._run_ci(
             tmp_path,
             config="""packs: [universal]
 rules:
@@ -350,7 +352,7 @@ rules:
             )
 
     def test_new_secret_in_index_is_still_blocking_with_clean_worktree(self, tmp_path):
-        TestCiCommand()._run_ci(
+        self._run_ci(
             tmp_path,
             files={"app.py": "pass\n"},
             config="packs: [universal]\nrules:\n  no-secrets:\n    extra_prefixes: [fake_example_]\n",
@@ -367,7 +369,7 @@ rules:
         assert self.scan(tmp_path, "--diff", "HEAD")["files_changed"] == 0
 
     def test_merge_base_precedes_both_branch_tips(self, tmp_path):
-        TestCiCommand()._run_ci(tmp_path, files={"app.swift": "x\n" * 499})
+        self._run_ci(tmp_path, files={"app.swift": "x\n" * 499})
         self.git(tmp_path, "checkout", "-b", "base")
         (tmp_path / "app.swift").write_text("x\n" * 520)
         self.git(tmp_path, "commit", "-am", "base only")

@@ -147,7 +147,7 @@ agentlint evidence                      # inspect verification receipts
 agentlint uninstall claude              # remove Claude Code's native hooks
 ```
 
-CI checks file changes; it does not reconstruct or audit every shell command the agent ran. [CI setup](https://mauhpr.github.io/agentlint/ci/) · [CLI reference](https://mauhpr.github.io/agentlint/cli/)
+CI lists the engine, policy sources and file input for each external check. Use `{file.snapshot}` for the exact staged or committed file. Commands using `{file.path}` read the checkout. [CI setup](https://mauhpr.github.io/agentlint/ci/) · [CLI reference](https://mauhpr.github.io/agentlint/cli/)
 
 <a id="faq"></a>
 

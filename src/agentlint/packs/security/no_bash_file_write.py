@@ -10,6 +10,7 @@ from pathlib import PurePosixPath
 
 from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
+from agentlint.utils.shell_writes import output_redirects, write_operands
 
 _BASH_TOOLS = {"Bash"}
 
@@ -371,7 +372,7 @@ _WRITE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # tee writing to a file.
     (re.compile(r"\btee\s+(?:-a\s+)?(\S+)"), "tee"),
     # sed -i (in-place edit).
-    (re.compile(r"\bsed\s+(?:.*\s)?-i\s"), "sed -i"),
+    (re.compile(r"\bsed[ \t]+(?:[^;&|\n]*[ \t])?(?:-[Enrbsuz]*[iI]\S*|--in-place\S*)\s"), "sed -i"),
     # cp — copying to a target (exclude git cp).
     (re.compile(r"(?<!\bgit )\bcp\s+\S+\s+(\S+)"), "cp"),
     # mv — moving to a target (exclude git mv which is a VCS rename).
@@ -467,7 +468,7 @@ class NoBashFileWrite(Rule):
         # Keep flags, targets and exemptions within their shell operation.
         from agentlint.utils.shell import split_operations
 
-        operations = split_operations(command)
+        operations = split_operations(command, for_writes=True)
         if operations and len(operations) > 1:
             for operation in operations:
                 violations = self.evaluate(
@@ -528,12 +529,7 @@ class NoBashFileWrite(Rule):
         # The shell opens output files independently of the executable's behavior.
         # Neither read-only Python nor a trusted CLI exempts those writes.
         if operations:
-            for operator, target in operations[0].redirects:
-                redirect = operator.lstrip("0123456789")
-                if redirect not in {">", ">>", "&>", "&>>", ">&"}:
-                    continue
-                if redirect == ">&" and (target.isdigit() or target == "-"):
-                    continue
+            for target in output_redirects(operations[0]):
                 if target == "/dev/null" or _path_allowed(target, allow_paths, safe_path_prefixes):
                     continue
                 return [
@@ -579,6 +575,24 @@ class NoBashFileWrite(Rule):
                         )
                     ]
         if binary in KNOWN_CLI_TOOLS or binary in safe_binaries:
+            return []
+
+        operands = write_operands(operations[0]) if operations else None
+        if operands is not None:
+            label, paths = operands
+            for path in paths:
+                if path == "/dev/null" or _path_allowed(path, allow_paths, safe_path_prefixes):
+                    continue
+                return [
+                    Violation(
+                        rule_id=self.id,
+                        message=f"Bash file write detected via {label}",
+                        severity=self.severity,
+                        file_path=path,
+                        operation=label,
+                        suggestion="Use apply_patch (Codex) or Write/Edit for maintained files. Use /tmp/ for scratch output.",
+                    )
+                ]
             return []
 
         violations: list[Violation] = []

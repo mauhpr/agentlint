@@ -303,6 +303,31 @@ def observe(
         )
 
 
+def _approval_status(item: dict) -> str:
+    """Passive events can close a request, but cannot prove a current prompt."""
+    if not item.get("approval_seen", item.get("approval_observed")):
+        return "none"
+    if item["state"] in _TERMINAL or item["state"] == "running":
+        return "resolved"
+    if time.time() - item.get("changed_at", item["observed_at"]) > 900:
+        return "stale"
+    return "observed_only"
+
+
+def _next_action(item: dict) -> str:
+    if item["state"] == "agentlint_blocked":
+        return "Resolve AgentLint rules: " + ", ".join(item.get("blocked_rules", []))
+    if item["approval_status"] == "resolved":
+        return "The tool moved past this request. No approval click needed."
+    if item["approval_status"] == "stale":
+        return "Historical request. No current prompt confirmed."
+    if item["approval_status"] == "observed_only":
+        return (
+            "Observed earlier. A click is needed only if the host still shows this request pending."
+        )
+    return "No approval action observed"
+
+
 def snapshot(
     project_dir: str,
     *,
@@ -348,18 +373,16 @@ def snapshot(
             item["age_seconds"] = max(0, time.time() - item["observed_at"])
             item["stale"] = item["age_seconds"] > 900
             item["live_state_confirmed"] = False
-            item["actionable"] = False if item["state"] in _TERMINAL else None
+            item["approval_status"] = _approval_status(item)
+            if item["approval_status"] == "stale":
+                item["stale"] = True
+            item["needs_click"] = False if item["approval_status"] == "resolved" else None
+            item["actionable"] = False if item["state"] in _TERMINAL else item["needs_click"]
             item["correlation_confidence"] = {
                 "tool_use_id": "exact",
                 "unique_action_match": "inferred",
             }.get(item.get("correlation"), "uncertain")
-            item["next_action"] = (
-                "Resolve AgentLint rules: " + ", ".join(item.get("blocked_rules", []))
-                if item["state"] == "agentlint_blocked"
-                else "Observation only. Wait for the host to confirm a pending request"
-                if item.get("approval_observed") and not item["stale"]
-                else "No approval action observed"
-            )
+            item["next_action"] = _next_action(item)
             result["agents" if kind == "agent" else "actions"].append(item)
         result["state"] = "observed" if rows else "unknown"
     except (OSError, sqlite3.Error, ValueError, TypeError):
@@ -410,7 +433,7 @@ def pending_context(
                 if previous and previous[0] == revision:
                     continue
                 # Historical terminal events need no initial notification.
-                fresh = time.time() - item["observed_at"] <= 900
+                fresh = time.time() - item.get("changed_at", item["observed_at"]) <= 900
                 if fresh and (previous or item.get("approval_observed")):
                     changed.append({**item, "observation_id": identity})
                 db.execute(
@@ -423,21 +446,24 @@ def pending_context(
         return None
     if not changed:
         return None
-    lines = [
-        f"Native host approval observations: {len(changed)} change(s) in this session; "
-        "last observed, live state unconfirmed."
-    ]
+    lines = [f"Native host approval observations: {len(changed)} change(s) in this session."]
     for item in changed[:5]:
         age = max(0, time.time() - item["observed_at"])
+        label = (
+            "resolved, no approval click needed"
+            if _approval_status(item) == "resolved"
+            else "observed earlier, live state unconfirmed"
+        )
         lines.append(
-            f"#{item['observation_id']}: host={item['state']}, "
+            f"#{item['observation_id']}: host={item['state']} ({label}), "
             f"agent={item.get('agent_id') or 'unknown'}, "
             f"owner={item.get('approval_owner') or 'host approval UI'}, "
             f"correlation={item['correlation']}, observed={age:.0f}s ago."
         )
-    if any(item.get("approval_observed") for item in changed):
+    if any(_approval_status(item) == "observed_only" for item in changed):
         lines.append(
-            "Observation only. Keep the existing request and do not interrupt or resubmit it. Act only if the host still shows it pending. "
+            "Observation only. Keep the existing request and do not interrupt or resubmit it. "
+            "A click is needed only if the host still shows this request pending. "
             "AgentLint does not approve or resume host actions."
         )
     else:

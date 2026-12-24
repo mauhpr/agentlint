@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v2.13.1 (2026-12-24) — External check inputs and clearer diagnostics
+
+- CI identifies the engine, policy sources, Git comparison and input for each external check. When checkout files differ from the scanned snapshot, CI explains the mismatch and keeps all checker findings.
+- Use `{file.snapshot}` in a check command to pass the exact staged or committed bytes in a temporary read-only file. Existing commands, configuration and the working directory continue to use the checkout.
+- Pass placeholder values separately from shell code, including in compound commands. Use each placeholder as a complete argument in trusted checker templates.
+- Keep `sed` options and file destinations within their shell command, including lists with brace arguments. Reading a nearby `.env` or passing `-i` to `grep` no longer triggers a write denial.
+- Show why a test run was skipped or inconclusive in `agentlint evidence` and `status --diagnostics`. Host approval history distinguishes earlier observations, stale requests and resolved calls. Only the host can confirm a current prompt.
+
 ## v2.13.0 (2026-12-24) — Git snapshots and test evidence
 
 - Use `agentlint ci --staged` in Lefthook to review the index. Two-dot and three-dot ranges read both Git snapshots, including the merge base. CI uses Git additions and removals, checks size thresholds against the original content and reports identical pre/post findings once.

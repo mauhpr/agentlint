@@ -179,6 +179,7 @@ def drift_diagnostics(project_dir: str, session_id: str | None, platform: str | 
                         test_results=state.get(
                             "_test_results", dict(passed=0, failed=0, skipped=0, unknown=0)
                         ),
+                        test_reasons=state.get("_test_reasons", {}),
                     )
                 )
     return groups

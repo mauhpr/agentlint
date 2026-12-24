@@ -163,7 +163,10 @@ for `passed`, `failed`, `skipped` and `unknown`. At least one pass, no failures
 and no unknown results are required. An all-skipped suite preserves the reminder.
 
 `agentlint evidence --session-id SESSION` shows counts of observed runs for the
-selected active session alongside repository receipts. Use
+selected active session alongside repository receipts. Skipped and unknown
+outcomes include a reason such as a Gradle task restored from cache, an empty
+report or a missing instrumentation summary. JSON groups the counts by reason
+in `session_test_reasons`. These counts omit raw runner logs. Use
 `agentlint status --diagnostics --session-id SESSION` for per-agent outcomes
 and all counted paths in this worktree. Compact warnings show three examples.
 Native agent IDs take precedence over the optional `AGENTLINT_AGENT_ID`

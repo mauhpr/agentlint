@@ -132,6 +132,10 @@ rules:
 to run once per [CI scan](ci.md#external-commands). Commands with
 `{file.path}` and other file placeholders run for each matching file.
 
+For a check that needs the [exact Git file](ci.md#external-commands), use
+`{file.snapshot}` in place of `{file.path}`. Keep the placeholder unquoted.
+AgentLint quotes it for the shell. Scripts and configuration come from the checkout.
+
 **`diff_only` mode:** When `true`, CLI output is filtered to only violations on changed lines (using the diff between pre-edit and post-edit file content). Pre-existing violations are suppressed. Works with any CLI tool that reports `:LINE:` format (ruff, mypy, eslint, etc.).
 
 **`auto-fix` mode:** For deterministic fixers like `ruff format`, `prettier`, or `black`, set `mode: auto-fix` to run the fixer silently on every Write/Edit. No violation is created on success — only on actual failure (crash, timeout):
@@ -158,7 +162,8 @@ Valid modes: `check` (default — report violations), `auto-fix` (run silently, 
 
 | Placeholder | Value | Example |
 |---|---|---|
-| `{file.path}` | Absolute file path | `/home/user/project/src/app.py` |
+| `{file.path}` | Absolute checkout path | `/home/user/project/src/app.py` |
+| `{file.snapshot}` | Staged or committed file for check mode, otherwise the checkout path | `/tmp/agentlint-…/app.py` |
 | `{file.relative}` | Relative to project | `src/app.py` |
 | `{file.name}` | Filename | `app.py` |
 | `{file.stem}` | Filename without extension | `app` |
@@ -170,7 +175,7 @@ Valid modes: `check` (default — report violations), `auto-fix` (run silently, 
 | `{session.changed_files}` | All changed files (space-separated) | `src/a.py src/b.py` |
 | `{env.VARNAME}` | Environment variable | _(value of $VARNAME)_ |
 
-**Security:** All placeholder values are shell-escaped via `shlex.quote()`. File paths outside the project directory are rejected. Commands with unresolvable placeholders are silently skipped.
+**Security.** Only configure trusted commands. AgentLint passes placeholder values separately from the shell program. Use each placeholder as a complete argument. File paths outside the project directory are rejected. CI reports unresolvable placeholders as skipped checks.
 
 ### `dependency-hygiene`
 

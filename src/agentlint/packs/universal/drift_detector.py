@@ -69,7 +69,7 @@ class DriftDetector(Rule):
                 assessment = assess_test(context)
                 if not assessment:
                     return []
-            worktree = operation_workspace(context, assessment[0] if assessment else None)
+            worktree = operation_workspace(context, assessment.command if assessment else None)
             if not worktree:
                 return []
         elif (
@@ -99,6 +99,7 @@ class DriftDetector(Rule):
             "_drift_agent",
             "_drift_worktree",
             "_test_results",
+            "_test_reasons",
         )
         previous = state.get("_drift_scope")
         if previous != scope:
@@ -171,14 +172,18 @@ class DriftDetector(Rule):
             return []
 
         if assessment:
-            command, result = assessment
+            command, result = assessment.command, assessment.result
             counts = state.setdefault(
                 "_test_results", dict(passed=0, failed=0, skipped=0, unknown=0)
             )
             counts[result] += 1
+            if assessment.reason:
+                reasons = state.setdefault("_test_reasons", {}).setdefault(result, {})
+                reasons[assessment.reason] = reasons.get(assessment.reason, 0) + 1
             state["_drift_last_test"] = {
                 "fingerprint": hashlib.sha256(command.encode()).hexdigest()[:12],
                 "result": result,
+                "reason": assessment.reason,
                 "timestamp": time.time(),
             }
             if result == "passed":
@@ -221,8 +226,9 @@ class DriftDetector(Rule):
     @staticmethod
     def _accounting(state: dict) -> str:
         last = state.get("_drift_last_test")
+        reason = f" ({last['reason']})" if last and last.get("reason") else ""
         detail = (
-            f"Last recognized test #{last['fingerprint']}: {last['result']} at {last['timestamp']:.0f}. "
+            f"Last recognized test #{last['fingerprint']}: {last['result']}{reason} at {last['timestamp']:.0f}. "
             if last
             else "No test run recognized in this session/worktree. "
         )
