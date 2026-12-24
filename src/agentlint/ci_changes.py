@@ -4,9 +4,75 @@ from __future__ import annotations
 
 import os
 import subprocess
-from dataclasses import dataclass, field
+from collections import Counter
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from pathlib import Path
+
+from agentlint.core.analysis import AnalysisDiagnostic
+from agentlint.core.models import Rule, RuleContext, Violation
+
+
+def _finding_keys(findings: list[Violation], content: str):
+    lines = content.splitlines()
+    for finding in findings:
+        # Structural rules supply their own identity. Otherwise match the actual
+        # source line and message, independent of its position in the file.
+        key = finding.comparison_key
+        if key is None and finding.line and 0 < finding.line <= len(lines):
+            key = lines[finding.line - 1].strip()
+        yield finding.rule_id, finding.message, key
+
+
+def classify_findings(rule: Rule, context: RuleContext, findings: list[Violation]) -> None:
+    """Annotate findings only. Neither comparison nor display can remove a finding."""
+    if not findings:
+        return
+    if any(d.rule_id == rule.id for d in context.analysis.diagnostics):
+        return
+    if not rule.compare_snapshots:
+        # These rules already compute a delta. Other stateful and external checks
+        # remain visible without making a claim about their previous result.
+        if rule.id in {"no-error-handling-removal", "max-file-size", "no-large-diff", "no-secrets"}:
+            for finding in findings:
+                finding.status = "new"
+        return
+
+    before = context.file_content_before
+    previous = Counter()
+    if before is not None:
+        baseline = replace(
+            context,
+            tool_input={"file_path": context.file_path, "content": before},
+            file_content=before,
+            file_content_before=None,
+            session_state={},
+            ci_scan=None,
+            ci_project_commands=None,
+            ci_snapshot_bytes=None,
+            diff_counts=None,
+            analysis=replace(context.analysis, snapshot="before"),
+        )
+        issues = context.analysis.diagnostics
+        start = len(issues)
+        try:
+            previous.update(_finding_keys(rule.evaluate(baseline), before))
+        except Exception as exc:
+            # Failure of an optional comparison must never discard current findings.
+            issues.append(
+                AnalysisDiagnostic(
+                    rule.id, context.file_path or "", "before", "skipped", type(exc).__name__
+                )
+            )
+        if len(issues) != start:
+            return
+    keys = _finding_keys(findings, context.file_content or "")
+    for finding, key in zip(findings, keys, strict=True):
+        if previous[key]:
+            previous[key] -= 1
+            finding.status = "existing"
+        else:
+            finding.status = "new"
 
 
 @dataclass

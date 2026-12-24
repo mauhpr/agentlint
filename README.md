@@ -147,7 +147,9 @@ agentlint evidence                      # inspect verification receipts
 agentlint uninstall claude              # remove Claude Code's native hooks
 ```
 
-CI lists the engine, policy sources and file input for each external check. Use `{file.snapshot}` for the exact staged or committed file. Commands using `{file.path}` read the checkout. [CI setup](https://mauhpr.github.io/agentlint/ci/) · [CLI reference](https://mauhpr.github.io/agentlint/cli/)
+CI shows new findings first. Use `--show-existing` to expand unchanged findings or `--format json` for the full result. The report identifies the engine, its Python version, policy sources, and any incomplete analysis. Run AgentLint with the same Python version locally and in CI so both can parse your project.
+
+Use `{file.snapshot}` for the exact staged or committed file. Commands using `{file.path}` read the checkout. [CI setup](https://mauhpr.github.io/agentlint/ci/) · [CLI reference](https://mauhpr.github.io/agentlint/cli/)
 
 <a id="faq"></a>
 

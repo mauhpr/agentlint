@@ -25,6 +25,7 @@ class SeoPageMetadata(Rule):
     severity = Severity.WARNING
     events = [HookEvent.PRE_TOOL_USE]
     pack = "seo"
+    compare_snapshots = True
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
         if context.tool_name not in _WRITE_TOOLS:

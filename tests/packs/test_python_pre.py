@@ -290,6 +290,71 @@ class TestNoBareExcept:
 class TestNoUnsafeShell:
     rule = NoUnsafeShell()
 
+    def check(self, source, config=None):
+        return self.rule.evaluate(
+            _ctx("Write", {"file_path": "tests/test_shell.py", "content": source}, config)
+        )
+
+    def test_examples_are_data_but_real_calls_in_tests_still_block(self):
+        source = '''
+"""Example of os.system(command)."""
+fixture = {"content": "subprocess.run(command, shell=True)"}
+# subprocess.call(command, shell=True)
+subprocess.run(["echo", "shell=True"], shell=False)
+os.popen(command)
+subprocess.run(build_command(), shell=True)
+'''
+        findings = self.check(source)
+        assert [v.line for v in findings] == [6, 7]
+        assert all(v.severity == Severity.ERROR for v in findings)
+
+    def test_aliased_calls_and_multiline_arguments(self):
+        source = """
+import subprocess as proc
+from os import popen as pipe
+from subprocess import check_output
+pipe(command)
+proc.Popen(
+    render(input),
+    shell=True,
+)
+check_output(command, shell=True)
+proc.run(["echo", command])
+"""
+        assert [v.line for v in self.check(source)] == [5, 6, 10]
+        config = {"no-unsafe-shell": {"allow_shell_true": True}}
+        assert [v.line for v in self.check(source, config)] == [5]
+
+    def test_incomplete_edits_keep_text_checks_and_report_fallback(self):
+        ctx = _ctx(
+            "Write",
+            {
+                "file_path": "app.py",
+                "content": "os.popen(command)\nsubprocess.run(cmd, shell=True\n",
+            },
+        )
+        assert len(self.rule.evaluate(ctx)) == 2
+        (issue,) = ctx.analysis.diagnostics
+        assert issue.rule_id == self.rule.id and issue.status == "partial"
+
+    def test_explicitly_executed_python_string_keeps_shell_guard(self):
+        source = 'code = "os.popen(command)"\nexec(code)\n'
+        assert self.check(source)[0].severity == Severity.ERROR
+        assert self.check('subprocess.run(["python", "-c", "os.system(command)"])')
+
+    def test_explicit_shell_value_is_distinct_from_conditions_and_unrelated_calls(self):
+        source = """
+import os
+import re
+from os import path
+re.compile("os.system(command)")
+handlers[0]("os.system(command)")
+subprocess.run(command, shell=False if active is True else False)
+subprocess.run(command, shell=True if active else False)
+subprocess.run(command, shell=enabled or True)
+"""
+        assert [v.line for v in self.check(source)] == [8, 9]
+
     def test_detects_os_level_shell_call(self):
         """Detects os-level shell execution functions."""
         ctx = _ctx(
@@ -401,6 +466,68 @@ class TestNoUnsafeShell:
 
 class TestNoDangerousMigration:
     rule = NoDangerousMigration()
+
+    def check(self, content):
+        return self.rule.evaluate(
+            _ctx("Write", {"file_path": "alembic/versions/r1.py", "content": content})
+        )
+
+    def test_text_about_operations_is_not_a_migration(self):
+        source = '''
+"""Never call op.drop_table("accounts") or sa.DateTime()."""
+def upgrade():
+    # op.drop_column("users", "email")
+    log("op.alter_column('users', 'email', nullable=False)")
+    note = "op.drop_table() in upgrade()"
+'''
+        assert self.check(source) == []
+
+    def test_comments_and_a_different_table_cannot_prove_reversal(self):
+        source = """
+def upgrade():
+    op.drop_table("users")
+    op.drop_table(table_name="events", schema="billing")
+    op.drop_table("logs")
+def downgrade():
+    # op.create_table("users")
+    op.create_table("events", schema="archive")
+    op.create_table("logs", sa.Column("id", sa.Integer))
+"""
+        assert [v.line for v in self.check(source)] == [3, 4]
+
+    def test_real_arguments_with_nested_calls(self):
+        source = """
+def upgrade():
+    op.alter_column("users", "email", existing_type=sa.String(120), nullable=False)
+    op.alter_column("users", "name", comment="nullable=False", nullable=True)
+    op.add_column("users", sa.Column("created", sa.DateTime(), comment="timezone=True"))
+    op.add_column("users", sa.Column("edited", sa.DateTime(timezone=True)))
+"""
+        assert [v.line for v in self.check(source)] == [3, 5]
+
+    def test_rollback_needs_an_identifiable_direct_create(self):
+        source = """
+def upgrade():
+    op.drop_table(name)
+    op.drop_table("users", schema=tenant)
+    op.drop_table("logs")
+    op.drop_table("events")
+    op.drop_table("actions")
+def downgrade():
+    def unused():
+        op.create_table("logs")
+    op.create_table(name)
+    op.create_table("users", schema=tenant)
+    op.create_table("events", **options)
+    saved = op.create_table("actions", schema=None)
+    return saved
+    op.create_table("events")
+"""
+        assert [v.line for v in self.check(source)] == [3, 4, 5, 6]
+
+    def test_incomplete_source_still_gets_every_fallback_check(self):
+        source = "def upgrade(\n    op.drop_table('t')\n    op.drop_column('u', 'v')\n    op.alter_column('u', 'v', nullable=False)\n    sa.DateTime()\n"
+        assert [v.line for v in self.check(source)] == [2, 3, 4, 5]
 
     def test_detects_drop_table_without_create(self):
         ctx = _ctx(

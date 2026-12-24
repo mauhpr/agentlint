@@ -227,6 +227,7 @@ Usage: agentlint ci [OPTIONS]
 Options:
   --diff TEXT           Git revision or range (e.g., origin/main...HEAD)
   --staged              Scan only the Git index against HEAD
+  --show-existing       Expand unchanged findings in text output
   --project-dir TEXT    Project directory
   --format [text|json]
   --help                Show this message and exit.

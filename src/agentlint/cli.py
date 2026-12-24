@@ -15,8 +15,9 @@ import subprocess
 import sys
 import time
 import tomllib
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
+from platform import python_version
 from typing import Any
 
 import click
@@ -45,6 +46,7 @@ from agentlint.agents_md import (
 from agentlint.ci_changes import CIScan, changes
 from agentlint.cli_queue import register_queue_commands
 from agentlint.config import load_config
+from agentlint.core.analysis import FileAnalysis
 from agentlint.detector import detect_stack
 from agentlint.engine import Engine, EvaluationResult
 from agentlint.formats.claude_hooks import ClaudeHookFormatter
@@ -631,6 +633,20 @@ def _evaluate_tool_context(context, config, rules):
         session_state=session_state,
         required_rules=config.required_rules,
     )
+    for issue in result.analysis_diagnostics:
+        result.violations.append(
+            Violation(
+                rule_id="analysis-incomplete",
+                severity=Severity.INFO,
+                message=(
+                    f"Python {python_version()}  [{issue.rule_id}] "
+                    f"{issue.status} ({issue.snapshot}, {issue.reason})"
+                ),
+                file_path=issue.file_path,
+                line=issue.line,
+                suggestion="Check the source syntax and run AgentLint with the project's Python version.",
+            )
+        )
 
     return result, elapsed_ms
 
@@ -698,6 +714,7 @@ def _evaluate_tool_call(context, config, rules, *, patch: bool):
     for file_context in contexts:
         evaluated, elapsed = _evaluate_tool_context(file_context, config, rules)
         result.violations.extend(evaluated.violations)
+        result.analysis_diagnostics.extend(evaluated.analysis_diagnostics)
         result.rules_evaluated += evaluated.rules_evaluated
         result.rule_ids_evaluated.extend(evaluated.rule_ids_evaluated)
         elapsed_ms += elapsed
@@ -1071,6 +1088,8 @@ def check_patch(patch_file, project_dir: str | None, cwd: str | None, as_json: b
             json.dumps(
                 {
                     "decision": "deny" if blocked else "allow",
+                    "python_version": python_version(),
+                    "analysis_diagnostics": [asdict(d) for d in result.analysis_diagnostics],
                     "rules_evaluated": result.rules_evaluated,
                     "violations": [v.to_dict() for v in result.violations],
                 },
@@ -1101,7 +1120,11 @@ def _provenance(config) -> dict:
     policy = _agentchute_policy_metadata()
     if policy["cached"]:
         sources.append({"kind": "AgentChute cache", "version": policy["version"]})
-    return {"engine_version": __version__, "policy_sources": sources}
+    return {
+        "engine_version": __version__,
+        "python_version": python_version(),
+        "policy_sources": sources,
+    }
 
 
 def _print_provenance(metadata: dict) -> None:
@@ -1109,7 +1132,9 @@ def _print_provenance(metadata: dict) -> None:
         f"{source['kind']} {source.get('path') or source.get('version') or ''}".strip()
         for source in metadata["policy_sources"]
     )
-    click.echo(f"AgentLint {metadata['engine_version']}  ·  policy {sources}")
+    click.echo(
+        f"AgentLint {metadata['engine_version']}  ·  Python {metadata['python_version']}  ·  policy {sources}"
+    )
 
 
 @main.command()
@@ -1274,9 +1299,12 @@ def approve_revoke(grant_id):
 @main.command()
 @click.option("--diff", default=None, help="Git revision or range (e.g., origin/main...HEAD)")
 @click.option("--staged", is_flag=True, help="Scan only the Git index against HEAD")
+@click.option("--show-existing", is_flag=True, help="Expand unchanged findings in text output")
 @click.option("--project-dir", default=None, help="Project directory")
 @click.option("--format", "output_format", default="text", type=click.Choice(["text", "json"]))
-def ci(diff: str | None, staged: bool, project_dir: str | None, output_format: str):
+def ci(
+    diff: str | None, staged: bool, show_existing: bool, project_dir: str | None, output_format: str
+):
     """Scan changed files and report violations for CI pipelines."""
     project_dir = os.path.abspath(_resolve_project_dir(project_dir))
 
@@ -1288,17 +1316,20 @@ def ci(diff: str | None, staged: bool, project_dir: str | None, output_format: s
         files_binary=0,
         files_deleted=0,
         files_unreadable=0,
+        files_incomplete=0,
         lines_added=0,
         lines_removed=0,
     )
     config = load_config(project_dir)
     rules = load_project_rules(config, project_dir)
     scan = CIScan(project_dir, diff, staged)
+    diagnostics = []
     metadata = {
         **_provenance(config),
         "snapshot": scan.snapshot,
         "diff": diff,
         "external_checks": scan.external_checks,
+        "analysis_diagnostics": [],
     }
     if output_format == "text":
         _print_provenance(metadata)
@@ -1312,9 +1343,13 @@ def ci(diff: str | None, staged: bool, project_dir: str | None, output_format: s
     if missing_packs:
         message = {
             **metadata,
+            "new_findings": 0,
+            "current_findings": len(missing_packs),
+            "existing_findings": 0,
             "violations": [
                 {
                     "rule_id": "agentchute-required-pack",
+                    "status": "current",
                     "message": f"Missing required AgentChute custom pack: {name}",
                     "severity": "error",
                     "file_path": None,
@@ -1358,6 +1393,7 @@ def ci(diff: str | None, staged: bool, project_dir: str | None, output_format: s
 
             # Run PreToolUse (catches secrets, env, file-scope) and PostToolUse (file quality)
             pre_findings = []
+            analysis = FileAnalysis()
             for event in (HookEvent.PRE_TOOL_USE, HookEvent.POST_TOOL_USE):
                 context = RuleContext(
                     event=event,
@@ -1370,17 +1406,33 @@ def ci(diff: str | None, staged: bool, project_dir: str | None, output_format: s
                     ci_project_commands=project_commands,
                     ci_scan=scan,
                     ci_snapshot_bytes=change.snapshot_bytes,
+                    analysis=analysis,
                     config=effective_config.rules,
                 )
                 result = engine.evaluate(context)
                 all_violations.extend(v for v in result.violations if v not in pre_findings)
                 pre_findings = result.violations
                 total_evaluated += result.rules_evaluated
+            diagnostics.extend(analysis.diagnostics)
+            if analysis.diagnostics:
+                counts["files_incomplete"] += 1
 
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         raise click.ClickException(f"Cannot read Git comparison: {exc}") from exc
 
     scanned = counts["files_evaluated"]
+    new = [v for v in all_violations if v.status == "new"]
+    existing = [v for v in all_violations if v.status == "existing"]
+    current = [v for v in all_violations if v.status not in {"new", "existing"}]
+    for v in current:
+        v.status = "current"
+    all_violations = new + current + existing
+    metadata.update(
+        analysis_diagnostics=[asdict(d) for d in diagnostics],
+        new_findings=len(new),
+        existing_findings=len(existing),
+        current_findings=len(current),
+    )
     has_errors = any(v.severity == Severity.ERROR for v in all_violations)
     errors = [v for v in all_violations if v.severity == Severity.ERROR]
     warnings = [v for v in all_violations if v.severity == Severity.WARNING]
@@ -1415,35 +1467,29 @@ def ci(diff: str | None, staged: bool, project_dir: str | None, output_format: s
                 for key in ("diagnostic", "reason"):
                     if check.get(key):
                         click.echo(f"    {check[key]}")
-        if not all_violations and any(
+        if diagnostics:
+            click.echo(f"Incomplete analysis in {counts['files_incomplete']} file(s)")
+            for issue in diagnostics:
+                click.echo(f"  {issue.describe()}")
+            click.echo("Check source syntax and use the project's Python version for AgentLint.")
+        if not all_violations and diagnostics:
+            click.echo("No rule findings. Review the incomplete analysis above.")
+        elif not all_violations and any(
             "diagnostic" in row or "reason" in row for row in scan.external_checks
         ):
             click.echo("No rule findings. Review the external check diagnostics above.")
         elif not all_violations:
             click.echo(f"Clean — {scanned} files scanned, {total_evaluated} rules evaluated.")
         else:
-            for group in _group_ci_violations(all_violations):
-                if len(group) == 1:
-                    v = group[0]
-                    sev = v.severity.value.upper()
-                    loc = f"{v.file_path}" if v.file_path else "?"
-                    click.echo(f"{loc}  [{v.rule_id}] {sev}  {v.message}")
-                    if v.suggestion:
-                        click.echo(f"  → {v.suggestion}")
-                    click.echo()
-                    continue
-
-                first = group[0]
-                sev = first.severity.value.upper()
-                loc = f"{first.file_path}" if first.file_path else "?"
-                click.echo(f"{loc}  [{first.rule_id}] {sev}  {len(group)} findings")
-                for v in group:
-                    line = f"line {v.line}: " if v.line is not None else ""
-                    click.echo(f"  - {line}{v.message}")
-                suggestions = sorted({v.suggestion for v in group if v.suggestion})
-                if len(suggestions) == 1:
-                    click.echo(f"  → {suggestions[0]}")
-                click.echo()
+            _print_ci_findings("New findings", new)
+            _print_ci_findings("Current findings without a baseline", current)
+            visible = [v for v in existing if show_existing or v.severity == Severity.ERROR]
+            _print_ci_findings("Existing findings", visible)
+            if len(existing) > len(visible):
+                click.echo(
+                    f"{len(existing) - len(visible)} unchanged finding(s) collapsed. "
+                    "Use --show-existing to expand them."
+                )
             click.echo(
                 f"{len(all_violations)} violation(s) "
                 f"({len(errors)} error, {len(warnings)} warning, {len(infos)} info) "
@@ -1451,6 +1497,36 @@ def ci(diff: str | None, staged: bool, project_dir: str | None, output_format: s
             )
 
     sys.exit(1 if has_errors else 0)
+
+
+def _print_ci_findings(heading: str, findings: list[Violation]) -> None:
+    if not findings:
+        return
+    click.echo(f"{heading} ({len(findings)})")
+    for group in _group_ci_violations(findings):
+        if len(group) == 1:
+            v = group[0]
+            sev = v.severity.value.upper()
+            loc = f"{v.file_path}" if v.file_path else "?"
+            if v.line is not None:
+                loc = f"{loc}:{v.line}"
+            click.echo(f"{loc}  [{v.rule_id}] {sev}  {v.message}")
+            if v.suggestion:
+                click.echo(f"  → {v.suggestion}")
+            click.echo()
+            continue
+
+        first = group[0]
+        sev = first.severity.value.upper()
+        loc = f"{first.file_path}" if first.file_path else "?"
+        click.echo(f"{loc}  [{first.rule_id}] {sev}  {len(group)} findings")
+        for v in group:
+            line = f"line {v.line}: " if v.line is not None else ""
+            click.echo(f"  - {line}{v.message}")
+        suggestions = sorted({v.suggestion for v in group if v.suggestion})
+        if len(suggestions) == 1:
+            click.echo(f"  → {suggestions[0]}")
+        click.echo()
 
 
 def _group_ci_violations(violations: list) -> list[list]:
@@ -2528,6 +2604,7 @@ def status(
     if as_json:
         payload = {
             "version": ver,
+            "python_version": python_version(),
             "installed_version": installed,
             "project_dir": project_dir,
             "scope": {"session_id": session_id, "platform": platform},
@@ -2619,7 +2696,7 @@ def status(
         )
         return
 
-    click.echo(f"AgentLint v{ver}")
+    click.echo(f"AgentLint v{ver}  ·  Python {python_version()}")
     if installed != ver:
         click.echo(f"Installed distribution {installed} differs from the active engine.")
     click.echo(f"Install: {install_kind} ({' '.join(update_cmd)})")

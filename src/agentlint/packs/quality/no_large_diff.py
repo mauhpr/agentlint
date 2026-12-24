@@ -10,22 +10,13 @@ single-write documents.
 
 from __future__ import annotations
 
-import fnmatch
 import os
 
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
+from agentlint.packs.file_patterns import exempt_test_file
 
 _DEFAULT_MAX_ADDED = 200
 _DEFAULT_MAX_REMOVED = 100
-
-_DEFAULT_TEST_PATTERNS = [
-    "test_*",
-    "*_test.*",
-    "*.spec.*",
-    "*.test.*",
-    "*_spec.*",
-    "conftest.py",
-]
 
 _DEFAULT_CODE_EXTENSIONS = {
     ".py",
@@ -58,12 +49,6 @@ _DEFAULT_MIGRATION_PATHS: tuple[str, ...] = (
 )
 
 
-def _is_test_file(file_path: str, patterns: list[str]) -> bool:
-    """Check if file_path basename matches any test file pattern."""
-    basename = os.path.basename(file_path)
-    return any(fnmatch.fnmatch(basename, p) for p in patterns)
-
-
 def _is_migration_file(file_path: str, migration_paths: list[str]) -> bool:
     """Return True if ``file_path`` falls under any migration path fragment."""
     normalised = file_path.replace("\\", "/")
@@ -72,7 +57,7 @@ def _is_migration_file(file_path: str, migration_paths: list[str]) -> bool:
 
 class NoLargeDiff(Rule):
     id = "no-large-diff"
-    description = "Warns when a single edit adds or removes too many lines"
+    description = "Warns when an edit or Git comparison adds or removes too many lines per file"
     severity = Severity.WARNING
     events = [HookEvent.POST_TOOL_USE]
     pack = "quality"
@@ -97,11 +82,8 @@ class NoLargeDiff(Rule):
                 return []
 
         # Exempt test files — comprehensive tests should not be penalized
-        exempt_tests = rule_config.get("exempt_test_files", True)
-        if exempt_tests and context.file_path:
-            patterns = rule_config.get("test_file_patterns", _DEFAULT_TEST_PATTERNS)
-            if _is_test_file(context.file_path, patterns):
-                return []
+        if exempt_test_file(context.file_path, rule_config):
+            return []
 
         # Exempt migrations — a 220-line Alembic migration is a single
         # conceptual unit. The same ``migration_paths`` key is honoured
@@ -124,7 +106,11 @@ class NoLargeDiff(Rule):
 
         if context.diff_counts is not None:
             added, removed = context.diff_counts
+            scope = "in this Git comparison"
+            limit_label = "per-file total, max"
         else:
+            scope = "in a single edit"
+            limit_label = "max"
             lines_after = content_after.splitlines()
             lines_before = content_before.splitlines() if content_before else []
 
@@ -137,7 +123,7 @@ class NoLargeDiff(Rule):
             violations.append(
                 Violation(
                     rule_id=self.id,
-                    message=f"{added} lines added in a single edit (max {max_added})",
+                    message=f"{added} lines added {scope} ({limit_label} {max_added})",
                     severity=self.severity,
                     file_path=context.file_path,
                     suggestion="Break into smaller, reviewable changes",
@@ -152,7 +138,7 @@ class NoLargeDiff(Rule):
                     message=(
                         f"Deleting file removes {removed} lines (max {max_removed})"
                         if deleting
-                        else f"{removed} lines removed in a single edit (max {max_removed})"
+                        else f"{removed} lines removed {scope} ({limit_label} {max_removed})"
                     ),
                     severity=self.severity,
                     file_path=context.file_path,

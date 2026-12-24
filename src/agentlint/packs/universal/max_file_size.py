@@ -6,6 +6,7 @@ import json
 from pathlib import PurePath
 
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
+from agentlint.packs.file_patterns import exempt_test_file
 
 _WRITE_TOOLS = {"Write", "Edit"}
 
@@ -29,9 +30,12 @@ class MaxFileSize(Rule):
         if content is None:
             return []
 
+        rule_config = context.config.get(self.id, {})
+        if exempt_test_file(context.file_path, rule_config):
+            return []
+
         # JSON is structured data: pretty-printing a receipt must not turn it
         # into an oversized code module. Other rules still inspect its content.
-        rule_config = context.config.get(self.id, {})
         if (
             rule_config.get("exempt_json_data", True)
             and PurePath(context.file_path or "").suffix.lower() == ".json"

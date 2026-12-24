@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## v2.14.0 (2026-12-24) — Python analysis and change-aware reports
+
+- CI reports the engine's Python version and names the rule, file, snapshot and line when analysis is skipped or partial. A known guard that cannot be verified still raises a warning. Migration checks retain their whole-file fallback.
+- Migration checks distinguish executable calls from comments and strings, inspect nested arguments, and check that a direct rollback recreates the same table and schema.
+- The Python shell rule checks actual calls and common import aliases, including nested arguments. Quoted examples no longer trigger a denial. Incomplete edits and dynamically executed Python retain conservative text checks.
+- `no-unnecessary-async` uses Python's syntax tree, reports the actual definition line, and recognizes async iteration, context managers, generators, interface stubs and FastAPI callbacks. Comments, strings and nested functions no longer count as awaits in the enclosing function.
+- CI puts new findings first and collapses unchanged advisory findings from comparable checks. Use `--show-existing` for details or `--format json` for all findings. Every error remains visible and affects the exit code. External commands run only on the selected input.
+- Both size rules recognize Kotlin, Swift and Java test filenames alongside the existing test patterns. Set `exempt_test_files: false` per rule to include test files. Git line counts in size warnings are per-file totals across the comparison.
+
+Use the same Python version for AgentLint locally and in CI. For example, projects using Python 3.14 syntax can run `uvx --python 3.14 --from agentlint==2.14.0 agentlint ci --staged`.
+
 ## v2.13.1 (2026-12-24) — External check inputs and clearer diagnostics
 
 - CI identifies the engine, policy sources, Git comparison and input for each external check. When checkout files differ from the scanned snapshot, CI explains the mismatch and keeps all checker findings.

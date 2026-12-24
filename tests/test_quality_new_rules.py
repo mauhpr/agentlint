@@ -6,6 +6,7 @@ from agentlint.models import HookEvent, RuleContext
 from agentlint.packs.quality.naming_conventions import NamingConventions
 from agentlint.packs.quality.no_file_creation_sprawl import NoFileCreationSprawl
 from agentlint.packs.quality.no_large_diff import NoLargeDiff
+from agentlint.packs.universal.max_file_size import MaxFileSize
 
 
 def _make_context(
@@ -33,6 +34,39 @@ def _make_context(
 
 
 class TestNoLargeDiff:
+    def test_consistent_test_exemptions_in_both_size_rules(self):
+        for rule in (NoLargeDiff(), MaxFileSize()):
+            for name in (
+                "test_session.py",
+                "SampleTest.kt",
+                "SampleTests.kt",
+                "SampleTest.swift",
+                "SampleTests.swift",
+                "AccountUITests.swift",
+                "SessionTest.java",
+                "panel.test.tsx",
+            ):
+                ctx = _make_context(file_path="src/" + name, file_content="x\n" * 501)
+                assert not rule.evaluate(ctx), name
+                ctx.config = {rule.id: {"exempt_test_files": False}}
+                assert rule.evaluate(ctx), name
+                ctx.config = {rule.id: {"test_file_patterns": ["Spec*"]}}
+                assert rule.evaluate(ctx), name
+            for name in ("Latest.kt", "Contest.swift", "SessionTestHelper.kt", "TestMain.swift"):
+                assert rule.evaluate(_make_context(file_path=name, file_content="x\n" * 501)), name
+
+    def test_git_stats_are_per_file_totals(self):
+        ctx = _make_context(file_content="new\n" * 220, file_content_before="old\n" * 110)
+        ctx.diff_counts = (220, 110)
+        findings = NoLargeDiff().evaluate(ctx)
+        assert len(findings) == 2
+        for finding in findings:
+            assert "per-file total" in finding.message
+            assert "single edit" not in finding.message
+        ctx.diff_counts = None
+        ctx.file_content_before = ""
+        assert "single edit" in NoLargeDiff().evaluate(ctx)[0].message
+
     def test_file_deletion_warning_describes_cleanup(self):
         ctx = _make_context(file_content="", file_content_before="line\n" * 111)
         ctx.tool_input["patch_action"] = "delete"

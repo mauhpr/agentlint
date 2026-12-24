@@ -273,6 +273,8 @@ The action proceeds in standard mode. Split a distinct responsibility into anoth
 **Config options:**
 - `limit` — Maximum lines (default: `500`)
 - `allow_paths` — Skip this rule for matching files (e.g., `["**/hybrid_parser.py"]`)
+- `exempt_test_files` defaults to `true`. Set it to `false` to enforce the limit on test files.
+- `test_file_patterns` replaces the default [test filename patterns](#no-large-diff) for this rule.
 - `exempt_json_data` — Exempt `.json` files whose content parses as valid JSON (default: `true`). Set `false` to count their lines too. Other rules still inspect JSON content.
 
 ### `no-compromised-dependency`
@@ -508,7 +510,7 @@ Code-review style checks. Always active.
 | [`no-dead-imports`](#no-dead-imports) | INFO | PostToolUse | Detects unused imports in Python and JS/TS files |
 | [`no-error-handling-removal`](#no-error-handling-removal) | WARNING | PreToolUse | Warns when error handling patterns (try/except, .catch) are removed |
 | [`no-file-creation-sprawl`](#no-file-creation-sprawl) | WARNING | PostToolUse | Warns when too many new files are created in a session |
-| [`no-large-diff`](#no-large-diff) | WARNING | PostToolUse | Warns when a single edit adds or removes too many lines |
+| [`no-large-diff`](#no-large-diff) | WARNING | PostToolUse | Warns when an edit or Git comparison adds or removes too many lines per file |
 | [`self-review-prompt`](#self-review-prompt) | INFO | Stop | Injects a self-review prompt at session end to catch bugs |
 <!-- END GENERATED: pack-quality -->
 
@@ -549,6 +551,8 @@ Detects unused imports in Python and JS/TS files after Write/Edit. Uses a grace 
 
 Warns when error handling patterns (`try/except`, `.catch()`, null checks) are removed from existing code. Uses diff-based detection via `file_content_before`.
 
+If either Python snapshot fails to parse, the rule reports incomplete analysis. If the original guard is known and the edited file cannot be parsed, the rule warns that the guard still needs verification. The line number on a removal refers to the original file.
+
 ### `no-file-creation-sprawl`
 
 Warns when too many new files are created in a single session. Files
@@ -565,7 +569,8 @@ file sprawl rather than routine additions.
 
 ### `no-large-diff`
 
-Warns when a single Write/Edit adds or removes too many lines. Test
+Warns when a single Write/Edit adds or removes too many lines. In CI, additions
+and removals are per-file totals across the Git comparison. Test
 files, non-code files (`.md`, `.yml`, `.json`, etc.), and migration
 files (`alembic/versions/`, `migrations/versions/`, `db/migrate/`) are
 exempt by default — a single migration is one conceptual unit even at
@@ -575,7 +580,7 @@ exempt by default — a single migration is one conceptual unit even at
 - `max_lines_added` — Maximum lines added (default: `200`)
 - `max_lines_removed` — Maximum lines removed (default: `100`)
 - `exempt_test_files` — Skip test files (default: `true`)
-- `test_file_patterns` — Glob patterns matching test file basenames (default: `["test_*", "*_test.*", "*.spec.*", "*.test.*", "*_spec.*", "conftest.py"]`)
+- `test_file_patterns` replaces the default basename patterns. Both size rules recognize `test_*`, `*_test.*`, `*.spec.*`, `*.test.*`, `*_spec.*`, `conftest.py` and names ending in `Test` or `Tests` before `.kt`, `.swift` or `.java`. For example, `SessionUITests.swift` is exempt while `SessionTestHelper.kt` is checked.
 - `migration_paths` — Path fragments for migration exemption
   (default: `["alembic/versions/", "migrations/versions/", "db/migrate/"]`).
   Honors a top-level `migration_paths` global config too — same key as
@@ -595,7 +600,7 @@ Activates automatically when `pyproject.toml` or `setup.py` exists.
 | [`no-bare-except`](#no-bare-except) | WARNING | PreToolUse | Prevents bare except: clauses that catch all exceptions |
 | [`no-dangerous-migration`](#no-dangerous-migration) | WARNING | PreToolUse | Warns about dangerous database migration operations |
 | [`no-sql-injection`](#no-sql-injection) | ERROR | PreToolUse | Prevents SQL injection via string interpolation |
-| [`no-unnecessary-async`](#no-unnecessary-async) | INFO | PostToolUse | Flags async functions that don't use await |
+| [`no-unnecessary-async`](#no-unnecessary-async) | INFO | PostToolUse | Flags async functions without asynchronous work in their own scope |
 | [`no-unsafe-shell`](#no-unsafe-shell) | ERROR | PreToolUse | Prevents unsafe shell execution via subprocess with shell=True |
 | [`no-wildcard-import`](#no-wildcard-import) | WARNING | PreToolUse | Prevents wildcard imports that pollute the namespace |
 <!-- END GENERATED: pack-python -->
@@ -614,12 +619,16 @@ files (dropping columns, renaming tables, etc.).
 
 **Scope-aware:** operations are evaluated within their
 enclosing function. An `op.drop_column()` or `op.drop_table()` inside
-`def downgrade()` is the expected inverse of an upgrade and does not
-fire — tests and rollback workflows depend on it. The rule still warns
-when an `upgrade()` performs an irreversible operation without a
-corresponding `create_table()` *in `downgrade()`*. Falls back to whole-
-file scanning on `SyntaxError` so malformed migrations still get
-best-effort checks rather than crashing.
+`def downgrade()` is the expected inverse of an upgrade. For a table drop
+in `upgrade()`, the rule looks for a direct `op.create_table()` with the same
+literal table and schema in `downgrade()`. A dynamic identifier or an
+indirect rollback needs manual verification. Matching a name does not
+establish data recovery.
+
+Python syntax distinguishes operations from comments and strings, and
+preserves the line of a call with nested arguments. If the file cannot
+be parsed, the rule reports partial analysis and scans the whole file
+for risky patterns.
 
 **Config options:**
 - `migration_paths` — Custom path markers for migration files (default: detects `migration`, `alembic`, `versions` in path)
@@ -648,14 +657,23 @@ Use your driver's parameter syntax. This rule uses text patterns; it does not de
 
 ### `no-unnecessary-async`
 
-Flags `async def` functions that never use `await`. Skips test files and stub/abstract implementations.
+Reports the `async def` line when a function has no asynchronous work in its
+own body. The Python syntax tree distinguishes `await`, async context managers,
+iteration, comprehensions and async generators from comments, strings or work
+in nested functions. Nested functions get their own check. Test files,
+declaration stubs and abstract implementations are exempt.
 
 **Config options:**
-- `ignore_decorators` — Additional decorator names to skip (default: merges with `property`, `override`, `abstractmethod`)
+- `ignore_decorators` adds names to `property`, `override`, `abstractmethod` and `overload`.
+- `ignore_fastapi_routes` defaults to `true`. Set it to `false` to check FastAPI routes, exception handlers, middleware and callbacks with dependency parameters too.
 
 ### `no-unsafe-shell`
 
-Blocks unsafe shell execution via `subprocess` with `shell=True` and `os` module shell functions.
+Blocks Python calls to `os.system`, `os.popen` and common `subprocess` functions
+with `shell=True`. The syntax tree distinguishes executable calls from quoted
+examples, including in tests. The rule recognizes simple import aliases and
+multiline arguments. It retains a conservative text check for incomplete
+edits and code passed to Python execution functions.
 
 **Config options:**
 - `allow_shell_true` — Allow subprocess calls with `shell=True` (default: `false`)
