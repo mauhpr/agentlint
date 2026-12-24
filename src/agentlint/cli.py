@@ -42,7 +42,7 @@ from agentlint.agents_md import (
     merge_with_existing,
     parse_agents_md,
 )
-from agentlint.ci_changes import changes
+from agentlint.ci_changes import CIScan, changes
 from agentlint.cli_queue import register_queue_commands
 from agentlint.config import load_config
 from agentlint.detector import detect_stack
@@ -649,11 +649,12 @@ def _record_test_evidence(context) -> None:
         assessment = assess_test(context)
         if not assessment or assessment[1] != "passed":
             return
-        repo = operation_workspace(context, assessment[0])
+        command, _ = assessment
+        repo = operation_workspace(context, command)
         if repo:
             write_receipt(
                 "test-run",
-                command=assessment[0],
+                command=command,
                 exit_code=exit_status(context.tool_response),
                 repo=repo,
                 agent_id=context.agent_id,
@@ -1088,6 +1089,29 @@ def check_patch(patch_file, project_dir: str | None, cwd: str | None, as_json: b
     sys.exit(1 if blocked else 0)
 
 
+def _print_test_reasons(reasons: dict) -> None:
+    for outcome, counts in reasons.items():
+        for reason, count in counts.items():
+            click.echo(f"    {count} {outcome} — {reason}")
+
+
+def _provenance(config) -> dict:
+    """Identify the loaded engine and ordered sources, without policy contents."""
+    sources = list(config.layers) or [{"kind": "built-in"}]
+    policy = _agentchute_policy_metadata()
+    if policy["cached"]:
+        sources.append({"kind": "AgentChute cache", "version": policy["version"]})
+    return {"engine_version": __version__, "policy_sources": sources}
+
+
+def _print_provenance(metadata: dict) -> None:
+    sources = ", ".join(
+        f"{source['kind']} {source.get('path') or source.get('version') or ''}".strip()
+        for source in metadata["policy_sources"]
+    )
+    click.echo(f"AgentLint {metadata['engine_version']}  ·  policy {sources}")
+
+
 @main.command()
 @click.option("--project-dir", default=None, help="Repository to show evidence for")
 @click.option("--json", "as_json", is_flag=True, help="Emit JSON")
@@ -1106,17 +1130,26 @@ def evidence(project_dir: str | None, as_json: bool, session_id: str | None):
     from agentlint.session import drift_diagnostics
 
     groups = drift_diagnostics(project_dir, session_id, None)
+    metadata = _provenance(config)
     totals = {
         k: sum(row["test_results"][k] for row in groups)
         for k in ("passed", "failed", "skipped", "unknown")
     }
+    reasons = {}
+    for group in groups:
+        for outcome, counts in group["test_reasons"].items():
+            combined = reasons.setdefault(outcome, {})
+            for reason, count in counts.items():
+                combined[reason] = combined.get(reason, 0) + count
     if as_json:
         click.echo(
             json.dumps(
                 {
+                    **metadata,
                     "repo": os.path.realpath(project_dir),
                     "head": git_head(project_dir),
                     "session_test_runs": totals,
+                    "session_test_reasons": reasons,
                     "receipts": [
                         {k: v for k, v in r.items() if not k.startswith("_")} for r in receipts
                     ],
@@ -1125,10 +1158,12 @@ def evidence(project_dir: str | None, as_json: bool, session_id: str | None):
             )
         )
         return
+    _print_provenance(metadata)
     click.echo(
         f"Evidence for {os.path.realpath(project_dir)} (HEAD {git_head(project_dir) or 'unknown'}):"
     )
     click.echo("  Session test runs " + ", ".join(f"{v} {k}" for k, v in totals.items()))
+    _print_test_reasons(reasons)
     for kind, label in LEVEL_LABELS.items():
         latest = next((r for r in receipts if r["kind"] == kind), None)
         click.echo(f"  {label:<20} {describe(latest) if latest else 'none'}")
@@ -1243,7 +1278,7 @@ def approve_revoke(grant_id):
 @click.option("--format", "output_format", default="text", type=click.Choice(["text", "json"]))
 def ci(diff: str | None, staged: bool, project_dir: str | None, output_format: str):
     """Scan changed files and report violations for CI pipelines."""
-    project_dir = _resolve_project_dir(project_dir)
+    project_dir = os.path.abspath(_resolve_project_dir(project_dir))
 
     if staged and diff:
         raise click.UsageError("--staged and --diff are mutually exclusive")
@@ -1258,6 +1293,16 @@ def ci(diff: str | None, staged: bool, project_dir: str | None, output_format: s
     )
     config = load_config(project_dir)
     rules = load_project_rules(config, project_dir)
+    scan = CIScan(project_dir, diff, staged)
+    metadata = {
+        **_provenance(config),
+        "snapshot": scan.snapshot,
+        "diff": diff,
+        "external_checks": scan.external_checks,
+    }
+    if output_format == "text":
+        _print_provenance(metadata)
+        click.echo(f"Scan input {scan.snapshot}" + (f" ({diff})" if diff else ""))
     try:
         from agentlint.agentchute.policy import missing_required_packs
 
@@ -1266,6 +1311,7 @@ def ci(diff: str | None, staged: bool, project_dir: str | None, output_format: s
         missing_packs = []
     if missing_packs:
         message = {
+            **metadata,
             "violations": [
                 {
                     "rule_id": "agentchute-required-pack",
@@ -1322,6 +1368,8 @@ def ci(diff: str | None, staged: bool, project_dir: str | None, output_format: s
                     file_content_before=change.before,
                     diff_counts=(change.added, change.removed),
                     ci_project_commands=project_commands,
+                    ci_scan=scan,
+                    ci_snapshot_bytes=change.snapshot_bytes,
                     config=effective_config.rules,
                 )
                 result = engine.evaluate(context)
@@ -1342,6 +1390,7 @@ def ci(diff: str | None, staged: bool, project_dir: str | None, output_format: s
         click.echo(
             json.dumps(
                 {
+                    **metadata,
                     "violations": [v.to_dict() for v in all_violations],
                     "files_scanned": scanned,
                     **counts,
@@ -1358,7 +1407,19 @@ def ci(diff: str | None, staged: bool, project_dir: str | None, output_format: s
             f"{counts['files_binary']} binary, {counts['files_deleted']} deleted, "
             f"{counts['files_unreadable']} unreadable (+{counts['lines_added']} -{counts['lines_removed']})"
         )
-        if not all_violations:
+        if scan.external_checks:
+            click.echo("External checks (working directory is the checkout)")
+            for check in scan.external_checks:
+                path = check["file_path"] or "project"
+                click.echo(f"  {check['name']}  {path}  input={check['input']}  {check['status']}")
+                for key in ("diagnostic", "reason"):
+                    if check.get(key):
+                        click.echo(f"    {check[key]}")
+        if not all_violations and any(
+            "diagnostic" in row or "reason" in row for row in scan.external_checks
+        ):
+            click.echo("No rule findings. Review the external check diagnostics above.")
+        elif not all_violations:
             click.echo(f"Clean — {scanned} files scanned, {total_evaluated} rules evaluated.")
         else:
             for group in _group_ci_violations(all_violations):
@@ -2399,7 +2460,7 @@ def observe(event: str, adapter: str, project_dir: str | None):
 @click.option("--session-id", default=None, help="Filter observations to one requesting session")
 @click.option("--conversation", default=None, help="Alias for --session-id")
 @click.option("--platform", default=None, help="Filter observations to one host platform")
-@click.option("--summary", is_flag=True, help="Compact status and current observed blockers")
+@click.option("--summary", is_flag=True, help="Compact status and recent host observations")
 @click.option(
     "--section",
     multiple=True,
@@ -2429,10 +2490,11 @@ def status(
     from agentlint.coverage import describe
 
     project_dir = _resolve_project_dir(project_dir)
+    ver = __version__
     try:
-        ver = get_version("agentlint")
+        installed = get_version("agentlint")
     except Exception:
-        ver = "dev"
+        installed = "dev"
     install_kind, update_cmd = _detect_update_command()
     if conversation and session_id and conversation != session_id:
         raise click.UsageError("--conversation and --session-id must name the same session")
@@ -2453,10 +2515,10 @@ def status(
         project_dir, session_id=session_id, platform=platform, limit=limit, offset=offset
     )
 
-    blockers = [
+    observed_requests = [
         item
         for item in activity["actions"]
-        if item["state"] == "awaiting_approval" and not item["stale"]
+        if item["state"] == "awaiting_approval" and item["approval_status"] == "observed_only"
     ]
     if diagnostics:
         from agentlint.session import drift_diagnostics
@@ -2466,6 +2528,7 @@ def status(
     if as_json:
         payload = {
             "version": ver,
+            "installed_version": installed,
             "project_dir": project_dir,
             "scope": {"session_id": session_id, "platform": platform},
             "agents": {
@@ -2487,6 +2550,7 @@ def status(
                     "activity": {
                         "retained": activity["total"],
                         "live_host_state": "unconfirmed",
+                        "confirmed_pending": None,
                         "error": activity["error"],
                         "observed_blockers": [
                             {
@@ -2496,6 +2560,8 @@ def status(
                                     "session_id",
                                     "agent_id",
                                     "approval_owner",
+                                    "approval_status",
+                                    "needs_click",
                                     "state",
                                     "action_summary",
                                     "observed_at",
@@ -2503,7 +2569,7 @@ def status(
                                     "next_action",
                                 )
                             }
-                            for item in blockers[:5]
+                            for item in observed_requests[:5]
                         ],
                         "unknown_states_on_page": sum(
                             item["state"] == "unknown" for item in activity["actions"]
@@ -2524,7 +2590,11 @@ def status(
                         },
                     },
                     "agents": {p: {"state": c.state} for p, c in coverage.items() if p in detected},
-                    "policy": {"active_rules": len(rules), "drift": policy["drift"]},
+                    "policy": {
+                        "active_rules": len(rules),
+                        "drift": policy["drift"],
+                        "layers": config.layers,
+                    },
                     "cloud": {
                         "state": cloud["state"],
                         "retained_events": cloud["queue"]["pending"],
@@ -2550,13 +2620,18 @@ def status(
         return
 
     click.echo(f"AgentLint v{ver}")
+    if installed != ver:
+        click.echo(f"Installed distribution {installed} differs from the active engine.")
     click.echo(f"Install: {install_kind} ({' '.join(update_cmd)})")
     click.echo(f"Project config: {'ok' if config_ok else 'missing'}")
     if summary:
         click.echo(
-            f"Observed host requests: {len(blockers)} on this history page; live state unconfirmed"
+            "Policy " + (", ".join(layer["path"] for layer in config.layers) or "built-in defaults")
         )
-        for item in blockers[:5]:
+        click.echo(
+            f"Observed host requests: {len(observed_requests)} on this history page; live state unconfirmed"
+        )
+        for item in observed_requests[:5]:
             click.echo(f"  #{item['observation_id']} {item['state']}: {item['next_action']}")
         if past_blocks:
             click.echo(
@@ -2584,7 +2659,8 @@ def status(
                 f"host={item['state']}{' (stale observation)' if item['stale'] else ''}; "
                 f"owner={item['approval_owner'] or 'unknown (host UI)'}; "
                 f"correlation={item['correlation']}; observed={item['observed_at']:.0f} "
-                f"({item['age_seconds']:.0f}s ago); actionable=unconfirmed; "
+                f"({item['age_seconds']:.0f}s ago); approval={item['approval_status']}; "
+                f"actionable={'no' if item['actionable'] is False else 'unconfirmed'}; "
                 f"action={item.get('action_summary', '[not recorded]')}; "
                 f"next={item['next_action']}"
             )
@@ -2693,6 +2769,7 @@ def status(
             click.echo(
                 "  Test runs " + ", ".join(f"{v} {k}" for k, v in group["test_results"].items())
             )
+            _print_test_reasons(group["test_reasons"])
             for path in group["edited_files"]:
                 click.echo(f"    {path}")
         for note in cloud["notes"]:

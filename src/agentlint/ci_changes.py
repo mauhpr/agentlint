@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import os
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 
 
@@ -17,6 +18,67 @@ class Change:
     removed: int = 0
     skipped: str | None = None
     tool: str = "Write"
+    snapshot_bytes: bytes | None = None
+
+
+def _checkout_bytes(root: str, filename: str) -> bytes:
+    path = Path(filename)
+    if (
+        path.is_symlink()
+        or not path.is_file()
+        or not path.resolve().is_relative_to(Path(root).resolve())
+    ):
+        raise OSError("not a regular project file")
+    with open(path, "rb") as stream:
+        return stream.read()
+
+
+def _snapshot_source(diff: str | None, staged: bool) -> str:
+    if staged:
+        return "staged"
+    return "commit" if diff and ".." in diff else "checkout"
+
+
+@dataclass
+class CIScan:
+    """Input identity and command results shared by one CI invocation."""
+
+    root: str
+    diff: str | None
+    staged: bool
+    external_checks: list[dict] = field(default_factory=list)
+
+    @property
+    def snapshot(self) -> str:
+        return _snapshot_source(self.diff, self.staged)
+
+    @cached_property
+    def _project_matches(self) -> bool | None:
+        # Commands without a file argument may inspect a *different* tracked
+        # path, even when their first matching file is identical.
+        args = ["diff", "--quiet", "--no-ext-diff", "--no-textconv"]
+        if self.diff:
+            tip = self.diff.rsplit("..", 1)[-1] or "HEAD"
+            if tip.startswith("-"):
+                return None
+            args.append(tip)
+        try:
+            _git(self.root, *args, "--", ".")
+        except subprocess.CalledProcessError as exc:
+            return False if exc.returncode == 1 else None
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return True
+
+    def checkout_matches(self, path: str | None, blob: bytes | None) -> bool | None:
+        if self.snapshot == "checkout":
+            return True
+        if path is None:
+            return self._project_matches
+        try:
+            return _checkout_bytes(self.root, path) == blob
+        except (OSError, RuntimeError):
+            return False
 
 
 def _git(root: str, *args: str) -> bytes:
@@ -34,15 +96,7 @@ def _read(root: str, change: Change, old: str, new: str | None) -> Change:
     try:
         before = _git(root, "cat-file", "blob", old) if old.strip("0") else None
         if new is None:
-            path = Path(change.path)
-            if (
-                path.is_symlink()
-                or not path.is_file()
-                or not path.resolve().is_relative_to(Path(root).resolve())
-            ):
-                raise OSError("not a regular project file")
-            with open(path, "rb") as stream:
-                after = stream.read()
+            after = _checkout_bytes(root, change.path)
         else:
             after = _git(root, "cat-file", "blob", new)
         if b"\0" in after:
@@ -50,6 +104,8 @@ def _read(root: str, change: Change, old: str, new: str | None) -> Change:
         else:
             change.before = before.decode(errors="replace") if before is not None else None
             change.after = after.decode(errors="replace")
+            if new is not None:
+                change.snapshot_bytes = after
             if not old:
                 change.added = len(after.splitlines())
     except (OSError, subprocess.SubprocessError):
@@ -90,7 +146,7 @@ def changes(root: str, diff: str | None, staged: bool):
     else:
         # An unborn branch has no base commit. Compare against the empty tree.
         args.append(_git(root, "hash-object", "-t", "tree", "--stdin").decode().strip())
-    snapshot = staged or bool(diff and ".." in diff)
+    snapshot = _snapshot_source(diff, staged) != "checkout"
     fields = iter(_git(root, *args, "--").split(b"\0"))
     # --raw and --numstat emit two blocks in the same order. A rename
     # consumes two paths in each block, even when a path contains tabs.

@@ -2,17 +2,20 @@
 
 Generic subprocess integration — configure any CLI tool (linter, scanner,
 test runner, custom script) as a PostToolUse check. Non-zero exit codes
-become violations. All placeholder values are shell-escaped via shlex.quote().
+become violations. Placeholder data stays separate from shell source.
 """
 
 from __future__ import annotations
 
 import logging
 import subprocess
+import tempfile
+from contextlib import ExitStack
 from fnmatch import fnmatch
+from pathlib import Path
 
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
-from agentlint.template import build_template_context, resolve_template
+from agentlint.template import build_template_context, checker_command
 
 logger = logging.getLogger("agentlint")
 
@@ -27,6 +30,49 @@ _SEVERITY_MAP = {
     "warning": Severity.WARNING,
     "info": Severity.INFO,
 }
+
+
+def _snapshot_path(context: RuleContext, template_ctx: dict[str, str], stack: ExitStack) -> str:
+    """Provide a private copy of the actual Git blob, never reconstructed text."""
+    path = template_ctx.get("file.path")
+    if not path:
+        raise ValueError("Snapshot input requires a file within the project")
+    if not context.ci_scan or context.ci_scan.snapshot == "checkout":
+        return path
+    if context.ci_snapshot_bytes is None:
+        raise ValueError("Git snapshot bytes unavailable")
+    directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="agentlint-"))
+    target = Path(directory, Path(path).name)
+    target.write_bytes(context.ci_snapshot_bytes)
+    target.chmod(0o400)
+    return str(target)
+
+
+def _check_input(context: RuleContext, name: str, file_path: str | None, keys: set[str]) -> dict:
+    scan = context.ci_scan
+    use_snapshot = "file.snapshot" in keys
+    report = {
+        "name": name,
+        "file_path": context.relative_file_path if file_path else None,
+        "input": scan.snapshot if scan and use_snapshot else "checkout",
+        "status": "skipped",
+    }
+    if scan:
+        scan.external_checks.append(report)
+        checkout_path = keys & {"file.path", "file.relative"}
+        if not use_snapshot or checkout_path:
+            matches = scan.checkout_matches(
+                file_path if checkout_path else None, context.ci_snapshot_bytes
+            )
+            if use_snapshot and scan.snapshot != "checkout":
+                report["input"] = f"{scan.snapshot}+checkout"
+            if matches is not True:
+                detail = "differs from" if matches is False else "could not be compared with"
+                report["diagnostic"] = (
+                    f"Checkout {detail} the {scan.snapshot} snapshot. "
+                    "Use {file.snapshot} for the scanned file or run in a matching checkout."
+                )
+    return report
 
 
 def _filter_diff_violations(
@@ -113,6 +159,10 @@ class CliIntegration(Rule):
             if context.tool_name not in on_tools:
                 continue
 
+            command_template = cmd_config.get("command", "")
+            keys = _extract_placeholders(command_template)
+            per_file = any(key.startswith("file.") for key in keys)
+
             # Filter by file glob
             glob_pattern = cmd_config.get("glob", _DEFAULT_GLOB)
             file_path = context.file_path
@@ -120,26 +170,15 @@ class CliIntegration(Rule):
                 rel = template_ctx.get("file.relative", "")
                 if not fnmatch(rel, glob_pattern) and not fnmatch(file_path, glob_pattern):
                     continue
-            elif any(
-                k.startswith("file.") for k in _extract_placeholders(cmd_config.get("command", ""))
-            ):
-                # Command uses file placeholders but no file path available — skip
-                continue
-
-            # Resolve command template
-            command_template = cmd_config.get("command", "")
-            resolved = resolve_template(command_template, template_ctx)
-            if resolved is None:
+            elif per_file:
                 continue
 
             if (
                 context.ci_project_commands is not None
                 and cmd_config.get("scope") == "project"
-                and not any(
-                    key.startswith("file.") for key in _extract_placeholders(command_template)
-                )
+                and not per_file
             ):
-                key = (name, resolved)
+                key = (name, command_template)
                 if key in context.ci_project_commands:
                     continue
                 context.ci_project_commands.add(key)
@@ -153,71 +192,86 @@ class CliIntegration(Rule):
             max_output = cmd_config.get("max_output", global_max_output)
             mode = cmd_config.get("mode", "check")
 
+            report = _check_input(context, name, file_path, keys)
+            snapshot_path = None
             try:
-                result = subprocess.run(
-                    resolved,
-                    shell=True,
-                    cwd=context.project_dir,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                )
+                with ExitStack() as stack:
+                    inputs = template_ctx
+                    if "file.snapshot" in keys:
+                        if mode != "check":
+                            raise ValueError("{file.snapshot} requires check mode")
+                        snapshot_path = _snapshot_path(context, template_ctx, stack)
+                        inputs = {**template_ctx, "file.snapshot": snapshot_path}
+                    resolved = checker_command(command_template, inputs)
+                    if resolved is None:
+                        report["reason"] = "Unresolved command placeholder"
+                        continue
+                    argv, env = resolved
+                    result = subprocess.run(
+                        argv,
+                        env=env,
+                        cwd=context.project_dir,
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                        timeout=timeout,
+                    )
             except subprocess.TimeoutExpired:
                 logger.warning("CLI command '%s' timed out after %ds", name, timeout)
-                continue
-            except (FileNotFoundError, OSError) as exc:
-                logger.warning("CLI command '%s' failed to start: %s", name, exc)
-                continue
+                report.update(status="timeout", reason=f"Timed out after {timeout}s")
+            except (OSError, ValueError) as exc:
+                logger.warning("CLI command '%s' could not run: %s", name, exc)
+                report.update(status="error", reason=str(exc))
+            else:
+                report["status"] = "passed" if result.returncode == 0 else "failed"
 
-            # auto-fix mode: run silently, only warn on actual failure
-            if mode == "auto-fix":
-                if result.returncode != 0:
-                    output = "\n".join(
-                        part.strip()
-                        for part in (result.stdout, result.stderr)
-                        if part and part.strip()
-                    )
-                    if output and len(output) > max_output:
-                        output = output[:max_output] + "..."
+            if report["status"] in {"timeout", "error"}:
+                if "file.snapshot" in keys:
                     violations.append(
                         Violation(
                             rule_id=f"{self.id}/{name}",
-                            message=output or f"Auto-fix failed with code {result.returncode}",
+                            message=report["reason"],
                             severity=severity,
                             file_path=file_path,
-                            suggestion=f"Run `{command_template}` manually to debug",
                         )
                     )
-                else:
-                    logger.debug("Auto-fix '%s' succeeded on %s", name, file_path or "(no file)")
                 continue
 
-            if result.returncode != 0:
-                output = "\n".join(
-                    part.strip() for part in (result.stdout, result.stderr) if part and part.strip()
-                )
+            if result.returncode == 0:
+                continue
 
-                # diff_only: filter to changed lines only
-                if diff_only and file_path:
-                    output = _filter_diff_violations(
-                        output,
-                        context.file_content_before,
-                        context.file_content,
-                    )
-                    if not output:
-                        continue  # all violations were pre-existing
-
-                if len(output) > max_output:
-                    output = output[:max_output] + "..."
-                violations.append(
-                    Violation(
-                        rule_id=f"{self.id}/{name}",
-                        message=output or f"Command exited with code {result.returncode}",
-                        severity=severity,
-                        file_path=file_path,
-                        suggestion=f"Run `{command_template}` to see full output",
-                    )
+            output = "\n".join(
+                part.strip() for part in (result.stdout, result.stderr) if part and part.strip()
+            )
+            if snapshot_path and file_path:
+                output = output.replace(snapshot_path, file_path)
+            # Only compare line numbers when the checker saw the same file.
+            if (
+                mode != "auto-fix"
+                and diff_only
+                and file_path
+                and output
+                and "diagnostic" not in report
+            ):
+                output = _filter_diff_violations(
+                    output, context.file_content_before, context.file_content
                 )
+                if not output:
+                    report["status"] = "filtered"
+                    continue
+
+            if len(output) > max_output:
+                output = output[:max_output] + "..."
+            failure = "Auto-fix failed" if mode == "auto-fix" else "Command exited"
+            violations.append(
+                Violation(
+                    rule_id=f"{self.id}/{name}",
+                    message=output or f"{failure} with code {result.returncode}",
+                    severity=severity,
+                    file_path=file_path,
+                    suggestion=f"Run `{command_template}` to see full output",
+                )
+            )
 
         return violations
 

@@ -256,6 +256,7 @@ from dataclasses import dataclass, field  # noqa: E402
 
 _CONTROL_OPS = ("&&", "||", ";", "|", "&")
 _REDIRECT_RE = re.compile(r"^(\d*)(>>|>&|>|<&|<|&>>|&>)$")
+_BRACE_NAMES = re.compile(r"\{\w[\w.-]*(?:,\w[\w.-]*)+\}")
 
 
 @dataclass(frozen=True)
@@ -279,7 +280,7 @@ class Operation:
         return self.source
 
 
-def _tokenize(command: str) -> list[tuple[str, bool, int, int]] | None:
+def _tokenize(command: str, *, for_writes: bool = False) -> list[tuple[str, bool, int, int]] | None:
     """Split into (token, is_operator, start, end); None for unsupported syntax."""
     tokens: list[tuple[str, bool, int, int]] = []
     word: list[str] = []
@@ -301,6 +302,14 @@ def _tokenize(command: str) -> list[tuple[str, bool, int, int]] | None:
 
     while i < n:
         c = command[i]
+        # File guards need command boundaries even if a later path contains
+        # a brace list. Keep names opaque. Never use this to authorize a
+        # command, classify it as read-only, or prove a test ran.
+        if for_writes and c == "{" and (names := _BRACE_NAMES.match(command, i)):
+            begin()
+            word.append(names.group())
+            i = names.end()
+            continue
         if c in "\x00\r`$(){}":
             return None
         if c == "'":
@@ -537,13 +546,13 @@ _EXEC_SINKS = {
 }
 
 
-def split_operations(command: str) -> list[Operation] | None:
+def split_operations(command: str, *, for_writes: bool = False) -> list[Operation] | None:
     """Split a simple command list into classified operations.
 
     Returns None when the command contains syntax that is not fully modelled;
     callers must then keep matching against the raw command text.
     """
-    tokens = _tokenize(command)
+    tokens = _tokenize(command, for_writes=for_writes)
     if tokens is None:
         return None
     operations: list[Operation] = []

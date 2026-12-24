@@ -6,6 +6,8 @@ import os
 import re
 
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
+from agentlint.utils.shell import split_operations
+from agentlint.utils.shell_writes import output_redirects, write_operands
 
 _WRITE_TOOLS = {"Write", "Edit"}
 _BASH_TOOLS = {"Bash"}
@@ -16,16 +18,30 @@ _SAFE_SUFFIXES = (".example", ".template", ".sample")
 # .env filenames that should be blocked.
 _BLOCKED_RE = re.compile(r"(^|/)\.env(\.local|\.production|\.staging|\.development)?$")
 
-# Patterns that extract file paths from Bash commands targeting .env files.
-# Matches: cat > .env, echo ... > .env, tee .env, cp ... .env, sed -i ... .env,
-#          heredocs writing to .env, printf ... > .env
+# Fallback for unmodelled syntax such as heredocs and interpreter bodies.
 _BASH_ENV_TARGET_RE = re.compile(
     r"""(?:"""
-    r""">+\s*|tee\s+(?:-a\s+)?|cp\s+\S+\s+|mv\s+\S+\s+|sed\s+.*?\s+"""
-    r""")"""
-    r"""((?:\S*/)?\.env(?:\.local|\.production|\.staging|\.development)?)"""
-    r"""(?:\s|$|;|&&|\|)""",
+    r""">+[ \t]*|tee[ \t]+(?:-a[ \t]+)?|(?:cp|mv)[ \t]+[^\s;&|]+[ \t]+|"""
+    r"""sed[ \t]+(?:[^;&|\n]*[ \t])?(?:-[Enrbsuz]*[iI]\S*|--in-place\S*)[ \t]+"""
+    r"""(?:(?:'[^']*'|"[^"]*"|[^\s'";&|]+)[ \t]+)*"""
+    r""")['"]?"""
+    r"""((?:[^\s'";&|]*/)?\.env(?:\.local|\.production|\.staging|\.development)?)"""
+    r"""(?=[\s'";&|]|$)""",
 )
+
+
+def _bash_targets(command: str):
+    operations = split_operations(command, for_writes=True)
+    if operations is None:
+        yield from _BASH_ENV_TARGET_RE.findall(command)
+        return
+    for op in operations:
+        yield from output_redirects(op)
+        operands = write_operands(op)
+        if operands is not None:
+            yield from operands[1]
+        elif op.kind not in {"display", "read"}:
+            yield from _BASH_ENV_TARGET_RE.findall(op.source)
 
 
 def _is_safe_env_path(path: str) -> bool:
@@ -83,9 +99,8 @@ class NoEnvCommit(Rule):
         violations: list[Violation] = []
         seen: set[str] = set()
 
-        for match in _BASH_ENV_TARGET_RE.finditer(command):
-            env_path = match.group(1)
-            if env_path in seen:
+        for env_path in _bash_targets(command):
+            if env_path in seen or not _BLOCKED_RE.search(env_path):
                 continue
             seen.add(env_path)
             if not _is_safe_env_path(env_path):

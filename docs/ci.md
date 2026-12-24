@@ -54,11 +54,37 @@ rules:
       - name: lint
         command: ruff check {file.path}
         glob: "*.py"
+      - name: workflow-checksum
+        command: python scripts/check_workflow.py {file.snapshot}
+        glob: ".github/workflows/release.yml"
 ```
 
-External commands and project configuration use the current checkout. Run them
-in a clean checkout of the reviewed revision when they need identical inputs.
-Project-wide findings have no single file and skip line filtering.
+Choose the input that the checker accepts.
+
+| Command input | `ci --staged` | `ci --diff A...B` or `A..B` | Working-tree scans and hooks |
+| --- | --- | --- | --- |
+| `{file.path}` or a hardcoded path | Checkout | Checkout | Checkout |
+| `{file.snapshot}` | Index blob | B's blob | Checkout |
+
+Use placeholders as complete arguments. The checker template is trusted shell
+code. AgentLint binds input values separately from the program. For a Git
+snapshot, AgentLint passes a private, read-only temporary file with the
+original basename and exact bytes. The file disappears when the command ends.
+The checker must read its file argument. This placeholder requires `mode: check`
+and runs once per matching file. Use `{file.path}` for auto-fix commands.
+
+The working directory, policy, scripts and any other files the checker opens
+stay in the checkout. For a whole-project check that must see a specific
+revision, run in a clean checkout of that revision. AgentLint reports the input
+it supplies and cannot trace the files a program actually opens.
+
+CI prints the active engine and policy layers. JSON includes `engine_version`,
+`policy_sources`, `snapshot`, `diff` and `external_checks`. Each check lists
+its name, file (or null for project scope), input and status. A checkout
+mismatch adds a diagnostic and disables `diff_only` filtering for that result.
+For a command without a file argument, CI checks for tracked changes across
+the project. An input mismatch alone leaves the exit code unchanged.
+Project-wide findings always skip line filtering.
 
 ### Rule coverage
 

@@ -6,6 +6,10 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from agentlint.ci_changes import CIScan
 
 
 class Severity(Enum):
@@ -313,6 +317,8 @@ class RuleContext:
     # Only set by CI. Shared across matching files for one scan.
     ci_project_commands: set[tuple[str, str]] | None = None
     diff_counts: tuple[int, int] | None = None
+    ci_scan: CIScan | None = None
+    ci_snapshot_bytes: bytes | None = None
 
     @property
     def file_path(self) -> str | None:

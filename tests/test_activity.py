@@ -56,11 +56,15 @@ def test_parent_sees_pending_child_and_resume_preserves_one_request(tmp_path, ho
     assert len(before["actions"]) == 1
     action = before["actions"][0]
     assert action["state"] == "awaiting_approval"
+    assert action["approval_status"] == "observed_only"
+    assert action["needs_click"] is None and action["actionable"] is None
+    assert "only if the host" in action["next_action"]
     assert action["agent_id"] == "child-agent"
     assert action["approval_owner"] == "human"
     assert action["action_fingerprint"]
     resume = hook(tmp_path, "SessionStart", source="resume", tool_input={})
     assert "awaiting_approval" in resume.output
+    assert "observed earlier" in resume.output
     assert "do not interrupt or resubmit" in resume.output
     after = status(tmp_path)["actions"][0]
     assert {k: v for k, v in after.items() if k != "age_seconds"} == {
@@ -77,6 +81,10 @@ def test_completion_and_duplicate_notifications_do_not_reopen_approval(tmp_path,
     actions = status(tmp_path)["actions"]
     assert len(actions) == 1
     assert actions[0]["state"] == "completed"
+    assert actions[0]["approval_status"] == "resolved"
+    assert actions[0]["needs_click"] is False
+    details = CliRunner().invoke(main, ["status", "--history", "--project-dir", str(tmp_path)])
+    assert "actionable=no" in details.output and "No approval click needed" in details.output
 
 
 def test_block_failure_and_unknown_are_distinct(tmp_path, hook):
@@ -207,7 +215,9 @@ def test_approval_changes_delivered_once_and_status_does_not_consume(tmp_path, m
     observe(
         {**raw, "tool_response": {"exit_code": 0}}, event="PostToolUse", project_dir=str(tmp_path)
     )
-    assert "completed" in pending_context(str(tmp_path), "s")
+    notice = pending_context(str(tmp_path), "s")
+    assert "completed" in notice and "no approval click needed" in notice
+    assert "live state unconfirmed" not in notice
     assert pending_context(str(tmp_path), "s") is None
 
 
@@ -357,6 +367,8 @@ def test_status_json_summary_and_sections_are_conversation_scoped(tmp_path):
     data = json.loads(result.output)
     assert set(data) == {"version", "project_dir", "scope", "activity"}
     assert len(data["activity"]["observed_blockers"]) == 1
+    assert data["activity"]["confirmed_pending"] is None
+    assert data["activity"]["observed_blockers"][0]["needs_click"] is None
     assert len(data["activity"]["recent_agentlint_decisions"]) == 1
     assert data["activity"]["recent_agentlint_decisions"][0]["historical"] is True
     assert data["activity"]["live_host_state"] == "unconfirmed"
@@ -434,3 +446,13 @@ def test_stale_request_is_history_only(tmp_path, monkeypatch):
     assert pending_context(str(tmp_path), "s") is None
     [item] = snapshot(str(tmp_path))["actions"]
     assert item["stale"] and item["approval_seen"] and not item["live_state_confirmed"]
+    assert item["approval_status"] == "stale" and item["needs_click"] is None
+    observe(
+        {"session_id": "s", "tool_use_id": "one"},
+        event="PermissionRequest",
+        project_dir=str(tmp_path),
+    )
+    [refreshed] = snapshot(str(tmp_path))["actions"]
+    assert refreshed["approval_status"] == "stale"
+    summary = CliRunner().invoke(main, ["status", "--summary", "--project-dir", str(tmp_path)])
+    assert "Observed host requests: 0" in summary.output

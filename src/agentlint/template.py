@@ -1,8 +1,7 @@
 """Template engine for CLI integration command placeholders.
 
-Resolves {placeholder} strings in command templates using values from
-RuleContext. All values are shell-escaped via shlex.quote() to prevent
-injection attacks from adversarial file names or environment variables.
+Resolve placeholders from RuleContext. Keep file names and environment
+values out of executable shell source, including in compound commands.
 """
 
 from __future__ import annotations
@@ -11,6 +10,7 @@ import logging
 import os
 import re
 import shlex
+from collections.abc import Callable
 from pathlib import Path
 
 from agentlint.models import RuleContext
@@ -60,18 +60,22 @@ def resolve_template(template: str, ctx: dict[str, str]) -> str | None:
     All values are shell-escaped via shlex.quote(). Returns None if any
     non-env placeholder is missing (command should be skipped).
     """
+    return _render(template, ctx, shlex.quote)
+
+
+def _render(template: str, ctx: dict[str, str], bind: Callable[[str], str]) -> str | None:
     missing: list[str] = []
 
     def _replacer(match: re.Match[str]) -> str:
         key = match.group(1)
         # {env.*} reads from environment — empty string if missing, never skips
         if key.startswith("env."):
-            return shlex.quote(os.environ.get(key[4:], ""))
+            return bind(os.environ.get(key[4:], ""))
         val = ctx.get(key)
         if val is None:
             missing.append(key)
             return ""
-        return shlex.quote(val)
+        return bind(val)
 
     result = re.sub(r"\{([^}]+)\}", _replacer, template)
 
@@ -79,3 +83,30 @@ def resolve_template(template: str, ctx: dict[str, str]) -> str | None:
         logger.debug("Skipping command — unresolvable placeholders: %s", missing)
         return None
     return result
+
+
+def checker_command(
+    template: str, ctx: dict[str, str]
+) -> tuple[list[str] | str, dict | None] | None:
+    """Run trusted policy syntax with data bound separately from the program."""
+    values: list[str] = []
+
+    def bind(value: str) -> str:
+        values.append(value)
+        if os.name == "nt":
+            return f'"!_AGENTLINT_ARG_{len(values)}!"'
+        return f'"${{{len(values)}}}"'
+
+    # Each parameter is already quoted. Accept an optional pair of quotes
+    # around a standalone placeholder without creating an unquoted expansion.
+    template = re.sub(r"""(["'])({[^{}]+})\1""", r"\2", template)
+    script = _render(template, ctx, bind)
+    if script is None:
+        return None
+    if os.name == "nt":
+        # cmd parses control operators before delayed environment expansion.
+        comspec = os.environ.get("COMSPEC", r"C:\Windows\System32\cmd.exe")
+        env = os.environ.copy()
+        env.update({f"_AGENTLINT_ARG_{i}": v for i, v in enumerate(values, 1)})
+        return f'"{comspec}" /d /v:on /s /c "{script}"', env
+    return ["/bin/sh", "-c", script, "agentlint", *values], None

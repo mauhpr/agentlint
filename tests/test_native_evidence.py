@@ -119,15 +119,19 @@ CONNECTED = "./gradlew :app:connectedDebugAndroidTest"
     ],
 )
 def test_only_conclusive_success_clears_reminder(tmp_path, command, response, expected):
-    from agentlint.evidence import test_result_is_reliable
+    from agentlint.evidence import assess_test, test_result_is_reliable
     from agentlint.models import HookEvent
 
     rule, ctx, state = _drift_state(tmp_path)
     if command != "pytest":
         assert not test_result_is_reliable(command)
     response["exit_code"] = 0
-    rule.evaluate(ctx(HookEvent.POST_TOOL_USE, "Bash", {"command": command}, response))
+    call = ctx(HookEvent.POST_TOOL_USE, "Bash", {"command": command}, response)
+    recognized, result = assess_test(call)
+    assert recognized == find_test_command(command) and result == expected
+    rule.evaluate(call)
     assert state["_drift_last_test"]["result"] == expected
+    assert bool(state["_drift_last_test"]["reason"]) == (expected in {"skipped", "unknown"})
     assert bool(state["edited_files"]) == (expected != "passed")
     assert state["_test_results"][expected] == 1
     result = _hook(tmp_path, "PostToolUse", command, response)
@@ -226,6 +230,42 @@ def test_native_agent_diagnostics_show_all_paths_and_outcomes(tmp_path):
     assert group["test_results"] == dict(passed=1, failed=1, skipped=1, unknown=1)
     evidence = CliRunner().invoke(main, ["evidence", *args[1:], "--json"])
     assert json.loads(evidence.output)["session_test_runs"] == group["test_results"]
+    assert json.loads(evidence.output)["session_test_reasons"] == group["test_reasons"]
+    assert "Instrumentation ran zero tests" in details.output
+    assert "Missing or ambiguous instrumentation summary" in evidence.output
+    assert "device offline" not in evidence.output + details.output
+
+
+def test_reasons_for_inconclusive_runs_are_aggregated_without_raw_logs(tmp_path):
+    from agentlint import __version__
+
+    (tmp_path / "agentlint.yml").write_text("packs: [universal]\n")
+    for command, response in [
+        ("./gradlew test", {"exit_code": 0, "stdout": "> Task :private:test FROM-CACHE"}),
+        ("./gradlew test", {"exit_code": 0, "stdout": "> Task :private:test FROM-CACHE"}),
+        ("pytest || true", {"exit_code": 0}),
+        ("pytest", {"status": "running"}),
+        ("pytest", {}),
+        (ADB, {"exit_code": 0, "test_report": dict(passed=0, failed=0, skipped=0, unknown=0)}),
+    ]:
+        assert _hook(tmp_path, "PostToolUse", command, response).exit_code == 0
+    args = ["evidence", "--project-dir", str(tmp_path)]
+    data = json.loads(CliRunner().invoke(main, [*args, "--json"]).output)
+    assert data["engine_version"] == __version__
+    assert data["session_test_runs"] == dict(passed=0, failed=0, skipped=2, unknown=4)
+    assert data["session_test_reasons"] == {
+        "skipped": {"Gradle test task FROM-CACHE": 2},
+        "unknown": {
+            "Shell command can mask the test result": 1,
+            "Host reported running": 1,
+            "No exit code or conclusive test report": 1,
+            "Empty test report": 1,
+        },
+    }
+    text = CliRunner().invoke(main, args).output
+    assert "2 skipped — Gradle test task FROM-CACHE" in text and ":private:test" not in text
+    assert "agentlint.yml" in text and __version__ in text
+    assert not list(receipts_dir().glob("*.json"))
 
 
 def test_parallel_hook_processes_keep_each_agents_drift(tmp_path):

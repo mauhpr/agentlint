@@ -170,9 +170,14 @@ unique unresolved action matching available metadata. Ambiguous or late unmatche
 events remain unknown rather than resurrecting a completed wait.
 
 A native request is a passive observation. Check the host before acting.
-Only a request the host still shows as pending needs attention. Stale
-observations older than 15 minutes stay in history without a new notice.
+Only a request the host still shows as pending needs attention. Check
+`approval_status` in the JSON history. An earlier observation shows
+`observed_only` and `needs_click: null`. After 15 minutes without a change,
+the request becomes `stale`. A refresh alone cannot reopen it. A correlated
+tool result or continuation shows `resolved` and `needs_click: false`.
 Completion events correlate by tool call ID or a unique matching action.
+The summary retains `observed_blockers` for compatibility. Its entries are
+observations, and `confirmed_pending` stays null without a live host signal.
 
 SQLite transactions preserve concurrent child observations. Parent resume reads
 existing records and advises keeping the original request rather than interrupting

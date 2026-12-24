@@ -674,7 +674,7 @@ Options:
   --session-id TEXT               Filter observations to one requesting session
   --conversation TEXT             Alias for --session-id
   --platform TEXT                 Filter observations to one host platform
-  --summary                       Compact status and current observed blockers
+  --summary                       Compact status and recent host observations
   --section [activity|agents|policy|cloud|local_protections]
                                   Include only these JSON sections (repeatable; requires
                                   --json)
