@@ -288,6 +288,16 @@ def test_drift_detector_counts_only_real_test_runs(tmp_path):
     )
     assert state["last_test_run"] is False
     rule.evaluate(ctx(HookEvent.POST_TOOL_USE, "Bash", {"command": "uv run pytest > log 2>&1"}))
+    assert state["_drift_last_test"]["result"] == "unknown"
+    assert state["last_test_run"] is False
+    rule.evaluate(
+        ctx(
+            HookEvent.POST_TOOL_USE,
+            "Bash",
+            {"command": "uv run pytest > log 2>&1"},
+            {"exit_code": 0},
+        )
+    )
     assert state["last_test_run"] is True and state["edited_files"] == []
 
 

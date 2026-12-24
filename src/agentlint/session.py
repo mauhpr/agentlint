@@ -8,8 +8,10 @@ same session.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
+import tempfile
 from pathlib import Path
 
 
@@ -65,7 +67,22 @@ def save_session(state: dict, key: str | None = None) -> None:
     """Persist session state to disk."""
     path = _session_path(key)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(state), encoding="utf-8")
+    data = json.dumps(state)
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, delete=False
+    ) as stream:
+        stream.write(data)
+    os.replace(stream.name, path)
+
+
+def _drift_files(key: str | None):
+    prefix = native_key("drift", key or _session_key())
+    return _cache_dir().glob(f"{prefix}-*.json")
+
+
+def agent_drift_key(agent_id: str) -> str:
+    """Named agents update separate files, even when they share a parent session."""
+    return native_key(native_key("drift", _session_key()), agent_id)
 
 
 def cleanup_session(key: str | None = None) -> None:
@@ -73,3 +90,95 @@ def cleanup_session(key: str | None = None) -> None:
     path = _session_path(key)
     with contextlib.suppress(OSError):
         path.unlink(missing_ok=True)
+        for child in _drift_files(key):
+            child.unlink(missing_ok=True)
+
+
+def native_key(platform: str, identity: str) -> str:
+    return platform + "-" + hashlib.sha256(identity.encode()).hexdigest()
+
+
+def operation_workspace(context, test_command: str | None = None) -> str | None:
+    """Resolve the literal cd and git -C chain leading to a test or commit."""
+    from agentlint.utils.shell import split_operations, unwrap_simple_command
+
+    directory = Path(context.working_directory or context.project_dir)
+    for op in split_operations(context.command or "") or []:
+        words = unwrap_simple_command(list(op.words)) or []
+        if not words:
+            continue
+        binary = Path(words[0]).name
+        args = words[1:]
+        if binary == "cd":
+            if args[:1] == ["--"]:
+                args = args[1:]
+            if len(args) != 1 or args[0] == "-" or op.separator not in {"&&", ";", "\n"}:
+                return None
+            directory = directory / Path(args[0]).expanduser()
+            continue
+        if test_command:
+            if op.text != test_command:
+                continue
+            if binary in {"uv", "npm", "yarn", "pnpm", "gradle", "gradlew", "swift"}:
+                options = {
+                    "uv": {"--directory"},
+                    "npm": {"--prefix"},
+                    "yarn": {"--cwd"},
+                    "pnpm": {"--dir", "-C"},
+                    "swift": {"--package-path"},
+                }.get(binary, {"-p", "--project-dir"})
+                for i, arg in enumerate(args):
+                    key, eq, value = arg.partition("=")
+                    if key in options:
+                        if not eq and i + 1 == len(args):
+                            return None
+                        directory = directory / (value if eq else args[i + 1])
+                        break
+        else:
+            if binary != "git":
+                continue
+            target = directory
+            while len(args) >= 2 and args[0] in {"-C", "-c"}:
+                if args[0] == "-C":
+                    target /= args[1]
+                args = args[2:]
+            if args[:1] != ["commit"] or "--no-edit" in args or "--dry-run" in args:
+                continue
+            directory = target
+        if any(c in str(directory) for c in "$`*?"):
+            return None
+        root = workspace_dir(str(directory), str(directory))
+        if not (Path(root) / ".git").exists() and directory.resolve().is_relative_to(
+            Path(context.project_dir).resolve()
+        ):
+            return str(Path(context.project_dir).resolve())
+        return root
+    return None
+
+
+def drift_diagnostics(project_dir: str, session_id: str | None, platform: str | None) -> list[dict]:
+    """Read only the selected session and worktree. Never enumerate unrelated sessions."""
+    keys = {_session_key()}
+    if session_id:
+        keys = {session_id} if session_id == _session_key() else set()
+        keys.update(
+            native_key(p, session_id) for p in ([platform] if platform else ["claude", "codex"])
+        )
+    groups = []
+    root = workspace_dir(project_dir)
+    keys.update(child.stem for key in tuple(keys) for child in _drift_files(key))
+    for key in sorted(keys):
+        session = load_session(key)
+        for state in [session, *session.get("_drift_scopes", {}).values()]:
+            if state.get("_drift_worktree") == root:
+                groups.append(
+                    dict(
+                        agent_id=state.get("_drift_agent"),
+                        worktree=root,
+                        edited_files=sorted(state.get("edited_files", [])),
+                        test_results=state.get(
+                            "_test_results", dict(passed=0, failed=0, skipped=0, unknown=0)
+                        ),
+                    )
+                )
+    return groups

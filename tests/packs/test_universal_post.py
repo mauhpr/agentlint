@@ -305,6 +305,7 @@ class TestDriftDetector:
             event=HookEvent.POST_TOOL_USE,
             tool_name="Bash",
             tool_input={"command": "pytest -v"},
+            tool_response={"exit_code": 0},
             project_dir="/tmp/project",
             session_state=session_state,
         )
@@ -487,6 +488,7 @@ class TestDriftDetector:
             event=HookEvent.POST_TOOL_USE,
             tool_name="Bash",
             tool_input={"command": "pytest -v"},
+            tool_response={"exit_code": 0},
             project_dir="/tmp/project",
             session_state=session_state,
         )
@@ -544,6 +546,7 @@ class TestDriftDetectorCommitBoundary:
                 event=HookEvent.POST_TOOL_USE,
                 tool_name="Bash",
                 tool_input={"command": "pytest -v"},
+                tool_response={"exit_code": 0},
                 project_dir="/tmp/project",
                 session_state=session_state,
             )
@@ -596,6 +599,7 @@ class TestDriftDetectorCommitBoundary:
                 event=HookEvent.POST_TOOL_USE,
                 tool_name="Bash",
                 tool_input={"command": "pytest"},
+                tool_response={"exit_code": 0},
                 project_dir="/tmp/project",
                 session_state=session_state,
             )

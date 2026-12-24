@@ -250,3 +250,132 @@ class TestCiEndToEnd:
         result = self._run_agentlint(["ci"], str(tmp_path))
         assert result.returncode == 1
         assert "no-secrets" in result.stdout
+
+
+class TestGitSnapshots:
+    def git(self, root, *args):
+        subprocess.run(["git", *args], cwd=root, capture_output=True, check=True)
+
+    def scan(self, root, *args):
+        result = CliRunner().invoke(
+            main, ["ci", "--project-dir", str(root), "--format", "json", *args]
+        )
+        assert result.exit_code == 0, (result.output, result.exception)
+        return json.loads(result.output)
+
+    def test_partial_stage_and_real_crossing(self, tmp_path):
+        TestCiCommand()._run_ci(
+            tmp_path,
+            files={"old.swift": "x\n" * 512, "new.swift": "x\n" * 499},
+            config="packs: [universal, quality]\n",
+        )
+        old = tmp_path / "old.swift"
+        old.write_text("x\n" * 513)
+        self.git(tmp_path, "add", "old.swift")
+        old.write_text("x\n" * 514)
+        staged = self.scan(tmp_path, "--staged")
+        assert staged["lines_added"] == 1 and staged["violations"] == []
+        assert self.scan(tmp_path, "--diff", "HEAD")["lines_added"] == 2
+        (tmp_path / "new.swift").write_text("x\n" * 501)
+        self.git(tmp_path, "add", "new.swift")
+        self.git(tmp_path, "commit", "-m", "range")
+        (tmp_path / "new.swift").unlink()
+        old.write_text("z\n" * 900)
+        for rev in ("HEAD~1..HEAD", "HEAD~1...HEAD"):
+            data = self.scan(tmp_path, "--diff", rev)
+            assert data["lines_added"] == 3
+            assert [v["rule_id"] for v in data["violations"]] == ["max-file-size"]
+            assert "501" in data["violations"][0]["message"]
+
+    def test_rename_replacements_and_counts(self, tmp_path):
+        TestCiCommand()._run_ci(
+            tmp_path,
+            files={"old.swift": "x\n" * 600, "bye": "bye\n"},
+            config="packs: [universal, quality]\n",
+        )
+        name = "new\tname\n.swift"
+        self.git(tmp_path, "mv", "old.swift", name)
+        (tmp_path / name).write_text("y\n" * 201 + "x\n" * 399)
+        (tmp_path / "bye").unlink()
+        (tmp_path / "bin").write_bytes(b"a\0b")
+        (tmp_path / "link").symlink_to("bye")
+        self.git(tmp_path, "add", "-A")
+        data = self.scan(tmp_path, "--staged")
+        assert data["files_changed"] == 4
+        assert data["files_scanned"] == data["files_evaluated"] == 1
+        assert data["files_binary"] == data["files_deleted"] == data["files_unreadable"] == 1
+        assert sorted(v["message"].split()[1:3] for v in data["violations"]) == [
+            ["lines", "added"],
+            ["lines", "removed"],
+        ]
+
+    def test_project_command_once_per_scan(self, tmp_path):
+        TestCiCommand()._run_ci(
+            tmp_path,
+            config="""packs: [universal]
+rules:
+  cli-integration:
+    commands:
+      - name: boundary
+        scope: project
+        command: echo run >> project.log
+      - name: files
+        scope: project
+        command: echo {file.path} >> files.log
+""",
+        )
+        for name in ("a", "b", "c"):
+            (tmp_path / name).write_text("x")
+        self.git(tmp_path, "add", "-A")
+        for n in (1, 2):
+            data = self.scan(tmp_path, "--staged")
+            assert data["files_changed"] == 3
+            assert (tmp_path / "project.log").read_text().splitlines() == ["run"] * n
+            assert len((tmp_path / "files.log").read_text().splitlines()) == 3 * n
+
+    def test_unborn_branch_and_invalid_ranges(self, tmp_path):
+        self.git(tmp_path, "init")
+        (tmp_path / "a").write_text("one\n")
+        self.git(tmp_path, "add", "a")
+        assert self.scan(tmp_path, "--staged")["lines_added"] == 1
+        assert self.scan(tmp_path)["lines_added"] == 1
+        for args in (
+            ["--diff", "missing...HEAD"],
+            ["--diff", "--stat"],
+            ["--diff", "HEAD", "--staged"],
+        ):
+            assert (
+                CliRunner().invoke(main, ["ci", "--project-dir", str(tmp_path), *args]).exit_code
+                != 0
+            )
+
+    def test_new_secret_in_index_is_still_blocking_with_clean_worktree(self, tmp_path):
+        TestCiCommand()._run_ci(
+            tmp_path,
+            files={"app.py": "pass\n"},
+            config="packs: [universal]\nrules:\n  no-secrets:\n    extra_prefixes: [fake_example_]\n",
+        )
+        path = tmp_path / "app.py"
+        path.write_text('value = "fake_example_12345678901234567890"\n')
+        self.git(tmp_path, "add", "app.py")
+        path.write_text("pass\n")
+        result = CliRunner().invoke(
+            main, ["ci", "--project-dir", str(tmp_path), "--staged", "--format", "json"]
+        )
+        assert result.exit_code == 1
+        assert "no-secrets" in result.output
+        assert self.scan(tmp_path, "--diff", "HEAD")["files_changed"] == 0
+
+    def test_merge_base_precedes_both_branch_tips(self, tmp_path):
+        TestCiCommand()._run_ci(tmp_path, files={"app.swift": "x\n" * 499})
+        self.git(tmp_path, "checkout", "-b", "base")
+        (tmp_path / "app.swift").write_text("x\n" * 520)
+        self.git(tmp_path, "commit", "-am", "base only")
+        self.git(tmp_path, "checkout", "-b", "feature", "HEAD~1")
+        (tmp_path / "app.swift").write_text("x\n" * 501)
+        self.git(tmp_path, "commit", "-am", "feature")
+        self.git(tmp_path, "checkout", "base")
+        result = self.scan(tmp_path, "--diff", "base...feature")
+        assert result["lines_added"] == 2
+        assert [v["rule_id"] for v in result["violations"]] == ["max-file-size"]
+        assert self.scan(tmp_path, "--diff", "base..feature")["lines_removed"] == 19

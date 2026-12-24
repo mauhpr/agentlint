@@ -169,6 +169,11 @@ stored. Missing attribution stays unknown. ID-less requests link only to a
 unique unresolved action matching available metadata. Ambiguous or late unmatched
 events remain unknown rather than resurrecting a completed wait.
 
+A native request is a passive observation. Check the host before acting.
+Only a request the host still shows as pending needs attention. Stale
+observations older than 15 minutes stay in history without a new notice.
+Completion events correlate by tool call ID or a unique matching action.
+
 SQLite transactions preserve concurrent child observations. Parent resume reads
 existing records and advises keeping the original request rather than interrupting
 or resubmitting it. AgentLint preserves observations; it never creates, approves,

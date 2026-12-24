@@ -56,13 +56,18 @@ def canonical_tool_call(adapter, tool_name: str, tool_input: dict) -> tuple[str,
 def activity_payload(adapter, raw: dict) -> dict:
     """Normalize documented host lifecycle fields without reading transcripts or messages."""
     import json
+    import os
 
     payload = dict(raw)
+    payload["agent_id"] = (
+        raw.get("agent_id") or raw.get("subagent_id") or os.environ.get("AGENTLINT_AGENT_ID")
+    )
+    payload["tool_use_id"] = raw.get("tool_use_id") or raw.get("tool_call_id") or raw.get("call_id")
     platform = adapter.platform_name
     if platform == "cursor":
         payload["session_id"] = raw.get("conversation_id") or raw.get("session_id")
         payload["turn_id"] = raw.get("generation_id")
-        payload["agent_id"] = raw.get("subagent_id") or raw.get("agent_id")
+        payload["agent_id"] = raw.get("subagent_id") or payload["agent_id"]
     if platform == "kimi":
         payload["tool_use_id"] = raw.get("tool_call_id") or raw.get("tool_use_id")
     if platform in {"cursor", "kimi", "grok"} and "tool_response" not in payload:

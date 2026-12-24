@@ -31,6 +31,8 @@ def test_scratch_creation_explains_shell_alternative_without_expanding_patch_sco
     with pytest.raises(PatchError) as error:
         patch_contexts(context)
     assert error.value.reason == "boundary"
+    assert "exec_command" in error.value.describe()
+    assert "/tmp/diagnostic.txt" in error.value.describe()
     correction = error.value.correction()
     assert "scratch" in correction
     assert "shell" in correction

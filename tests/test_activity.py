@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import closing
 
 import pytest
 from click.testing import CliRunner
@@ -290,7 +291,7 @@ def test_legacy_approval_id_survives_refresh_and_environment_identity(tmp_path, 
     monkeypatch.setenv("CODEX_SESSION_ID", "legacy")
     raw = {"tool_name": "Bash", "tool_input": {"command": "git status"}, "tool_use_id": "call"}
     observe(raw, event="PermissionRequest", project_dir=str(tmp_path))
-    with sqlite3.connect(_path()) as db:
+    with closing(sqlite3.connect(_path())) as db, db:
         record = json.loads(db.execute("SELECT payload FROM observations").fetchone()[0])
         for key in ("observation_id", "approval_seen", "first_observed_at", "changed_at"):
             record.pop(key, None)
@@ -310,7 +311,7 @@ def test_legacy_approval_keeps_identity_when_correlated_to_completion(tmp_path, 
     monkeypatch.setenv("AGENTLINT_CACHE_DIR", str(tmp_path / "cache"))
     raw = {"session_id": "legacy", "tool_name": "Bash", "tool_input": {"command": "git status"}}
     observe(raw, event="PermissionRequest", project_dir=str(tmp_path))
-    with sqlite3.connect(_path()) as db:
+    with closing(sqlite3.connect(_path())) as db, db:
         record = json.loads(db.execute("SELECT payload FROM observations").fetchone()[0])
         record.pop("observation_id")
         db.execute("UPDATE observations SET payload=?", (json.dumps(record),))
@@ -390,3 +391,46 @@ def test_pending_observer_abstains_and_duplicate_events_keep_one_observation(tmp
         hook(tmp_path, "PostToolUse", tool_response={"exit_code": 0})
     assert len(status(tmp_path)["actions"]) == 1
     assert status(tmp_path)["actions"][0]["state"] == "completed"
+
+
+def test_approval_correlates_native_aliases_and_ignores_transport_options(tmp_path):
+    _hook(
+        tmp_path,
+        "PermissionRequest",
+        adapter="codex",
+        tool_use_id=None,
+        tool_name="exec_command",
+        tool_input={
+            "cmd": "pwd",
+            "sandbox_permissions": "require_escalated",
+            "justification": "private",
+        },
+    )
+    _hook(
+        tmp_path,
+        "PostToolUse",
+        adapter="codex",
+        tool_use_id=None,
+        call_id="done",
+        tool_name="Bash",
+        tool_input={"command": "pwd"},
+        tool_response={"exit_code": 0},
+    )
+    [item] = status(tmp_path)["actions"]
+    assert item["state"] == "completed" and item["approval_seen"] and item["tool_use_id"] == "done"
+    assert "private" not in json.dumps(item)
+
+
+def test_stale_request_is_history_only(tmp_path, monkeypatch):
+    from agentlint.activity import observe, pending_context, snapshot
+
+    monkeypatch.setattr("agentlint.activity.time.time", lambda: 1000)
+    observe(
+        {"session_id": "s", "tool_use_id": "one"},
+        event="PermissionRequest",
+        project_dir=str(tmp_path),
+    )
+    monkeypatch.setattr("agentlint.activity.time.time", lambda: 2000)
+    assert pending_context(str(tmp_path), "s") is None
+    [item] = snapshot(str(tmp_path))["actions"]
+    assert item["stale"] and item["approval_seen"] and not item["live_state_confirmed"]

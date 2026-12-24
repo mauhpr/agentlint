@@ -122,11 +122,14 @@ class NoLargeDiff(Rule):
         max_added = rule_config.get("max_lines_added", _DEFAULT_MAX_ADDED)
         max_removed = rule_config.get("max_lines_removed", _DEFAULT_MAX_REMOVED)
 
-        lines_after = content_after.splitlines()
-        lines_before = content_before.splitlines() if content_before else []
+        if context.diff_counts is not None:
+            added, removed = context.diff_counts
+        else:
+            lines_after = content_after.splitlines()
+            lines_before = content_before.splitlines() if content_before else []
 
-        added = max(0, len(lines_after) - len(lines_before))
-        removed = max(0, len(lines_before) - len(lines_after))
+            added = max(0, len(lines_after) - len(lines_before))
+            removed = max(0, len(lines_before) - len(lines_after))
 
         violations: list[Violation] = []
 

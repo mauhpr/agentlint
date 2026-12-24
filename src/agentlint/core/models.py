@@ -308,6 +308,12 @@ class RuleContext:
         default_factory=dict
     )  # Inspected files in this operation.
 
+    # Live hooks isolate named agents without partitioning shared policy state.
+    drift_state: dict | None = None
+    # Only set by CI. Shared across matching files for one scan.
+    ci_project_commands: set[tuple[str, str]] | None = None
+    diff_counts: tuple[int, int] | None = None
+
     @property
     def file_path(self) -> str | None:
         return self.tool_input.get("file_path")

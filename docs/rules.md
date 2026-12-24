@@ -51,7 +51,7 @@ Core safety and hygiene rules for any stack. Always active.
 | [`cicd-pipeline-guard`](#cicd-pipeline-guard) | ERROR | PreToolUse | Blocks edits to CI/CD pipeline files (.github/workflows, Jenkinsfile, etc.) without approval |
 | [`cli-integration`](#cli-integration) | WARNING | PostToolUse | Run external CLI tools on file changes and report violations |
 | [`dependency-hygiene`](#dependency-hygiene) | WARNING | PreToolUse | Suggests using lockfile-based tools instead of ad-hoc pip/npm install |
-| [`drift-detector`](#drift-detector) | WARNING | PreToolUse, PostToolUse | Warns when many edits happen without running tests |
+| [`drift-detector`](#drift-detector) | WARNING | PreToolUse, PostToolUse, PostToolUseFailure | Warns when many edits happen without running tests |
 | [`file-scope`](#file-scope) | ERROR | PreToolUse | Restricts file access based on allow/deny glob patterns |
 | [`git-checkpoint`](#git-checkpoint) | INFO | PreToolUse, Stop | Creates a git safety checkpoint before destructive operations |
 | [`max-file-size`](#max-file-size) | WARNING | PreToolUse, PostToolUse | Warns before Write/Edit exceeds a line-count limit, with post-write fallback |
@@ -128,6 +128,10 @@ rules:
         severity: info
 ```
 
+**Project scope.** Set `scope: project` on a command without file placeholders
+to run once per [CI scan](ci.md#external-commands). Commands with
+`{file.path}` and other file placeholders run for each matching file.
+
 **`diff_only` mode:** When `true`, CLI output is filtered to only violations on changed lines (using the diff between pre-edit and post-edit file content). Pre-existing violations are suppressed. Works with any CLI tool that reports `:LINE:` format (ruff, mypy, eslint, etc.).
 
 **`auto-fix` mode:** For deterministic fixers like `ruff format`, `prettier`, or `black`, set `mode: auto-fix` to run the fixer silently on every Write/Edit. No violation is created on success — only on actual failure (crash, timeout):
@@ -188,10 +192,13 @@ Tracks file edits and test runs. Fires through two channels:
    last edit also satisfies the check, and the warning cites the latest
    evidence.
 
-Test runs are recognized from parsed operations (`uv run pytest`,
-`python -m pytest`, `make test`, npm/pnpm/yarn test, vitest, jest, go test,
-cargo test), including redirected output; `echo pytest` is not a run, and a run
-the agent reports as failed does not reset the counter.
+The count is scoped to the agent, session and Git worktree. Warnings show
+three example paths. For the full list use
+`agentlint status --diagnostics --session-id SESSION`.
+Only verified passes reset the counter. Collection, dry runs, failed, skipped
+and inconclusive tests leave the reminder in place.
+See [test evidence](approvals-and-evidence.md#evidence) for supported runners,
+instrumentation results and project commands.
 
 Only counts code files — config files (`.yml`, `.md`, etc.) are excluded.
 

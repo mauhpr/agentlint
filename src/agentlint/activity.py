@@ -99,10 +99,28 @@ def observe(
     session = _identity(raw, platform)
     actor = _label(raw.get("agent_id"))
     agent_event = event in {"SubagentStart", "SubagentStop"}
+    # Some hosts add transport options only when requesting sandbox access.
+    # Canonical shell aliases describe one action. Keep cwd and semantic inputs.
+    ignored = {"description"}
+    if raw.get("tool_name") == "Bash" and tool_input.get("command"):
+        ignored.update(
+            {
+                "justification",
+                "sandbox_permissions",
+                "prefix_rule",
+                "yield_time_ms",
+                "max_output_tokens",
+            }
+        )
+        ignored.update(
+            k
+            for k in ("cmd", "script", "commandLine", "command_line")
+            if tool_input.get(k) == tool_input["command"]
+        )
     action = _digest(
         {
             "tool": raw.get("tool_name"),
-            "input": {key: value for key, value in tool_input.items() if key != "description"},
+            "input": {key: value for key, value in tool_input.items() if key not in ignored},
         }
     )
     invocation = raw.get("tool_use_id")
@@ -338,8 +356,8 @@ def snapshot(
             item["next_action"] = (
                 "Resolve AgentLint rules: " + ", ".join(item.get("blocked_rules", []))
                 if item["state"] == "agentlint_blocked"
-                else "Verify existing request in host approval UI"
-                if item.get("approval_observed")
+                else "Observation only. Wait for the host to confirm a pending request"
+                if item.get("approval_observed") and not item["stale"]
                 else "No approval action observed"
             )
             result["agents" if kind == "agent" else "actions"].append(item)
@@ -392,7 +410,8 @@ def pending_context(
                 if previous and previous[0] == revision:
                     continue
                 # Historical terminal events need no initial notification.
-                if previous or item.get("approval_observed"):
+                fresh = time.time() - item["observed_at"] <= 900
+                if fresh and (previous or item.get("approval_observed")):
                     changed.append({**item, "observation_id": identity})
                 db.execute(
                     "INSERT OR REPLACE INTO notification_delivery VALUES (?, ?, ?, ?)",
@@ -410,22 +429,15 @@ def pending_context(
     ]
     for item in changed[:5]:
         age = max(0, time.time() - item["observed_at"])
-        stale = " stale" if age > 900 else ""
-        next_action = (
-            "verify the existing request in the host UI"
-            if item.get("approval_observed")
-            else "no approval action remains observed"
-        )
         lines.append(
-            f"#{item['observation_id']}: host={item['state']}{stale}, "
+            f"#{item['observation_id']}: host={item['state']}, "
             f"agent={item.get('agent_id') or 'unknown'}, "
             f"owner={item.get('approval_owner') or 'host approval UI'}, "
-            f"correlation={item['correlation']}, observed={age:.0f}s ago. "
-            f"Next: {next_action}."
+            f"correlation={item['correlation']}, observed={age:.0f}s ago."
         )
     if any(item.get("approval_observed") for item in changed):
         lines.append(
-            "Keep the existing host request; do not interrupt or resubmit it. "
+            "Observation only. Keep the existing request and do not interrupt or resubmit it. Act only if the host still shows it pending. "
             "AgentLint does not approve or resume host actions."
         )
     else:

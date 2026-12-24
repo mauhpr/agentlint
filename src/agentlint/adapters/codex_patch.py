@@ -8,6 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from agentlint.models import HookEvent, RuleContext
+from agentlint.utils.paths import is_safe_path
 
 MAX_PATCH_BYTES = 2_000_000
 MAX_FILE_BYTES = 5_000_000
@@ -87,6 +88,13 @@ class PatchError(ValueError):
 
     def describe(self) -> str:
         """Human-readable message including every known location detail."""
+
+        if self.reason == "boundary" and self.path and is_safe_path(self.path):
+            return (
+                "For disposable scratch output use Bash (exec_command), "
+                "e.g. `printf '%s' data > /tmp/diagnostic.txt`. "
+                f"apply_patch stays inside the checkout. {self.path}: {self.message}"
+            )
         if self.path is None:
             return self.message
         where = f"{self.path}" + (f" hunk {self.hunk}" if self.hunk else "")
@@ -107,19 +115,14 @@ class PatchError(ValueError):
                 "Other anchors only skip matches before their anchor line."
             )
         if self.reason == "boundary":
-            from agentlint.utils.paths import is_safe_path
-
             correction = (
                 "AgentLint's selected project is an inspection boundary; OS writable roots "
                 "do not expand it. Keep the patch inside the named project, or have the human "
                 "align the hook's --project-dir with the intended workspace."
             )
+
             if self.path and is_safe_path(self.path):
-                correction += (
-                    " For a disposable scratch file, use a shell write to a recognized "
-                    "scratch path (for example, printf to /tmp/diagnostic.txt). "
-                    "Scratch exemptions do not expand apply_patch scope."
-                )
+                correction += " Use shell redirection for disposable scratch files only."
             return correction
         if self.reason == "read":
             return "Re-read the named input file and check its existence, encoding and read permissions."
