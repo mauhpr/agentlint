@@ -2807,6 +2807,9 @@ class TestClaudeProjectDirFallback:
         assert "Config file: agentlint.yml found" in result.output
 
     def test_ci_uses_claude_project_dir(self, tmp_path, monkeypatch) -> None:
+        import subprocess
+
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
         (tmp_path / "agentlint.yml").write_text("packs:\n  - universal\n")
         monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path))
         monkeypatch.chdir(tmp_path / "..")  # CWD is NOT project root
@@ -3859,9 +3862,9 @@ class TestCiCustomRules:
         )
         test_file = tmp_path / "test.py"
         test_file.write_text("a = 1\n")
-        import agentlint.cli
+        import subprocess
 
-        monkeypatch.setattr(agentlint.cli, "get_diff_files", lambda _pd, _dr: [str(test_file)])
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
         runner = CliRunner()
         result = runner.invoke(main, ["ci", "--project-dir", str(tmp_path)])
         assert result.exit_code == 0
@@ -3872,9 +3875,9 @@ class TestCiCustomRules:
         (tmp_path / "agentlint.yml").write_text("packs:\n  - universal\n")
         test_file = tmp_path / "test.py"
         test_file.write_text("a = 1\n")
-        import agentlint.cli
+        import subprocess
 
-        monkeypatch.setattr(agentlint.cli, "get_diff_files", lambda _pd, _dr: [str(test_file)])
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
         real_open = open
 
         def fake_open(path, *args, **kwargs):

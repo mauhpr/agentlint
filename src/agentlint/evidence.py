@@ -16,7 +16,8 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
-from agentlint.utils.shell import split_operations, unwrap_simple_command
+from agentlint.runners import GRADLE_TEST_TASK, identify_runner
+from agentlint.utils.shell import Operation, split_operations
 
 KINDS = ("test-run", "review", "deploy-verified")
 LEVEL_LABELS = {
@@ -26,29 +27,6 @@ LEVEL_LABELS = {
 }
 DEFAULT_MAX_AGE_S = 24 * 3600
 _LEGACY_TEST_RUNNERS = ("pytest", "vitest", "jest", "npm test", "make test")
-_RUN_WRAPPERS = {
-    ("uv", "run"),
-    ("poetry", "run"),
-    ("pipenv", "run"),
-    ("pdm", "run"),
-    ("rye", "run"),
-    ("hatch", "run"),
-    ("npx",),
-    ("pnpm", "exec"),
-    ("yarn", "exec"),
-    ("bunx",),
-}
-# uv/poetry options that consume a value, so the runner after them is found.
-_VALUE_OPTIONS = {
-    "--with",
-    "--extra",
-    "--group",
-    "--python",
-    "-p",
-    "--directory",
-    "--project",
-    "--env-file",
-}
 
 
 def receipts_dir() -> Path:
@@ -57,68 +35,39 @@ def receipts_dir() -> Path:
     ).expanduser()
 
 
-def _strip_wrappers(words: list[str]) -> list[str]:
-    words = unwrap_simple_command(words) or words
-    for wrapper in _RUN_WRAPPERS:
-        if tuple(words[: len(wrapper)]) == wrapper:
-            rest = words[len(wrapper) :]
-            while rest and rest[0].startswith("-"):
-                option = rest.pop(0)
-                if option in _VALUE_OPTIONS and rest and "=" not in option:
-                    rest.pop(0)
-            return rest
-    return words
-
-
-def _is_test_words(words: list[str]) -> bool:
-    words = _strip_wrappers(list(words))
-    if not words:
-        return False
-    binary = words[0].rsplit("/", 1)[-1]
-    args = words[1:]
-    if binary in {"pytest", "py.test", "vitest", "jest", "tox", "nox"}:
-        return True
-    if re.fullmatch(r"python(3(\.\d+)?)?", binary) and args[:2] == ["-m", "pytest"]:
-        return True
-    if binary == "make" and any(re.fullmatch(r"test[\w-]*|check", a) for a in args):
-        return True
-    runs_test_script = args[:1] == ["test"] or (
-        args[:1] == ["run"] and len(args) > 1 and args[1].startswith("test")
-    )
-    if binary in {"npm", "pnpm", "yarn", "bun"} and runs_test_script:
-        return True
-    if binary == "go" and args[:1] == ["test"]:
-        return True
-    if binary == "cargo" and args[:1] in (["test"], ["nextest"]):
-        return True
-    return binary == "hatch" and args[:1] == ["test"]
-
-
-def find_test_command(command: str) -> str | None:
+def find_test_command(command: str, commands: tuple[str, ...] = ()) -> str | None:
     """Return the test-runner part of a command, if one is present.
 
     Output redirection (`> log 2>&1`) and piping into a logger (`| tee log`)
     are fine. Display text such as `echo pytest` is not a test run. Commands the
-    parser cannot model fall back to the legacy substring heuristic.
+    parser cannot model are discovery-only when they start with a known runner.
     """
     operations = split_operations(command)
     if operations is None:
-        return command if any(r in command for r in _LEGACY_TEST_RUNNERS) else None
+        return command if command.lstrip().startswith(_LEGACY_TEST_RUNNERS) else None
     for operation in operations:
-        if operation.kind != "display" and _is_test_words(list(operation.words)):
+        if operation.kind != "display" and identify_runner(list(operation.words), commands):
             return operation.text
     return None
 
 
-def test_result_is_reliable(command: str) -> bool:
+def test_result_is_reliable(command: str, commands: tuple[str, ...] = ()) -> bool:
+    """Instrumentation requires a runner report in addition to shell proof."""
+    operations = split_operations(command) or []
+    runners = [identify_runner(list(op.words), commands) for op in operations]
+    return _shell_reliable(operations, runners) and not any(
+        r in {"instrumentation", "connected"} for r in runners
+    )
+
+
+def _shell_reliable(operations: list[Operation], runners: list[str | None]) -> bool:
     """Whether the shell's exit status can stand for the recognized test run.
 
     Recognizing a runner is weaker than observing its result. Background jobs,
     failure recovery, and later independent commands can hide failure. Pipelines
     qualify only after a literal, successful `set -o pipefail &&` in this call.
     """
-    operations = split_operations(command)
-    if not operations or any(op.separator in {"&", "||"} for op in operations):
+    if sum(bool(r) for r in runners) != 1 or any(op.separator in {"&", "||"} for op in operations):
         return False
     pipefail = False
     test_index = None
@@ -132,11 +81,10 @@ def test_result_is_reliable(command: str) -> bool:
                 pipefail = False
             elif flag.startswith("-") and flag.endswith("o"):
                 pipefail = op.separator == "&&"
-        if _is_test_words(words):
+        if runners[index]:
             test_index = index
             break
-    if test_index is None:
-        return False
+    assert test_index is not None
     if test_index and operations[test_index - 1].separator == "|":
         return False
     for index in range(test_index, len(operations)):
@@ -186,6 +134,104 @@ def outcome(*, failed_event: bool, tool_response: object) -> str:
     return "passed"
 
 
+def _report(response: dict, runner: str) -> str | None:
+    """Only use the result carried by this tool call. Never trust a stale report on disk."""
+    output = "\n".join(
+        v
+        for k in ("stdout", "stderr", "output", "aggregated_output")
+        if isinstance(v := response.get(k), str)
+    )
+    if re.search(
+        r"(?im)^\s*(?:FAILURES!!!|INSTRUMENTATION_(?:FAILED|ABORTED)|INSTRUMENTATION_STATUS_CODE: -[12]\b|Tests run:.*(?:Failures|Errors):\s*[1-9]|BUILD FAILED|\*\* TEST FAILED \*\*)",
+        output,
+    ):
+        return "failed"
+    if "test_report" in response:
+        report = response["test_report"]
+        if not isinstance(report, dict):
+            return "unknown"
+        counts = [report.get(key) for key in ("passed", "failed", "skipped", "unknown")]
+        if any(type(value) is not int or value < 0 for value in counts):
+            return "unknown"
+        passed, failed, skipped, unknown = counts
+        if failed:
+            return "failed"
+        if unknown:
+            return "unknown"
+        return "passed" if passed else "skipped" if skipped else "unknown"
+    if runner == "instrumentation":
+        if re.search(r"(?m)^INSTRUMENTATION_STATUS_CODE: -[34]\s*$", output) and not re.search(
+            r"(?m)^INSTRUMENTATION_STATUS_CODE: 0\s*$", output
+        ):
+            return "skipped"
+        if re.search(r"(?m)^INSTRUMENTATION_CODE: (?!-1\s*$)", output):
+            return "unknown"
+        summary = re.findall(r"(?m)^\s*OK \((\d+) tests?\)\s*$", output)
+        if len(summary) != 1:
+            return "unknown"
+        return "passed" if int(summary[0]) else "skipped"
+    if runner in {"connected", "gradle"}:
+        tasks = re.findall(r"(?m)^> Task (\S+)(?: ([A-Z-]+))?[ \t]*$", output)
+        if any(
+            GRADLE_TEST_TASK.fullmatch(task.split(":")[-1])
+            and status in {"NO-SOURCE", "SKIPPED", "UP-TO-DATE", "FROM-CACHE"}
+            for task, status in tasks
+        ):
+            return "skipped"
+        if runner == "connected":
+            if re.search(r"(?i)\b[1-9]\d* failed\b", output):
+                return "failed"
+            if re.search(
+                r"(?im)\b0 tests? completed\b|\b(\d+) tests? completed, (?:0 failed, )?\1 skipped\b",
+                output,
+            ):
+                return "skipped"
+            if not re.search(
+                r"(?im)\b[1-9]\d* tests? completed\b|^\s*OK \([1-9]\d* tests?\)\s*$", output
+            ):
+                return "unknown"
+    if re.search(
+        r"(?im)^(?:[= ]*(?:no tests ran|\d+ skipped in )|.*\b0 tests completed\b|.*\bExecuted 0 tests\b)",
+        output,
+    ):
+        return "skipped"
+    return None
+
+
+def assess_test(context) -> tuple[str, str] | None:
+    """Single verdict for reminders and receipts. Discovery alone is never proof."""
+    from agentlint.models import HookEvent
+
+    command = context.command or ""
+    commands = context.config.get("_evidence", {}).get("test_commands", [])
+    commands = tuple(commands) if isinstance(commands, list) else ()
+    operations = split_operations(command) or []
+    runners = [
+        identify_runner(list(op.words), commands) if op.kind != "display" else None
+        for op in operations
+    ]
+    runner = next((r for r in runners if r), None)
+    if not runner:
+        return None
+    recognized = operations[runners.index(runner)].text
+    response = context.tool_response or {}
+    status = outcome(
+        failed_event=context.event == HookEvent.POST_TOOL_USE_FAILURE, tool_response=response
+    )
+    if status == "failed":
+        return recognized, "failed"
+    if status not in {"completed", "passed"} or not _shell_reliable(operations, runners):
+        return recognized, "unknown"
+    # Combined output from another process cannot certify instrumentation.
+    if (
+        runner in {"instrumentation", "connected"}
+        and sum(op.binary not in {"cd", "set"} for op in operations) != 1
+    ):
+        return recognized, "unknown"
+    report = _report(response, runner)
+    return recognized, report or ("passed" if status == "passed" else "unknown")
+
+
 def git_head(repo: str) -> str | None:
     """Read HEAD without running git (hook path must stay fast)."""
     try:
@@ -224,6 +270,8 @@ def write_receipt(
     exit_code: int | None,
     repo: str,
     producer: str = "agentlint",
+    agent_id: str | None = None,
+    result: str | None = None,
 ) -> Path:
     if kind not in KINDS:
         raise ValueError(f"unknown receipt kind '{kind}'")
@@ -241,7 +289,10 @@ def write_receipt(
         "created_at": datetime.now(UTC).isoformat(),
         "producer": producer,
         "session_id": _session_key(),
+        "agent_id": agent_id,
     }
+    if result is not None:
+        receipt["result"] = result
     target = directory / f"{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}.json"
     tmp = target.with_suffix(".tmp")
     tmp.write_text(json.dumps(receipt, sort_keys=True))
@@ -259,6 +310,14 @@ def _parse_age(value: object) -> float:
     return float(DEFAULT_MAX_AGE_S)
 
 
+def _passed(receipt: dict) -> bool:
+    """Accept an explicit successful report, or a numeric success with no contrary report."""
+    status = receipt.get("exit_code")
+    if status is None:
+        return receipt.get("result") == "passed"
+    return type(status) is int and status == 0 and receipt.get("result", "passed") == "passed"
+
+
 def find_receipts(
     repo: str,
     *,
@@ -268,6 +327,7 @@ def find_receipts(
     max_age: object = None,
     now: float | None = None,
     session_id: str | None = None,
+    agent_id: str | None = None,
 ) -> list[dict]:
     """Valid receipts for this repo, newest first. Mismatched HEADs are excluded."""
     now = now or time.time()
@@ -293,6 +353,8 @@ def find_receipts(
                 or (kind and data["kind"] != kind)
                 or data.get("repo") != repo_path
                 or (session_id is not None and data.get("session_id") != session_id)
+                or (session_id is not None and data.get("agent_id") != agent_id)
+                or (kind == "test-run" and not _passed(data))
                 or created < oldest
                 or (since is not None and created < since)
                 or (data.get("git_sha") and head and data["git_sha"] != head)
@@ -307,7 +369,7 @@ def describe(receipt: dict) -> str:
     label = LEVEL_LABELS.get(str(receipt.get("kind")), str(receipt.get("kind", "evidence")))
     result = (
         "passed"
-        if receipt.get("exit_code") == 0
+        if _passed(receipt)
         else "completed, result not reported"
         if receipt.get("exit_code") is None
         else f"exit {receipt.get('exit_code')}"

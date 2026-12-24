@@ -225,7 +225,8 @@ Usage: agentlint ci [OPTIONS]
   Scan changed files and report violations for CI pipelines.
 
 Options:
-  --diff TEXT           Git diff range (e.g., origin/main...HEAD)
+  --diff TEXT           Git revision or range (e.g., origin/main...HEAD)
+  --staged              Scan only the Git index against HEAD
   --project-dir TEXT    Project directory
   --format [text|json]
   --help                Show this message and exit.
@@ -335,6 +336,7 @@ Usage: agentlint evidence [OPTIONS]
 Options:
   --project-dir TEXT  Repository to show evidence for
   --json              Emit JSON
+  --session-id TEXT   Include test outcomes from this session
   --help              Show this message and exit.
 ```
 

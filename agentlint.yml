@@ -55,6 +55,7 @@ rules:
     diff_only: true
     commands:
       - name: pytest-focused
+        scope: project
         on: ["Write", "Edit"]
         glob: "src/**/*.py"
         command: "uv run pytest tests/test_cli.py tests/test_agentchute_client.py -q"

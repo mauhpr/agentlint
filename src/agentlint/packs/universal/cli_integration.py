@@ -132,6 +132,19 @@ class CliIntegration(Rule):
             if resolved is None:
                 continue
 
+            if (
+                context.ci_project_commands is not None
+                and cmd_config.get("scope") == "project"
+                and not any(
+                    key.startswith("file.") for key in _extract_placeholders(command_template)
+                )
+            ):
+                key = (name, resolved)
+                if key in context.ci_project_commands:
+                    continue
+                context.ci_project_commands.add(key)
+                file_path = None
+
             # Per-command overrides global defaults
             timeout = cmd_config.get("timeout", global_timeout)
             severity_str = cmd_config.get("severity", global_severity)
@@ -185,7 +198,7 @@ class CliIntegration(Rule):
                 )
 
                 # diff_only: filter to changed lines only
-                if diff_only:
+                if diff_only and file_path:
                     output = _filter_diff_violations(
                         output,
                         context.file_content_before,

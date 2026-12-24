@@ -17,7 +17,6 @@ agent is about to publish the work, which is the natural decision point.
 from __future__ import annotations
 
 import hashlib
-import re
 import time
 from pathlib import Path, PurePath
 
@@ -25,11 +24,6 @@ from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 
 _WRITE_TOOLS = {"Write", "Edit"}
 _BASH_TOOLS = {"Bash"}
-
-# Match `git commit` but NOT `git commit --no-edit` or amend-no-edit which
-# don't introduce new content. We're trying to catch the *content-publishing*
-# event, not metadata-only commits.
-_GIT_COMMIT_RE = re.compile(r"\bgit\s+commit\b")
 
 _DEFAULT_THRESHOLD = 15
 
@@ -55,30 +49,46 @@ _DEFAULT_CODE_EXTENSIONS = {
 }
 
 
-def _is_metadata_only_commit(command: str) -> bool:
-    """True for commits that don't publish new content (amend --no-edit)."""
-    return "--no-edit" in command
-
-
 class DriftDetector(Rule):
     """Warn when many files are edited without running tests."""
 
     id = "drift-detector"
     description = "Warns when many edits happen without running tests"
     severity = Severity.WARNING
-    events = [HookEvent.PRE_TOOL_USE, HookEvent.POST_TOOL_USE]
+    events = [HookEvent.PRE_TOOL_USE, HookEvent.POST_TOOL_USE, HookEvent.POST_TOOL_USE_FAILURE]
     pack = "universal"
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        state = context.session_state
-        from agentlint.session import _session_key, workspace_dir
+        state = context.drift_state if context.drift_state is not None else context.session_state
+        from agentlint.evidence import assess_test
+        from agentlint.session import _session_key, operation_workspace, workspace_dir
 
-        directory = context.working_directory
-        if context.tool_name in _WRITE_TOOLS and context.file_path:
-            directory = str(Path(directory or context.project_dir, context.file_path).parent)
-        worktree = workspace_dir(context.project_dir, directory)
+        assessment = None
+        if context.tool_name in _BASH_TOOLS:
+            if context.event != HookEvent.PRE_TOOL_USE:
+                assessment = assess_test(context)
+                if not assessment:
+                    return []
+            worktree = operation_workspace(context, assessment[0] if assessment else None)
+            if not worktree:
+                return []
+        elif (
+            context.tool_name in _WRITE_TOOLS
+            and context.file_path
+            and context.event == HookEvent.POST_TOOL_USE
+        ):
+            directory = Path(
+                context.working_directory or context.project_dir, context.file_path
+            ).parent
+            worktree = workspace_dir(context.project_dir, str(directory))
+        else:
+            return []
         session_id = _session_key()
-        scope = hashlib.sha256(f"{session_id}\0{worktree}".encode()).hexdigest()
+        actor = context.agent_id
+        identity = f"{session_id}\0{worktree}"
+        if actor:
+            identity += f"\0{actor}"
+        scope = hashlib.sha256(identity.encode()).hexdigest()
         keys = (
             "edited_files",
             "last_test_run",
@@ -86,6 +96,9 @@ class DriftDetector(Rule):
             "_drift_warned",
             "_drift_warned_at_commit",
             "_drift_last_test",
+            "_drift_agent",
+            "_drift_worktree",
+            "_test_results",
         )
         previous = state.get("_drift_scope")
         if previous != scope:
@@ -96,20 +109,14 @@ class DriftDetector(Rule):
                 state.pop(key, None)
             state.update(scopes.pop(scope, {}))
             state["_drift_scope"] = scope
+        state["_drift_agent"] = actor
+        state["_drift_worktree"] = worktree
         rule_config = context.config.get("drift-detector", {})
         threshold = rule_config.get("threshold", _DEFAULT_THRESHOLD)
         extensions = set(rule_config.get("extensions", list(_DEFAULT_CODE_EXTENSIONS)))
 
         # PRE_TOOL_USE: only fire on `git commit` (commit-boundary nudge).
         if context.event == HookEvent.PRE_TOOL_USE:
-            if context.tool_name not in _BASH_TOOLS:
-                return []
-            command = context.command or ""
-            if not _GIT_COMMIT_RE.search(command):
-                return []
-            if _is_metadata_only_commit(command):
-                return []
-
             files_edited = len(state.get("edited_files", []))
             last_test_run = state.get("last_test_run", True)
 
@@ -121,7 +128,7 @@ class DriftDetector(Rule):
                 evidence_cfg = context.config.get("_evidence", {}) or {}
                 extra = evidence_cfg.get("receipts_dirs") or []
                 max_age = evidence_cfg.get("max_age")
-                # A passing (or completed) test receipt newer than the last edit,
+                # A passing test receipt newer than the last edit,
                 # possibly written by another tool, satisfies this check.
                 if find_receipts(
                     worktree,
@@ -130,6 +137,7 @@ class DriftDetector(Rule):
                     extra_dirs=extra,
                     max_age=max_age,
                     session_id=session_id,
+                    agent_id=actor,
                 ):
                     return []
                 state["_drift_warned_at_commit"] = True
@@ -139,6 +147,7 @@ class DriftDetector(Rule):
                     extra_dirs=extra,
                     max_age=max_age,
                     session_id=session_id,
+                    agent_id=actor,
                 )
                 evidence = (
                     f" Latest evidence predates these edits — {describe(latest[0])}."
@@ -161,22 +170,18 @@ class DriftDetector(Rule):
                 ]
             return []
 
-        # POST_TOOL_USE: existing mid-session behaviour, unchanged.
-        # Track test runs from Bash commands.
-        if context.tool_name in _BASH_TOOLS:
-            from agentlint.evidence import find_test_command, outcome, test_result_is_reliable
-
-            command = context.command or ""
-            recognized = find_test_command(command)
-            result = outcome(failed_event=False, tool_response=context.tool_response)
-            reliable = test_result_is_reliable(command)
-            if recognized:
-                state["_drift_last_test"] = {
-                    "fingerprint": hashlib.sha256(command.encode()).hexdigest()[:12],
-                    "result": result if reliable else "unknown (shell result not reliable)",
-                    "timestamp": time.time(),
-                }
-            if recognized and reliable and result in {"passed", "completed"}:
+        if assessment:
+            command, result = assessment
+            counts = state.setdefault(
+                "_test_results", dict(passed=0, failed=0, skipped=0, unknown=0)
+            )
+            counts[result] += 1
+            state["_drift_last_test"] = {
+                "fingerprint": hashlib.sha256(command.encode()).hexdigest()[:12],
+                "result": result,
+                "timestamp": time.time(),
+            }
+            if result == "passed":
                 state["edited_files"] = []
                 state["last_test_run"] = True
                 state["_drift_warned"] = False
@@ -221,5 +226,11 @@ class DriftDetector(Rule):
             if last
             else "No test run recognized in this session/worktree. "
         )
-        files = ", ".join(sorted(state.get("edited_files", [])))
-        return f" {detail}Counted files (this session/worktree): {files}."
+        paths = sorted(state.get("edited_files", []))
+        files = ", ".join(paths[:3])
+        more = (
+            f" (+{len(paths) - 3} more, see agentlint status --diagnostics --session-id <session>)"
+            if len(paths) > 3
+            else ""
+        )
+        return f" Agent={state.get('_drift_agent') or 'unknown'}, worktree={state['_drift_worktree']}. {detail}Counted files: {files}{more}."

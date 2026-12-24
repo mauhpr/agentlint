@@ -140,18 +140,40 @@ are separate from AgentLint grants; AgentLint does not infer or create them.
 AgentLint records **receipts**: small JSON files saying what was verified, in
 which repository, at which commit.
 
-When an agent finishes a recognized test command — `pytest`, `python -m pytest`,
-`uv run pytest`, `make test`, `npm`/`pnpm`/`yarn test`, `vitest`, `jest`,
-`go test`, `cargo test` — AgentLint writes a `test-run` receipt. Redirected runs
-(`uv run pytest -q > log 2>&1`) count. Piped logs count when pipefail is set
-successfully in the same shell call, as shown below. `echo pytest` does not,
-and a run the agent reports as failed doesn't produce a receipt. Some agents
-don't report exit codes; those receipts say "completed, result not reported".
+AgentLint recognizes pytest, Vitest, Jest, Go, Cargo, Gradle unit and connected
+tests, Xcode test actions, `swift test`, `npx playwright test`, `node --test` and
+package scripts such as `npm --prefix docs/design test`. Add project-specific
+commands as literal argument prefixes. Include the interpreter when you use one.
 
-`drift-detector` uses receipts: a fresh one for the current commit, worktree and
-session, newer than the last edit, satisfies "run the tests before committing".
-Its warnings cite only evidence in that scope. Sessionless external receipts
-remain visible through `agentlint evidence` but do not satisfy the drift check.
+```yaml
+evidence:
+  test_commands: ["mobile/check.py", "python mobile/check.py"]
+```
+
+Only a confirmed pass writes a test receipt and clears the reminder. Collection,
+listing and dry runs are excluded. Display commands, background jobs, recovery
+such as `pytest || true` and pipelines without verified pipefail cannot prove
+success. A host reporting only completion leaves the result unknown.
+
+For `adb shell am instrument`, an explicit positive `OK (N tests)` runner
+summary or a structured result is required. Failure markers override exit zero.
+Connected Gradle runs also require a test summary or structured result.
+A host can supply `tool_response.test_report` with nonnegative integer counts
+for `passed`, `failed`, `skipped` and `unknown`. At least one pass, no failures
+and no unknown results are required. An all-skipped suite preserves the reminder.
+
+`agentlint evidence --session-id SESSION` shows counts of observed runs for the
+selected active session alongside repository receipts. Use
+`agentlint status --diagnostics --session-id SESSION` for per-agent outcomes
+and all counted paths in this worktree. Compact warnings show three examples.
+Native agent IDs take precedence over the optional `AGENTLINT_AGENT_ID`
+fallback. Without an ID, attribution remains unknown. A literal `cd`, Git
+`-C`, a tool working directory or a package-manager directory option can
+select another worktree.
+
+A passing receipt must match the session, agent, worktree and current commit
+and be newer than the last edit to satisfy the drift check. Sessionless external
+receipts remain visible through `agentlint evidence`.
 Absolute-path edits are attributed to the file's actual Git worktree, even when
 the selected project is a parent directory. Saving evidence or other non-code
 files does not advance the last code-edit timestamp.
@@ -222,6 +244,7 @@ evidence:
 | `repo` | Absolute repository path, matched exactly |
 | `git_sha` | Optional; if present it must equal the repository's current `HEAD` |
 | `created_at` | ISO 8601 with time zone; older than `max_age` is ignored |
+| `agent_id` | Match the initiating agent for drift reuse when the host provides an ID |
 | `session_id` | Session key; required for reuse by `drift-detector`, optional for evidence display |
 
 AgentLint's own receipts live in `~/.cache/agentlint/receipts`

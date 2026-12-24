@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## v2.13.0 (2026-12-24) — Git snapshots and test evidence
+
+- Use `agentlint ci --staged` in Lefthook to review the index. Two-dot and three-dot ranges read both Git snapshots, including the merge base. CI uses Git additions and removals, checks size thresholds against the original content and reports identical pre/post findings once.
+- Distinguish changed, evaluated, binary, deleted and unreadable paths. Set `scope: project` on an external command to run it once per CI scan. File placeholders keep per-file behavior. External programs still run in the current checkout.
+- Recognize Gradle unit and connected tasks, Xcode, Swift, Playwright, Node, package-manager options and `evidence.test_commands`. Collection, dry runs and masked shell failures cannot establish success.
+- Require a runner result or a structured report for Android instrumentation. A zero ADB exit alone cannot clear drift. Inspect passed, failed, skipped and unknown runs with `agentlint evidence --session-id SESSION`.
+- Track drift by session, agent and worktree, including literal directory changes and Git `-C`. Warnings show three paths. Use `agentlint status --diagnostics --session-id SESSION` for the rest.
+- Correlate host observations with tool completion, keep stale requests in history and show a shell scratch path in the initial patch denial. The checkout boundary and workflow pins are unchanged.
+
+Upgrade the Python package and Claude Code plugin separately. Hosts that omit exit status and a reliable report now leave the reminder in place.
+
 ## v2.12.0 (2026-11-07) — Precise Approval Feedback and Scoped Authorization
 
 Upgrade both the Python engine and the Claude Code plugin to receive these fixes.

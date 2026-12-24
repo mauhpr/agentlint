@@ -42,6 +42,7 @@ from agentlint.agents_md import (
     merge_with_existing,
     parse_agents_md,
 )
+from agentlint.ci_changes import changes
 from agentlint.cli_queue import register_queue_commands
 from agentlint.config import load_config
 from agentlint.detector import detect_stack
@@ -58,7 +59,7 @@ from agentlint.packs import (
 )
 from agentlint.reporter import Reporter
 from agentlint.session import cleanup_session, load_session, save_session
-from agentlint.utils.git import get_changed_files, get_diff_files
+from agentlint.utils.git import get_changed_files
 
 logger = logging.getLogger("agentlint")
 
@@ -93,13 +94,15 @@ def _resolve_project_dir(project_dir: str | None = None) -> str:
     )
 
 
-def _bind_codex_session(raw: dict) -> None:
+def _bind_native_session(raw: dict, platform: str) -> None:
     """Share native hook state without overriding an explicit integration key."""
+    from agentlint.session import native_key
+
     identity = raw.get("session_id")
     if os.environ.get("AGENTLINT_SESSION_ID") or not isinstance(identity, str) or not identity:
         return
     previous = os.environ.get("AGENTLINT_SESSION_ID")
-    os.environ["AGENTLINT_SESSION_ID"] = "codex-" + hashlib.sha256(identity.encode()).hexdigest()
+    os.environ["AGENTLINT_SESSION_ID"] = native_key(platform, identity)
 
     def restore() -> None:
         if previous is None:
@@ -640,31 +643,22 @@ def _record_test_evidence(context) -> None:
     ):
         return
     try:
-        from agentlint.evidence import (
-            exit_status,
-            find_test_command,
-            outcome,
-            test_result_is_reliable,
-            write_receipt,
-        )
+        from agentlint.evidence import assess_test, exit_status, write_receipt
+        from agentlint.session import operation_workspace
 
-        command = find_test_command(context.command or "")
-        if not command or not test_result_is_reliable(context.command or ""):
+        assessment = assess_test(context)
+        if not assessment or assessment[1] != "passed":
             return
-        result = outcome(
-            failed_event=context.event == HookEvent.POST_TOOL_USE_FAILURE,
-            tool_response=context.tool_response,
-        )
-        if result not in {"passed", "completed"}:
-            return
-        from agentlint.session import workspace_dir
-
-        write_receipt(
-            "test-run",
-            command=command,
-            exit_code=exit_status(context.tool_response),
-            repo=workspace_dir(context.project_dir, context.working_directory),
-        )
+        repo = operation_workspace(context, assessment[0])
+        if repo:
+            write_receipt(
+                "test-run",
+                command=assessment[0],
+                exit_code=exit_status(context.tool_response),
+                repo=repo,
+                agent_id=context.agent_id,
+                result="passed",
+            )
     except Exception:
         logger.debug("Failed to record test evidence", exc_info=True)
 
@@ -775,7 +769,22 @@ def check(
         working_directory = os.path.abspath(os.path.join(session_cwd, tool_cwd or "."))
         if not explicit_project_dir and not os.environ.get("AGENTLINT_PROJECT_DIR"):
             project_dir = os.environ.get("CODEX_PROJECT_DIR") or working_directory
-        _bind_codex_session(raw)
+    elif isinstance(raw, dict):
+        cwd = raw.get("cwd")
+        inputs = raw.get("tool_input") or {}
+        tool_dir = inputs.get("workdir") or inputs.get("cwd") if isinstance(inputs, dict) else None
+        if isinstance(cwd, str) or isinstance(tool_dir, str):
+            working_directory = os.path.abspath(
+                os.path.join(
+                    cwd if isinstance(cwd, str) else project_dir,
+                    tool_dir if isinstance(tool_dir, str) else ".",
+                )
+            )
+    from agentlint.adapters.normalize import activity_payload
+
+    native = activity_payload(adapter_obj, raw)
+    if adapter_obj.platform_name in {"claude", "codex"}:
+        _bind_native_session(native, adapter_obj.platform_name)
 
     # Prove coverage: record that this agent's hook really reached AgentLint.
     try:
@@ -820,14 +829,11 @@ def check(
     # Load persisted session state
     session_state = load_session()
 
-    # Build context with event-specific fields. Native tool names (Gemini's
-    # run_shell_command, Kimi's Shell, ...) become the canonical Bash/Write/Edit
-    # that built-in rules check.
-    from agentlint.adapters.normalize import canonical_tool_call
+    from agentlint.session import agent_drift_key
 
-    tool_name, tool_input = canonical_tool_call(
-        adapter_obj, raw.get("tool_name", ""), raw.get("tool_input", {})
-    )
+    agent_id = native.get("agent_id")
+    drift_key = agent_drift_key(agent_id) if isinstance(agent_id, str) and agent_id else None
+    tool_name, tool_input = native["tool_name"], native["tool_input"]
     context = RuleContext(
         event=hook_event,
         tool_name=tool_name,
@@ -843,11 +849,12 @@ def check(
         compact_source=raw.get("compact_source"),
         agent_transcript_path=raw.get("agent_transcript_path"),
         agent_type=raw.get("agent_type"),
-        agent_id=raw.get("agent_id"),
+        agent_id=agent_id,
+        drift_state=load_session(drift_key) if drift_key else None,
         agent_platform=adapter_obj.platform_name,
         working_directory=working_directory,
-        tool_response=raw.get("tool_response")
-        if isinstance(raw.get("tool_response"), dict)
+        tool_response=native.get("tool_response")
+        if isinstance(native.get("tool_response"), dict)
         else None,
     )
 
@@ -944,6 +951,8 @@ def check(
 
     # Persist session state after evaluation (rules may have mutated it)
     save_session(session_state)
+    if drift_key and context.drift_state:
+        save_session(context.drift_state, drift_key)
 
     # Determine formatter: adapter default or explicit --format override
     formatter = adapter_obj.formatter
@@ -971,11 +980,10 @@ def check(
         adapter_obj.platform_name == "cursor" and hook_event == HookEvent.USER_PROMPT_SUBMIT
     ):
         from agentlint.activity import pending_context
-        from agentlint.adapters.normalize import activity_payload
 
         pending = pending_context(
             project_dir,
-            activity_payload(adapter_obj, raw).get("session_id"),
+            native.get("session_id"),
             platform=adapter_obj.platform_name,
         )
         if pending:
@@ -1083,7 +1091,8 @@ def check_patch(patch_file, project_dir: str | None, cwd: str | None, as_json: b
 @main.command()
 @click.option("--project-dir", default=None, help="Repository to show evidence for")
 @click.option("--json", "as_json", is_flag=True, help="Emit JSON")
-def evidence(project_dir: str | None, as_json: bool):
+@click.option("--session-id", default=None, help="Include test outcomes from this session")
+def evidence(project_dir: str | None, as_json: bool, session_id: str | None):
     """Show verification evidence (test runs, reviews, verified deploys) for this repo."""
     from agentlint.evidence import LEVEL_LABELS, describe, find_receipts, git_head
 
@@ -1094,12 +1103,20 @@ def evidence(project_dir: str | None, as_json: bool):
         extra_dirs=config.evidence.get("receipts_dirs") or [],
         max_age=config.evidence.get("max_age"),
     )
+    from agentlint.session import drift_diagnostics
+
+    groups = drift_diagnostics(project_dir, session_id, None)
+    totals = {
+        k: sum(row["test_results"][k] for row in groups)
+        for k in ("passed", "failed", "skipped", "unknown")
+    }
     if as_json:
         click.echo(
             json.dumps(
                 {
                     "repo": os.path.realpath(project_dir),
                     "head": git_head(project_dir),
+                    "session_test_runs": totals,
                     "receipts": [
                         {k: v for k, v in r.items() if not k.startswith("_")} for r in receipts
                     ],
@@ -1111,6 +1128,7 @@ def evidence(project_dir: str | None, as_json: bool):
     click.echo(
         f"Evidence for {os.path.realpath(project_dir)} (HEAD {git_head(project_dir) or 'unknown'}):"
     )
+    click.echo("  Session test runs " + ", ".join(f"{v} {k}" for k, v in totals.items()))
     for kind, label in LEVEL_LABELS.items():
         latest = next((r for r in receipts if r["kind"] == kind), None)
         click.echo(f"  {label:<20} {describe(latest) if latest else 'none'}")
@@ -1219,13 +1237,25 @@ def approve_revoke(grant_id):
 
 
 @main.command()
-@click.option("--diff", default=None, help="Git diff range (e.g., origin/main...HEAD)")
+@click.option("--diff", default=None, help="Git revision or range (e.g., origin/main...HEAD)")
+@click.option("--staged", is_flag=True, help="Scan only the Git index against HEAD")
 @click.option("--project-dir", default=None, help="Project directory")
 @click.option("--format", "output_format", default="text", type=click.Choice(["text", "json"]))
-def ci(diff: str | None, project_dir: str | None, output_format: str):
+def ci(diff: str | None, staged: bool, project_dir: str | None, output_format: str):
     """Scan changed files and report violations for CI pipelines."""
     project_dir = _resolve_project_dir(project_dir)
 
+    if staged and diff:
+        raise click.UsageError("--staged and --diff are mutually exclusive")
+    counts = dict(
+        files_changed=0,
+        files_evaluated=0,
+        files_binary=0,
+        files_deleted=0,
+        files_unreadable=0,
+        lines_added=0,
+        lines_removed=0,
+    )
     config = load_config(project_dir)
     rules = load_project_rules(config, project_dir)
     try:
@@ -1248,6 +1278,7 @@ def ci(diff: str | None, project_dir: str | None, output_format: str):
                 for name in missing_packs
             ],
             "files_scanned": 0,
+            **counts,
             "rules_evaluated": 0,
         }
         if output_format == "json":
@@ -1258,49 +1289,50 @@ def ci(diff: str | None, project_dir: str | None, output_format: str):
                 click.echo(f"  -> {violation['suggestion']}")
         sys.exit(1)
 
-    changed_files = get_diff_files(project_dir, diff)
-    if not changed_files:
-        if output_format == "json":
-            click.echo(json.dumps({"violations": [], "files_scanned": 0, "rules_evaluated": 0}))
-        else:
-            click.echo("No changed files found.")
-        sys.exit(0)
-
     all_violations: list = []
     total_evaluated = 0
+    project_commands = set()
 
-    for file_path in changed_files:
-        try:
-            with open(file_path, "rb") as fb:
-                head = fb.read(512)
-            if b"\x00" in head:
-                continue  # skip binary files
-            with open(file_path, encoding="utf-8", errors="replace") as f:
-                content = f.read()
-        except OSError:
-            continue
+    try:
+        for change in changes(project_dir, diff, staged):
+            counts["files_changed"] += 1
+            counts["lines_added"] += change.added
+            counts["lines_removed"] += change.removed
+            if change.skipped:
+                counts[f"files_{change.skipped}"] += 1
+                continue
+            counts["files_evaluated"] += 1
+            file_path, content = change.path, change.after
+            # Resolve project-specific packs for monorepo
+            effective_config = config
+            if config.projects:
+                effective_packs = config.resolve_packs_for_file(file_path, project_dir)
+                effective_config = config.with_packs(effective_packs)
+            engine = Engine(config=effective_config, rules=rules)
 
-        # Resolve project-specific packs for monorepo
-        effective_config = config
-        if config.projects:
-            effective_packs = config.resolve_packs_for_file(file_path, project_dir)
-            effective_config = config.with_packs(effective_packs)
-        engine = Engine(config=effective_config, rules=rules)
+            # Run PreToolUse (catches secrets, env, file-scope) and PostToolUse (file quality)
+            pre_findings = []
+            for event in (HookEvent.PRE_TOOL_USE, HookEvent.POST_TOOL_USE):
+                context = RuleContext(
+                    event=event,
+                    tool_name=change.tool,
+                    tool_input={"file_path": file_path, "content": content},
+                    project_dir=project_dir,
+                    file_content=content,
+                    file_content_before=change.before,
+                    diff_counts=(change.added, change.removed),
+                    ci_project_commands=project_commands,
+                    config=effective_config.rules,
+                )
+                result = engine.evaluate(context)
+                all_violations.extend(v for v in result.violations if v not in pre_findings)
+                pre_findings = result.violations
+                total_evaluated += result.rules_evaluated
 
-        # Run PreToolUse (catches secrets, env, file-scope) and PostToolUse (file quality)
-        for event in (HookEvent.PRE_TOOL_USE, HookEvent.POST_TOOL_USE):
-            context = RuleContext(
-                event=event,
-                tool_name="Write",
-                tool_input={"file_path": file_path, "content": content},
-                project_dir=project_dir,
-                file_content=content,
-                config=effective_config.rules,
-            )
-            result = engine.evaluate(context)
-            all_violations.extend(result.violations)
-            total_evaluated += result.rules_evaluated
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise click.ClickException(f"Cannot read Git comparison: {exc}") from exc
 
+    scanned = counts["files_evaluated"]
     has_errors = any(v.severity == Severity.ERROR for v in all_violations)
     errors = [v for v in all_violations if v.severity == Severity.ERROR]
     warnings = [v for v in all_violations if v.severity == Severity.WARNING]
@@ -1311,16 +1343,23 @@ def ci(diff: str | None, project_dir: str | None, output_format: str):
             json.dumps(
                 {
                     "violations": [v.to_dict() for v in all_violations],
-                    "files_scanned": len(changed_files),
+                    "files_scanned": scanned,
+                    **counts,
                     "rules_evaluated": total_evaluated,
                 }
             )
         )
     else:
+        if not counts["files_changed"]:
+            click.echo("No changed files found.")
+            return
+        click.echo(
+            f"{counts['files_changed']} changed, {scanned} evaluated, "
+            f"{counts['files_binary']} binary, {counts['files_deleted']} deleted, "
+            f"{counts['files_unreadable']} unreadable (+{counts['lines_added']} -{counts['lines_removed']})"
+        )
         if not all_violations:
-            click.echo(
-                f"Clean — {len(changed_files)} files scanned, {total_evaluated} rules evaluated."
-            )
+            click.echo(f"Clean — {scanned} files scanned, {total_evaluated} rules evaluated.")
         else:
             for group in _group_ci_violations(all_violations):
                 if len(group) == 1:
@@ -1347,7 +1386,7 @@ def ci(diff: str | None, project_dir: str | None, output_format: str):
             click.echo(
                 f"{len(all_violations)} violation(s) "
                 f"({len(errors)} error, {len(warnings)} warning, {len(infos)} info) "
-                f"in {len(changed_files)} files"
+                f"in {scanned} files"
             )
 
     sys.exit(1 if has_errors else 0)
@@ -1456,13 +1495,18 @@ def report(project_dir: str | None, summary: bool, output_format: str, adapter: 
         raw = {}
         with contextlib.suppress(json.JSONDecodeError, EOFError):
             raw = json.load(sys.stdin)
-        if adapter_obj.platform_name == "codex" and isinstance(raw, dict):
-            _bind_codex_session(raw)
-            if not explicit_project_dir and not os.environ.get("AGENTLINT_PROJECT_DIR"):
-                cwd = raw.get("cwd")
-                project_dir = os.environ.get("CODEX_PROJECT_DIR") or (
-                    cwd if isinstance(cwd, str) and cwd else project_dir
-                )
+        if adapter_obj.platform_name in {"claude", "codex"} and isinstance(raw, dict):
+            _bind_native_session(raw, adapter_obj.platform_name)
+        if (
+            adapter_obj.platform_name == "codex"
+            and isinstance(raw, dict)
+            and not explicit_project_dir
+            and not os.environ.get("AGENTLINT_PROJECT_DIR")
+        ):
+            cwd = raw.get("cwd")
+            project_dir = os.environ.get("CODEX_PROJECT_DIR") or (
+                cwd if isinstance(cwd, str) and cwd else project_dir
+            )
 
     # Load session and populate changed_files
     # Combine: files tracked during the session + git diff (for any we missed)
@@ -2414,6 +2458,10 @@ def status(
         for item in activity["actions"]
         if item["state"] == "awaiting_approval" and not item["stale"]
     ]
+    if diagnostics:
+        from agentlint.session import drift_diagnostics
+
+        drift = drift_diagnostics(project_dir, session_id, platform)
     past_blocks = [item for item in activity["actions"] if item["state"] == "agentlint_blocked"]
     if as_json:
         payload = {
@@ -2484,6 +2532,8 @@ def status(
                     },
                 }
             )
+        if diagnostics:
+            payload["drift"] = drift
         if section:
             payload = {
                 key: value
@@ -2638,6 +2688,13 @@ def status(
     for problem in cloud["problems"]:
         click.echo(f"  ! {problem}")
     if diagnostics:
+        for group in drift:
+            click.echo(f"  Agent={group['agent_id'] or 'unknown'}, worktree={group['worktree']}")
+            click.echo(
+                "  Test runs " + ", ".join(f"{v} {k}" for k, v in group["test_results"].items())
+            )
+            for path in group["edited_files"]:
+                click.echo(f"    {path}")
         for note in cloud["notes"]:
             click.echo(f"  - {note}")
         for alert in cloud.get("alerts", []):

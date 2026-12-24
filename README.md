@@ -141,6 +141,7 @@ An explicit `packs` list replaces stack detection. The `universal` and `quality`
 
 ```bash
 agentlint check-patch change.patch       # preview a Codex patch without applying it
+agentlint ci --staged                   # check only what is staged for commit
 agentlint ci --diff origin/main...HEAD   # check the pull request's file changes
 agentlint evidence                      # inspect verification receipts
 agentlint uninstall claude              # remove Claude Code's native hooks
