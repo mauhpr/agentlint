@@ -1689,6 +1689,10 @@ def ci(
                 click.echo(f"  {component} · {totals}")
             if summary["advisory"]:
                 click.echo("  INFO  " + summary["advisory"]["message"])
+                for name, group in list(summary["groups"].items())[:4]:
+                    files = group["files"]
+                    click.echo(f"    {name} · {group['evidence']} · {files[0]!r}, {files[-1]!r}")
+                click.echo("    Use --format json for all files and supporting changes.")
         if scan.external_checks:
             click.echo("External checks (working directory is the checkout)")
             for check in scan.external_checks:

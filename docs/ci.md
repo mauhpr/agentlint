@@ -68,9 +68,17 @@ The `review_scope` report groups files, additions and removals by component.
 It separates authored files from tests, generated code, schemas, migrations,
 lockfiles, support files and mechanical changes such as pure renames.
 Project directories take precedence over common repository layouts.
-If several feature directories or matching source names span components,
-one informational suggestion names possible review boundaries. These are
-heuristics. Keep each outcome with the schema, clients and tests it requires.
+The JSON field `shared_areas` retains matching names. The `groups` field
+explains which source files suggest a common outcome, with `evidence` and
+`supporting_files` for each group. A group needs a shared feature directory,
+matching source names with a new implementation, or matching edits backed by
+test names in multiple components. Related names with the same final word
+can form one group. Existing screen and navigation changes, boards, fixtures
+and test files provide context.
+
+When multiple groups remain, one informational suggestion names possible
+review boundaries and shows example paths. These are heuristics. Keep each
+outcome with the schema, clients and tests it requires.
 This report adds no violations and never changes severity or pass criteria.
 
 ### New and existing findings

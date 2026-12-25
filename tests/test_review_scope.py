@@ -61,12 +61,16 @@ def test_stack_uses_immediate_target_and_recomputes_after_retarget(root):
     retargeted = review(root)
     assert retargeted["base_sha"] != child["base_sha"] and retargeted["tip_sha"] == child["tip_sha"]
     assert set(retargeted["shared_areas"]) == {"messages", "reports"}
+    assert set(retargeted["groups"]) == {"messages", "reports"}
+    assert "feature directory" in retargeted["groups"]["messages"]["evidence"]
+    assert len(retargeted["groups"]["messages"]["files"]) == 12
     assert retargeted["advisory"]["severity"] == "info"
     text = CliRunner().invoke(
         main, ["ci", "--project-dir", str(root), "--diff", "trunk...HEAD", "--review-scope"]
     )
     assert text.exit_code == 0 and text.output.count("Consider separate reviews") == 1
     assert "generated clients and tests" in text.output
+    assert "src/new/api/features/messages/" in text.output
 
 
 def test_one_schema_change_with_clients_migrations_and_tests_stays_together(root):
@@ -106,6 +110,91 @@ def test_rename_is_mechanical_and_moved_file_still_scanned(root):
     report = review(root)
     assert report["advisory"] is None
     assert report["components"]["."]["mechanical"]["files"] == 1
+
+
+def _mobile_change(*, mixed):
+    files = {
+        "docs/design/trails.mjs": "export const board = 'trails';\n",
+        "docs/design/Map.board": "preview\n",
+        "mobile/fixtures/trails.json": "[\n" + "1,\n" * 797 + "1\n]\n",
+        "mobile/fixtures/Chat.kt": "class Example\n",
+        "mobile/fixtures/Forms.swift": "struct Model {}\n",
+    }
+    for component, ext in (("mobile/ios", "swift"), ("mobile/android", "kt")):
+        for name in ("TrailsMap", "DemoMap", "ClientDashboard", "MainActivity", "ClientRouter"):
+            files[f"{component}/{name}.{ext}"] = f"// {name}\n"
+        files[f"{component}/tests/TrailsMapTest.{ext}"] = "// test\n"
+        if mixed:
+            suffix = "View" if ext == "swift" else "Screen"
+            for name in ("Chat", "Forms"):
+                files[f"{component}/{name}{suffix}.{ext}"] = f"// {name}\n"
+                files[f"{component}/tests/{name}Test.{ext}"] = "// test\n"
+    return files
+
+
+def test_cross_platform_feature_with_supporting_edits_stays_together(root):
+    before = {
+        f"mobile/{platform}/{name}.{ext}": "// previous\n"
+        for platform, ext in (("android", "kt"), ("ios", "swift"))
+        for name in ("Account", "History", "DemoScreen")
+    }
+    before["mobile/android/src/main/res/values/demo.xml"] = "<resources/>\n"
+    commit(root, before)
+    git(root, "branch", "before")
+    files = {**_mobile_change(mixed=False), **{path: "// navigate\n" for path in before}}
+    files["mobile/android/tests/DemoFlowTest.kt"] = "// navigation\n"
+    files["mobile/ios/tests/DemoFlowTests.swift"] = "// navigation\n"
+    commit(root, files)
+    scope = review(root, "before")
+    assert scope["advisory"] is None
+    assert list(scope["groups"]) == ["map"]
+    group = scope["groups"]["map"]
+    assert group["components"] == ["mobile/android", "mobile/ios"]
+    assert set(group["files"]) == {p for p in files if p.endswith(("Map.kt", "Map.swift"))}
+    assert set(group["supporting_files"]) == files.keys() - set(group["files"])
+    assert scope["components"]["mobile/fixtures"]["support"]["added"] == 800
+
+
+def test_mixed_features_show_reasons_and_files_for_one_advisory(root):
+    commit(root, _mobile_change(mixed=True))
+    report = review(root)
+    assert report["advisory"]["severity"] == "info"
+    groups = report["groups"]
+    assert set(groups) == {"chat", "forms", "map"}
+    assert sorted(groups["chat"]["files"]) == [
+        "mobile/android/ChatScreen.kt",
+        "mobile/ios/ChatView.swift",
+    ]
+    assert "mobile/ios/tests/ChatTest.swift" in groups["chat"]["supporting_files"]
+    assert "mobile/fixtures/trails.json" in groups["map"]["supporting_files"]
+    assert "map" in groups["map"]["evidence"]
+    assert "source" in groups["forms"]["evidence"]
+    text = CliRunner().invoke(
+        main, ["ci", "--project-dir", str(root), "--diff", "trunk...HEAD", "--review-scope"]
+    )
+    assert text.exit_code == 0 and text.output.count("Consider separate reviews") == 1
+    assert "ChatScreen.kt" in text.output and "FormsView.swift" in text.output
+
+
+def test_matching_edits_need_corroboration_for_a_split(root):
+    paths = [
+        f"mobile/{platform}/{name}.{ext}"
+        for platform, ext in (("android", "kt"), ("ios", "swift"))
+        for name in ("TeamChat", "TeamBilling")
+    ]
+    commit(root, {path: "first\n" for path in paths})
+    git(root, "branch", "before")
+    commit(root, {path: "second\n" for path in paths})
+    assert review(root, "before")["advisory"] is None
+    commit(
+        root,
+        {
+            f"mobile/{platform}/tests/{name}Test.{ext}": "// tests\n"
+            for platform, ext in (("android", "kt"), ("ios", "swift"))
+            for name in ("Chat", "Billing")
+        },
+    )
+    assert set(review(root, "before")["groups"]) == {"billing", "chat"}
 
 
 @pytest.mark.parametrize("args", [[], ["--staged"], ["--diff", "HEAD"], ["--diff", "trunk..HEAD"]])
