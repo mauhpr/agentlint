@@ -343,6 +343,15 @@ class RuleContext:
         return value if isinstance(value, str) else None
 
     @property
+    def content_or_fragment(self) -> str:
+        """For rules that can also inspect a replacement when no full preview is available."""
+        content = self.proposed_content
+        if content is not None:
+            return content
+        fragment = self.tool_input.get("new_string")
+        return fragment if isinstance(fragment, str) else ""
+
+    @property
     def relative_file_path(self) -> str | None:
         """Project-relative path for rule matching, without altering the I/O path."""
         if self.file_path is None:

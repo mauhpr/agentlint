@@ -86,7 +86,7 @@ class NoLeakedSecretPattern(Rule):
         if context.tool_name not in _FILE_TOOLS:
             return []
 
-        content = context.tool_input.get("new_string") or context.tool_input.get("content") or ""
+        content = context.content_or_fragment
         if not content:
             return []
 

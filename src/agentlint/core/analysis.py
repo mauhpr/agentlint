@@ -3,7 +3,26 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterator
 from dataclasses import dataclass, field
+
+
+def scoped_statements(tree: ast.Module) -> Iterator[tuple[tuple[str, ...], ast.AST]]:
+    """Yield statements in source order with their lexical class and function path."""
+    pending: list[tuple[tuple[str, ...], ast.AST]] = [((), tree)]
+    while pending:
+        scope, node = pending.pop()
+        yield scope, node
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            scope = (*scope, node.name)
+        # Nested declarations and handlers can occur below match cases and
+        # control flow, but never inside an expression.
+        children = [
+            child
+            for child in ast.iter_child_nodes(node)
+            if isinstance(child, ast.stmt | ast.ExceptHandler | ast.match_case)
+        ]
+        pending.extend((scope, child) for child in reversed(children))
 
 
 @dataclass(frozen=True)

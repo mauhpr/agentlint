@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.seo._helpers import _WRITE_TOOLS, is_page_file
 
@@ -32,7 +33,7 @@ class SeoPageMetadata(Rule):
             return []
 
         file_path = context.file_path
-        page_patterns = set(context.config.get("page_patterns", []))
+        page_patterns = set(get_rule_setting(context.config, self.id, "page_patterns", []))
         if not is_page_file(file_path, page_patterns or None):
             return []
 
@@ -40,7 +41,7 @@ class SeoPageMetadata(Rule):
         if not content:
             return []
 
-        extra_components = set(context.config.get("metadata_components", []))
+        extra_components = set(get_rule_setting(context.config, self.id, "metadata_components", []))
         markers = _DEFAULT_METADATA_MARKERS | extra_components
 
         has_metadata = any(marker in content for marker in markers)

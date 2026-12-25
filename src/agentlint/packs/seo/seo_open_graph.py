@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.seo._helpers import _WRITE_TOOLS, is_page_file
 
@@ -36,7 +37,10 @@ class SeoOpenGraph(Rule):
         if not has_metadata:
             return []
 
-        required = set(context.config.get("required_properties", [])) or _DEFAULT_REQUIRED
+        required = (
+            set(get_rule_setting(context.config, self.id, "required_properties", []))
+            or _DEFAULT_REQUIRED
+        )
         missing = [prop for prop in sorted(required) if prop not in content]
 
         if not missing:

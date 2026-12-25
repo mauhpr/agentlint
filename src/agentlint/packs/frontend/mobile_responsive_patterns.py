@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.frontend._helpers import _WRITE_TOOLS, is_frontend_file
 
@@ -39,7 +40,7 @@ class MobileResponsivePatterns(Rule):
         if not content:
             return []
 
-        min_cols = context.config.get("min_grid_cols_warning", 4)
+        min_cols = get_rule_setting(context.config, self.id, "min_grid_cols_warning", 4)
         violations: list[Violation] = []
 
         for line_num, line in enumerate(content.splitlines(), start=1):

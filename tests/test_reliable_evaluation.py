@@ -100,6 +100,24 @@ def test_native_changes_match_preview_and_scoped_ci(tmp_path, path, before, afte
         )
 
 
+def test_sibling_project_does_not_block_an_exception_type_edit(tmp_path):
+    repo = GitRepo()
+    before = "try:\n    work()\nexcept ValueError:\n    recover()\n"
+    after = before.replace("except ValueError:", "except:")
+    path = "backend-tools/app.py"
+    repo._run_ci(tmp_path, files={path: before}, config=POLICY)
+    preview = hook(
+        tmp_path, "Edit", dict(file_path=str(tmp_path / path), old_string=before, new_string=after)
+    )
+    assert preview.exit_code == 0
+    assert "deny" not in preview.output
+    (tmp_path / path).write_text(after)
+    repo.git(tmp_path, "add", path)
+    assert scan(tmp_path, "--staged", exit_code=0)["violations"] == []
+    repo.git(tmp_path, "commit", "-qm", "Changed type")
+    assert scan(tmp_path, "--diff", "HEAD~1...HEAD", exit_code=0)["violations"] == []
+
+
 def test_nested_projects_do_not_leak_packs_or_repeat_rules(tmp_path, monkeypatch):
     config = AgentLintConfig(
         packs=["universal"],

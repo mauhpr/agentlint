@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ast
 import re
 
+from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 
 _WRITE_TOOLS = {"Write", "Edit"}
@@ -30,43 +32,37 @@ class NoBareExcept(Rule):
             return []
 
         content = context.proposed_content
-        if not content:
+        if not content or "except" not in content:
             return []
 
-        allow_reraise = context.config.get("allow_reraise", True)
-        violations: list[Violation] = []
-        lines = content.splitlines()
-
-        for i, line in enumerate(lines):
-            if not _BARE_EXCEPT_RE.match(line):
-                continue
-
-            # Check if the except block contains a bare raise (reraise)
-            if allow_reraise:
-                indent = len(line) - len(line.lstrip())
-                has_raise = False
-                for subsequent in lines[i + 1 :]:
-                    stripped = subsequent.lstrip()
-                    if not stripped or stripped.startswith("#"):
-                        continue
-                    sub_indent = len(subsequent) - len(subsequent.lstrip())
-                    if sub_indent <= indent and stripped:
-                        break
-                    if stripped == "raise" or stripped.startswith("raise "):
-                        has_raise = True
-                        break
-                if has_raise:
-                    continue
-
-            violations.append(
-                Violation(
-                    rule_id=self.id,
-                    message="Bare except: catches SystemExit and KeyboardInterrupt",
-                    severity=self.severity,
-                    file_path=file_path,
-                    line=i + 1,
-                    suggestion="Use 'except Exception:' instead of bare 'except:'.",
+        allow_reraise = get_rule_setting(context.config, self.id, "allow_reraise", True)
+        tree = context.analysis.python_tree(content, self.id, file_path, status="partial")
+        if tree is None:
+            # Retain a conservative check on unfinished code. A text match cannot
+            # establish that a raise belongs to this handler.
+            lines = [
+                i for i, line in enumerate(content.splitlines(), 1) if _BARE_EXCEPT_RE.match(line)
+            ]
+        else:
+            lines = sorted(
+                handler.lineno
+                for handler in ast.walk(tree)
+                if isinstance(handler, ast.ExceptHandler)
+                and handler.type is None
+                and not (
+                    allow_reraise
+                    and isinstance(handler.body[-1], ast.Raise)
+                    and handler.body[-1].exc is None
                 )
             )
-
-        return violations
+        return [
+            Violation(
+                rule_id=self.id,
+                message="Bare except: catches SystemExit and KeyboardInterrupt",
+                severity=self.severity,
+                file_path=file_path,
+                line=line,
+                suggestion="Use 'except Exception:' instead of bare 'except:'.",
+            )
+            for line in lines
+        ]

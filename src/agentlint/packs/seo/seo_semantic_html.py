@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.seo._helpers import _WRITE_TOOLS, is_page_file
 
@@ -33,7 +34,7 @@ class SeoSemanticHtml(Rule):
         if not content:
             return []
 
-        min_divs = context.config.get("min_div_threshold", 10)
+        min_divs = get_rule_setting(context.config, self.id, "min_div_threshold", 10)
         content_lower = content.lower()
 
         div_count = len(_DIV_RE.findall(content_lower))
