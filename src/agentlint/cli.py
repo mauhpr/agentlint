@@ -1437,7 +1437,7 @@ def ci(
     )
     from agentlint.packs.universal.cli_integration import validate_commands
 
-    scan = CIScan(project_dir, diff, staged)
+    scan = CIScan(project_dir, diff, staged, require_complete=require_complete)
     try:
         config = load_config(project_dir, strict=True)
         validate_commands(config.rules.get("cli-integration", {}))
@@ -1532,6 +1532,7 @@ def ci(
     all_violations: list = []
     total_evaluated = 0
     project_commands = set()
+    unfinished_statuses = {"timeout", "error", "skipped", "incomplete"}
     engine = Engine(config=config, rules=rules)
 
     try:
@@ -1587,7 +1588,7 @@ def ci(
                 total_evaluated += result.rules_evaluated
             diagnostics.extend(analysis.diagnostics)
             if analysis.diagnostics or any(
-                row["file_path"] and row["status"] in {"timeout", "error", "skipped"}
+                row["file_path"] and row["status"] in unfinished_statuses
                 for row in scan.external_checks[first_check:]
             ):
                 counts["files_incomplete"] += 1
@@ -1622,11 +1623,7 @@ def ci(
         current_findings=len(current),
     )
     has_errors = any(v.severity == Severity.ERROR for v in all_violations)
-    unfinished = [
-        check
-        for check in scan.external_checks
-        if check["status"] in {"timeout", "error", "skipped"}
-    ]
+    unfinished = [check for check in scan.external_checks if check["status"] in unfinished_statuses]
     incomplete = bool(unfinished or diagnostics or counts["files_unreadable"])
     metadata["status"] = "incomplete" if incomplete else "failed" if has_errors else "passed"
     if incomplete and (
@@ -1676,6 +1673,8 @@ def ci(
             for check in scan.external_checks:
                 path = check["file_path"] or "project"
                 click.echo(f"  {check['name']}  {path}  input={check['input']}  {check['status']}")
+                if "checkout_status" in check:
+                    click.echo(f"    Checkout command {check['checkout_status']}")
                 for key in ("diagnostic", "reason"):
                     if check.get(key):
                         click.echo(f"    {check[key]}")

@@ -67,11 +67,14 @@ def _check_input(context: RuleContext, name: str, file_path: str | None, keys: s
             if use_snapshot and scan.snapshot != "checkout":
                 report["input"] = f"{scan.snapshot}+checkout"
             if matches is not True:
+                report["input_status"] = "mismatch" if matches is False else "unknown"
                 detail = "differs from" if matches is False else "could not be compared with"
-                report["diagnostic"] = (
-                    f"Checkout {detail} the {scan.snapshot} snapshot. "
+                remedy = (
                     "Use {file.snapshot} for the scanned file or run in a matching checkout."
+                    if checkout_path
+                    else "Run the project check in a matching checkout."
                 )
+                report["diagnostic"] = f"Checkout {detail} the {scan.snapshot} snapshot. {remedy}"
     return report
 
 
@@ -284,6 +287,12 @@ class CliIntegration(Rule):
                         )
                     )
                 continue
+
+            # Retain checker failures even when a different checkout cannot
+            # establish a result for the requested snapshot.
+            if context.ci_scan and context.ci_scan.require_complete and "input_status" in report:
+                report["checkout_status"] = report["status"]
+                report["status"] = "incomplete"
 
             if result.returncode == 0:
                 continue

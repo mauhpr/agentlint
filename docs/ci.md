@@ -167,9 +167,19 @@ CI prints the active engine and policy layers. JSON includes `engine_version`, `
 `policy_sources`, `snapshot`, `diff` and `external_checks`. Each check lists
 its name, file (or null for project scope), input and status. A checkout
 mismatch adds a diagnostic and disables `diff_only` filtering for that result.
-For a command without a file argument, CI checks for tracked changes across
-the project. An input mismatch alone leaves the exit code unchanged.
-Project-wide findings always skip line filtering.
+For commands without a file argument, CI compares the whole project, including
+untracked files visible to Git. A glob selects when to run a command. The
+command can still depend on files outside the glob. A check using a file path
+compares that file alone. Project-wide findings always skip line filtering.
+
+The default scan keeps the checkout result and adds `input_status: mismatch`
+or `input_status: unknown` when the comparison fails or cannot be made.
+With `--require-complete`, either condition makes the check and scan
+`incomplete` and exits 1, even for an optional check. The command still runs
+in the checkout. Its result appears under `checkout_status` and findings
+remain visible. Use a clean checkout of the intended tree to verify a
+project command. The comparison cannot account for ignored files, external
+dependencies or the environment.
 
 ### Rule coverage
 

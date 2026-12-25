@@ -13,6 +13,7 @@ from agentlint.models import HookEvent, RuleContext
 from agentlint.packs.universal.cli_integration import CliIntegration
 from agentlint.template import checker_command
 from tests.test_ci import GitRepo
+from tests.test_reliable_evaluation import scan
 
 
 class TestExternalInputs(GitRepo):
@@ -254,3 +255,103 @@ def test_project_comparison_failure_is_explained(tmp_path, monkeypatch):
     for diff in ("old...new", "old..--stat"):
         scan = CIScan(str(tmp_path), diff, False)
         assert scan.checkout_matches(None, None) is None
+
+
+@pytest.mark.parametrize("comparison", ["--staged", "HEAD~1..HEAD", "HEAD~1...HEAD"])
+@pytest.mark.parametrize("checkout", ["ok", "bad"])
+def test_strict_input_mismatch_keeps_checkout_outcome(tmp_path, comparison, checkout):
+    repo = GitRepo()
+    repo._run_ci(
+        tmp_path,
+        files={"src/value": "original\n"},
+        config="""packs: [universal]
+rules:
+  cli-integration:
+    commands:
+      - name: catalog
+        scope: project
+        glob: "src/*"
+        command: grep -qx ok src/value
+        severity: error
+      - name: exact
+        command: cat {file.snapshot}
+        severity: error
+      - name: local
+        command: cat {file.path}
+""",
+    )
+    path = tmp_path / "src/value"
+    path.write_text("bad\n" if checkout == "ok" else "ok\n")
+    repo.git(tmp_path, "add", ".")
+    args = ["--staged"]
+    if comparison != "--staged":
+        repo.git(tmp_path, "commit", "-qm", "checked input")
+        args = ["--diff", comparison]
+    (tmp_path / "empty").mkdir()
+    (tmp_path / "cache").mkdir()
+    (tmp_path / "cache/.gitignore").write_text("*\n")
+    (tmp_path / "cache/built").write_text("derived")
+    clean = scan(tmp_path, *args, "--require-complete", exit_code=int(checkout == "ok"))
+    assert clean["status"] == ("failed" if checkout == "ok" else "passed")
+    path.write_text(checkout + "\n")
+    ordinary = scan(tmp_path, *args, exit_code=int(checkout == "bad"))
+    strict = scan(tmp_path, *args, "--require-complete", exit_code=1)
+    assert strict["status"] == "incomplete" and strict["files_incomplete"] == 1
+    assert strict["violations"] == ordinary["violations"]
+    project, exact, local = strict["external_checks"]
+    assert project["required"] and project["file_path"] is None
+    assert project["status"] == local["status"] == "incomplete"
+    assert project["input_status"] == local["input_status"] == "mismatch"
+    assert project["checkout_status"] == ordinary["external_checks"][0]["status"]
+    assert project["checkout_status"] == ("failed" if checkout == "bad" else "passed")
+    assert "{file.snapshot}" not in project["diagnostic"]
+    assert exact["input"] == strict["snapshot"] and exact["status"] == "passed"
+    assert ordinary["external_checks"][0]["input_status"] == "mismatch"
+
+
+@pytest.mark.parametrize("side_input", ["tracked", "untracked", "unknown"])
+def test_glob_selects_triggers_not_project_dependencies(tmp_path, monkeypatch, side_input):
+    repo = GitRepo()
+    repo._run_ci(
+        tmp_path,
+        files={"shared": "old"},
+        config="""packs: [universal]
+rules:
+  cli-integration:
+    commands:
+      - name: catalog
+        scope: project
+        glob: "src/*"
+        required: true
+        command: echo checked
+      - name: exact-path
+        command: cat {file.path}
+""",
+    )
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/new").write_text("same")
+    repo.git(tmp_path, "add", ".")
+    if side_input == "unknown":
+        from agentlint import ci_changes
+
+        real = ci_changes._git
+
+        def unavailable(root, *args):
+            if "--quiet" in args:
+                raise OSError("comparison unavailable")
+            return real(root, *args)
+
+        monkeypatch.setattr(ci_changes, "_git", unavailable)
+    else:
+        (tmp_path / ("shared" if side_input == "tracked" else "new-file")).write_text("other")
+    data = scan(tmp_path, "--staged", "--require-complete", exit_code=1)
+    project, local = data["external_checks"]
+    assert data["status"] == project["status"] == "incomplete"
+    assert data["files_incomplete"] == 0
+    assert project["input_status"] == ("unknown" if side_input == "unknown" else "mismatch")
+    assert local["status"] == "passed" and "diagnostic" not in local
+    text = CliRunner().invoke(
+        main, ["ci", "--project-dir", str(tmp_path), "--staged", "--require-complete"]
+    )
+    assert text.exit_code == 1 and "Verification incomplete" in text.output
+    assert "matching checkout" in text.output and "Clean" not in text.output
