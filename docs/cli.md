@@ -197,6 +197,8 @@ Options:
                             kimi, grok, generic, ...). Auto-detected if not set.
   --format TEXT             Output format override (claude_hooks, cursor_hooks)
   --diagnostic-bundle PATH  Write a sanitized hook diagnostic JSON file
+  --replay-sample           Include a synthetic shell example in --diagnostic-bundle
+                            when supported
   --help                    Show this message and exit.
 ```
 
@@ -228,6 +230,8 @@ Options:
   --diff TEXT           Git revision or range (e.g., origin/main...HEAD)
   --staged              Scan only the Git index against HEAD
   --show-existing       Expand unchanged findings in text output
+  --review-scope        Summarize a PR against its immediate target using --diff
+                        TARGET...HEAD
   --require-complete    Fail CI on incomplete analysis or external checks
   --project-dir TEXT    Project directory
   --format [text|json]

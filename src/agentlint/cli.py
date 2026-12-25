@@ -690,7 +690,10 @@ def _record_test_evidence(context) -> None:
         from agentlint.evidence import assess_test, exit_status, write_receipt
         from agentlint.session import operation_workspace
 
-        assessment = assess_test(context)
+        run = context.scoped_run
+        assessment = (
+            (run.assessment.command, run.assessment.result) if run else assess_test(context)
+        )
         if not assessment or assessment[1] != "passed":
             return
         command, _ = assessment
@@ -703,6 +706,7 @@ def _record_test_evidence(context) -> None:
                 repo=repo,
                 agent_id=context.agent_id,
                 result="passed",
+                scoped_run=run,
             )
     except Exception:
         logger.debug("Failed to record test evidence", exc_info=True)
@@ -774,14 +778,22 @@ def _evaluate_tool_call(context, config, rules, *, patch: bool):
     default=None,
     help="Write a sanitized hook diagnostic JSON file",
 )
+@click.option(
+    "--replay-sample",
+    is_flag=True,
+    help="Include a synthetic shell example in --diagnostic-bundle when supported",
+)
 def check(
     event: str,
     project_dir: str | None,
     adapter: str | None,
     output_format: str | None,
     diagnostic_bundle: str | None,
+    replay_sample: bool,
 ):
     """Evaluate rules against a tool call from stdin."""
+    if replay_sample and not diagnostic_bundle:
+        raise click.UsageError("--replay-sample requires --diagnostic-bundle PATH")
     adapter_obj = _resolve_adapter(adapter)
     explicit_project_dir = project_dir
     project_dir = _resolve_project_dir(project_dir)
@@ -865,12 +877,7 @@ def check(
     except Exception:
         logger.debug("Failed to inspect AgentChute required packs", exc_info=True)
 
-    # Merge circuit breaker settings into rules config under a reserved key
-    rules_config = config.rules
-    if config.circuit_breaker:
-        rules_config = {**rules_config, "_circuit_breaker_global": config.circuit_breaker}
-    if config.evidence:
-        rules_config = {**rules_config, "_evidence": config.evidence}
+    rules_config = config.hook_rules
 
     # Load persisted session state
     session_state = load_session()
@@ -903,6 +910,11 @@ def check(
         if isinstance(native.get("tool_response"), dict)
         else None,
     )
+
+    if tool_name == "Bash" and (config.projects or config.evidence.get("suites")):
+        from agentlint.verification import observe_run
+
+        context.scoped_run = observe_run(context, native.get("tool_use_id"))
 
     result, elapsed_ms = _evaluate_tool_call(
         context, config, rules, patch=adapter_obj.platform_name == "codex"
@@ -1034,6 +1046,15 @@ def check(
         )
         if pending:
             output = formatter.add_activity_context(output, agent_event, pending)
+    decision_id = None
+    if result.is_blocking or diagnostic_bundle:
+        from uuid import uuid4
+
+        decision_id = uuid4().hex[:12]
+        if result.is_blocking and output:
+            from agentlint.diagnostics import label_denial
+
+            output = label_denial(output, adapter_obj.platform_name, __version__, decision_id)
     if adapter_obj.platform_name == "codex" and output_format is None:
         from agentlint.diagnostics import validate_codex_output
 
@@ -1054,7 +1075,9 @@ def check(
         try:
             write_bundle(
                 diagnostic_bundle,
-                raw=raw,
+                raw=native,
+                decision_id=decision_id,
+                replay_sample=replay_sample,
                 event=to_hook_event(agent_event).value,
                 adapter=adapter_obj.platform_name,
                 version=__version__,
@@ -1094,11 +1117,7 @@ def check_patch(patch_file, project_dir: str | None, cwd: str | None, as_json: b
         click.echo(f"AgentLint configuration error: {exc}", err=True)
         sys.exit(2)
     rules = load_project_rules(config, project_dir)
-    rules_config = config.rules
-    if config.circuit_breaker:
-        rules_config = {**rules_config, "_circuit_breaker_global": config.circuit_breaker}
-    if config.evidence:
-        rules_config = {**rules_config, "_evidence": config.evidence}
+    rules_config = config.hook_rules
     context = RuleContext(
         event=HookEvent.PRE_TOOL_USE,
         tool_name="apply_patch",
@@ -1142,6 +1161,37 @@ def _print_test_reasons(reasons: dict) -> None:
             click.echo(f"    {count} {outcome} — {reason}")
 
 
+def _print_project_verification(metadata: dict) -> None:
+    """Keep advisory test coverage separate from policy decisions."""
+    if error := metadata.get("project_verification_error"):
+        click.echo(f"Project test evidence unavailable. {error}")
+    if metadata.get("project_verification"):
+        click.echo("Tests for changed projects (advisory)")
+    for row in metadata.get("project_verification", []):
+        revision = (row["revision"] or "unknown")[:12]
+        applied = ", ".join(row["packs"])
+        if row["rules_evaluated"]:
+            applied += f" · {len(row['rules_evaluated'])} rules evaluated"
+        click.echo(
+            f"  {row['project']} · {row['status']} · {row['files_changed']} changed "
+            f"· {row['snapshot']} {revision} · {applied}"
+        )
+        if verified := row["verified_run"]:
+            label = verified.get("command") or f"#{verified['command_id']}"
+            click.echo(f"    Passed {label} at {verified['created_at']} ({verified['capture']})")
+        else:
+            click.echo(f"    {row['reason']}")
+            for command in row["next_commands"]:
+                click.echo(f"    Configured test · {command}")
+    for run in metadata.get("session_project_tests", []):
+        label = ", ".join(run["projects"]) or "unknown project"
+        reason = run.get("scope_reason") or run.get("reason")
+        click.echo(
+            f"  {label} · last run #{run['fingerprint']} {run['result']}"
+            + (f" · {reason}" if reason else "")
+        )
+
+
 def _provenance(config) -> dict:
     """Identify the loaded engine and ordered sources, without policy contents."""
     sources = list(config.layers) or [{"kind": "built-in"}]
@@ -1172,18 +1222,36 @@ def _print_provenance(metadata: dict) -> None:
 def evidence(project_dir: str | None, as_json: bool, session_id: str | None):
     """Show verification evidence (test runs, reviews, verified deploys) for this repo."""
     from agentlint.evidence import LEVEL_LABELS, describe, find_receipts, git_head
+    from agentlint.session import drift_diagnostics, session_keys
+    from agentlint.verification import ProjectChanges
 
-    project_dir = _resolve_project_dir(project_dir)
-    config = load_config(project_dir)
+    project_dir = os.path.realpath(_resolve_project_dir(project_dir))
+    try:
+        config = load_config(project_dir, strict=True)
+    except (ValueError, OSError, yaml.YAMLError) as exc:
+        raise click.ClickException(f"Cannot load evidence policy: {exc}") from exc
     receipts = find_receipts(
         project_dir,
         extra_dirs=config.evidence.get("receipts_dirs") or [],
         max_age=config.evidence.get("max_age"),
     )
-    from agentlint.session import drift_diagnostics
-
     groups = drift_diagnostics(project_dir, session_id, None)
     metadata = _provenance(config)
+    if config.projects or config.evidence.get("suites"):
+        keys = session_keys(session_id)
+        selected = [row for row in receipts if not session_id or row.get("session_id") in keys]
+        projects = ProjectChanges(project_dir, config.hook_rules["_evidence"])
+        metadata["project_verification"] = []
+        try:
+            projects.checkout()
+            metadata["project_verification"] = projects.report(config, selected)
+        except (ValueError, OSError, subprocess.SubprocessError):
+            metadata["project_verification_error"] = "Cannot read changes in this worktree."
+        metadata["session_project_tests"] = [
+            {**run, "agent_id": group["agent_id"]}
+            for group in groups
+            for run in {v["timestamp"]: v for v in group["project_tests"].values()}.values()
+        ]
     totals = {
         k: sum(row["test_results"][k] for row in groups)
         for k in ("passed", "failed", "skipped", "unknown")
@@ -1217,6 +1285,7 @@ def evidence(project_dir: str | None, as_json: bool, session_id: str | None):
     )
     click.echo("  Session test runs " + ", ".join(f"{v} {k}" for k, v in totals.items()))
     _print_test_reasons(reasons)
+    _print_project_verification(metadata)
     for kind, label in LEVEL_LABELS.items():
         latest = next((r for r in receipts if r["kind"] == kind), None)
         click.echo(f"  {label:<20} {describe(latest) if latest else 'none'}")
@@ -1329,6 +1398,11 @@ def approve_revoke(grant_id):
 @click.option("--staged", is_flag=True, help="Scan only the Git index against HEAD")
 @click.option("--show-existing", is_flag=True, help="Expand unchanged findings in text output")
 @click.option(
+    "--review-scope",
+    is_flag=True,
+    help="Summarize a PR against its immediate target using --diff TARGET...HEAD",
+)
+@click.option(
     "--require-complete", is_flag=True, help="Fail CI on incomplete analysis or external checks"
 )
 @click.option("--project-dir", default=None, help="Project directory")
@@ -1337,6 +1411,7 @@ def ci(
     diff: str | None,
     staged: bool,
     show_existing: bool,
+    review_scope: bool,
     require_complete: bool,
     project_dir: str | None,
     output_format: str,
@@ -1346,6 +1421,10 @@ def ci(
 
     if staged and diff:
         raise click.UsageError("--staged and --diff are mutually exclusive")
+    if review_scope and not re.fullmatch(r"[^-\s]\S*?\.\.\.[^-\s]\S*", diff or ""):
+        raise click.UsageError(
+            "--review-scope needs --diff TARGET...HEAD with an explicit PR target"
+        )
     counts = dict(
         files_changed=0,
         files_evaluated=0,
@@ -1441,13 +1520,33 @@ def ci(
                 click.echo(f"  -> {violation['suggestion']}")
         sys.exit(1)
 
+    from agentlint.packs.quality.guard_sites import GuardIndex
+    from agentlint.verification import ProjectChanges
+
+    guard_index = GuardIndex()
+    projects = (
+        ProjectChanges(project_dir, config.hook_rules["_evidence"])
+        if (config.projects or config.evidence.get("suites"))
+        else None
+    )
     all_violations: list = []
     total_evaluated = 0
     project_commands = set()
     engine = Engine(config=config, rules=rules)
 
     try:
-        for change in changes(project_dir, diff, staged):
+        review = None
+        if review_scope:
+            from agentlint.review_scope import ReviewScope
+
+            base, tip = diff.split("...", 1)
+            review = ReviewScope(project_dir, base, tip, config.projects)
+        comparison = f"{review.base_sha}...{review.tip_sha}" if review else diff
+        for change in changes(project_dir, comparison, staged):
+            if review:
+                review.add(change)
+            if projects:
+                projects.add(change)
             counts["files_changed"] += 1
             counts["lines_added"] += change.added
             counts["lines_removed"] += change.removed
@@ -1476,6 +1575,13 @@ def ci(
                     config=config.rules,
                 )
                 result = engine.evaluate(context)
+                if projects:
+                    projects.evaluated(file_path, result.rule_ids_evaluated)
+                if (
+                    file_path.endswith(".py")
+                    and "no-error-handling-removal" in result.rule_ids_evaluated
+                ):
+                    guard_index.add(file_path, analysis, change.before, content)
                 all_violations.extend(v for v in result.violations if v not in pre_findings)
                 pre_findings = result.violations
                 total_evaluated += result.rules_evaluated
@@ -1489,6 +1595,19 @@ def ci(
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         raise click.ClickException(f"Cannot read Git comparison: {exc}") from exc
 
+    guard_index.annotate(all_violations, project_dir)
+    if review:
+        metadata["review_scope"] = review.report()
+    if projects:
+        from agentlint.evidence import find_receipts
+
+        receipts = find_receipts(
+            project_dir,
+            kind="test-run",
+            extra_dirs=config.evidence.get("receipts_dirs") or [],
+            max_age=config.evidence.get("max_age"),
+        )
+        metadata["project_verification"] = projects.report(config, receipts, scan)
     scanned = counts["files_evaluated"]
     new = [v for v in all_violations if v.status == "new"]
     existing = [v for v in all_violations if v.status == "existing"]
@@ -1541,6 +1660,17 @@ def ci(
             f"{counts['files_binary']} binary, {counts['files_deleted']} deleted, "
             f"{counts['files_unreadable']} unreadable (+{counts['lines_added']} -{counts['lines_removed']})"
         )
+        _print_project_verification(metadata)
+        if review:
+            summary = metadata["review_scope"]
+            click.echo(f"Review scope · {review.base}...{review.tip} · files by component")
+            for component, categories in summary["components"].items():
+                totals = ", ".join(
+                    f"{key} {row['files']}" for key, row in sorted(categories.items())
+                )
+                click.echo(f"  {component} · {totals}")
+            if summary["advisory"]:
+                click.echo("  INFO  " + summary["advisory"]["message"])
         if scan.external_checks:
             click.echo("External checks (working directory is the checkout)")
             for check in scan.external_checks:
@@ -1604,10 +1734,12 @@ def _print_ci_findings(heading: str, findings: list[Violation]) -> None:
         sev = first.severity.value.upper()
         loc = f"{first.file_path}" if first.file_path else "?"
         click.echo(f"{loc}  [{first.rule_id}] {sev}  {len(group)} findings")
+        suggestions = sorted({v.suggestion for v in group if v.suggestion})
         for v in group:
             line = f"line {v.line}: " if v.line is not None else ""
             click.echo(f"  - {line}{v.message}")
-        suggestions = sorted({v.suggestion for v in group if v.suggestion})
+            if len(suggestions) > 1 and v.review_sites and v.suggestion:
+                click.echo(f"    → {v.suggestion}")
         if len(suggestions) == 1:
             click.echo(f"  → {suggestions[0]}")
         click.echo()
