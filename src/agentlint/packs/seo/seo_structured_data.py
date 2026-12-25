@@ -33,7 +33,7 @@ class SeoStructuredData(Rule):
         if not any(file_path.endswith(ext) for ext in _SEO_EXTENSIONS):
             return []
 
-        content = context.tool_input.get("content", "")
+        content = context.proposed_content
         if not content:
             return []
 

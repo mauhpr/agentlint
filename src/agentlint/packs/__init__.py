@@ -44,13 +44,12 @@ def load_project_rules(
     config: AgentLintConfig, project_dir: str, *, include_policy: bool = True
 ) -> list[Rule]:
     """Load built-in, installed custom, repo-local custom, and policy rules."""
-    rules = load_rules(config.packs)
-    rules.extend(r for r in load_installed_rules() if r.pack in config.packs)
+    packs = config.configured_packs
+    rules = load_rules(packs)
+    rules.extend(r for r in load_installed_rules() if r.pack in packs)
     if config.custom_rules_dir:
         rules.extend(
-            r
-            for r in load_custom_rules(config.custom_rules_dir, project_dir)
-            if r.pack in config.packs
+            r for r in load_custom_rules(config.custom_rules_dir, project_dir) if r.pack in packs
         )
     if include_policy:
         try:

@@ -132,6 +132,11 @@ rules:
 to run once per [CI scan](ci.md#external-commands). Commands with
 `{file.path}` and other file placeholders run for each matching file.
 
+**Required completion.** Error-level commands require completion by default.
+Set `required` on an individual command or the whole rule to control what
+happens if a command times out, fails to start or has an unresolved placeholder.
+The [CI guide](ci.md#external-commands) covers exit codes and incomplete checks.
+
 For a check that needs the [exact Git file](ci.md#external-commands), use
 `{file.snapshot}` in place of `{file.path}`. Keep the placeholder unquoted.
 AgentLint quotes it for the shell. Scripts and configuration come from the checkout.

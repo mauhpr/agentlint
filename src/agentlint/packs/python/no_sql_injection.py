@@ -68,7 +68,7 @@ class NoSqlInjection(Rule):
         if _is_test_or_sql_file(file_path):
             return []
 
-        content = context.tool_input.get("content", "")
+        content = context.proposed_content
         if not content:
             return []
 

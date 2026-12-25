@@ -143,7 +143,7 @@ class NoDeadImports(Rule):
             return []
 
         # Grace period: defer first detection, fire on second consecutive
-        if grace and context.session_state is not None:
+        if grace and context.ci_scan is None and context.session_state is not None:
             pending = context.session_state.setdefault("_dead_imports_pending", {})
             prev_unused = pending.get(file_path)
 

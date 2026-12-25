@@ -538,12 +538,32 @@ def main():
     _configure_logging()
 
 
+def _edit_preview(tool_input: dict, before: str | None) -> str | None:
+    """Return the exact result only for a uniquely determined native replacement."""
+    old, new = tool_input.get("old_string"), tool_input.get("new_string")
+    if before is None or not isinstance(old, str) or not old or not isinstance(new, str):
+        return None
+    pos = before.find(old)
+    if pos < 0:
+        return None
+    if tool_input.get("replace_all") is True or before.find(old, pos + 1) < 0:
+        return before.replace(old, new)
+    return None
+
+
 def _evaluate_tool_context(context, config, rules):
     """Evaluate one translated tool context, retaining file evidence and exceptions."""
     session_state = context.session_state
     project_dir = context.project_dir
     hook_event = context.event
     tool_input = context.tool_input
+    native_edit = (
+        context.tool_name == "Edit"
+        and "old_string" in tool_input
+        and "new_string" in tool_input
+        and tool_input.get("content") is None
+    )
+    preview_pending = False
     # Track files touched during the session for the Stop report
     if context.file_path:
         touched = session_state.setdefault("files_touched", [])
@@ -567,12 +587,9 @@ def _evaluate_tool_context(context, config, rules):
         # Preview only a deterministic native edit. Ambiguous edits retain the
         # post-tool check; the hook must not guess which occurrence will change.
         content = tool_input.get("content")
-        if content is None and context.tool_name == "Edit" and file_content_before is not None:
-            old, new = tool_input.get("old_string"), tool_input.get("new_string")
-            if isinstance(old, str) and old and isinstance(new, str):
-                count = file_content_before.count(old)
-                if count == 1 or (count > 0 and tool_input.get("replace_all") is True):
-                    content = file_content_before.replace(old, new)
+        if native_edit:
+            content = _edit_preview(tool_input, file_content_before)
+            preview_pending = content is None
         if isinstance(content, str):
             context = replace(
                 context,
@@ -608,19 +625,30 @@ def _evaluate_tool_context(context, config, rules):
                 context,
                 file_content=file_content,
                 file_content_before=file_content_before,
+                deferred_edit=native_edit
+                and _edit_preview(tool_input, file_content_before) != file_content,
                 session_state=session_state,
             )
 
-    # Resolve project-specific packs for monorepo
-    effective_config = config
-    if context.file_path and config.projects:
-        effective_packs = config.resolve_packs_for_file(context.file_path, project_dir)
-        effective_config = config.with_packs(effective_packs)
-
-    engine = Engine(config=effective_config, rules=rules)
+    engine = Engine(config=config, rules=rules)
     start_time = time.time()
     result = engine.evaluate(context)
     elapsed_ms = (time.time() - start_time) * 1000
+    if preview_pending or (
+        native_edit and hook_event == HookEvent.POST_TOOL_USE and context.file_content is None
+    ):
+        result.violations.append(
+            Violation(
+                rule_id="edit-preview",
+                severity=Severity.INFO,
+                file_path=context.file_path,
+                message=(
+                    "Cannot determine the exact edit. File checks are pending the completed tool result."
+                    if preview_pending
+                    else "Cannot read the completed edit. File checks are incomplete."
+                ),
+            )
+        )
 
     # Apply inline ignore directives (# agentlint:ignore-file, etc.).
     # Pass file_path + session_state so reasons surface in the summary.
@@ -1300,10 +1328,18 @@ def approve_revoke(grant_id):
 @click.option("--diff", default=None, help="Git revision or range (e.g., origin/main...HEAD)")
 @click.option("--staged", is_flag=True, help="Scan only the Git index against HEAD")
 @click.option("--show-existing", is_flag=True, help="Expand unchanged findings in text output")
+@click.option(
+    "--require-complete", is_flag=True, help="Fail CI on incomplete analysis or external checks"
+)
 @click.option("--project-dir", default=None, help="Project directory")
 @click.option("--format", "output_format", default="text", type=click.Choice(["text", "json"]))
 def ci(
-    diff: str | None, staged: bool, show_existing: bool, project_dir: str | None, output_format: str
+    diff: str | None,
+    staged: bool,
+    show_existing: bool,
+    require_complete: bool,
+    project_dir: str | None,
+    output_format: str,
 ):
     """Scan changed files and report violations for CI pipelines."""
     project_dir = os.path.abspath(_resolve_project_dir(project_dir))
@@ -1320,9 +1356,43 @@ def ci(
         lines_added=0,
         lines_removed=0,
     )
-    config = load_config(project_dir)
-    rules = load_project_rules(config, project_dir)
+    from agentlint.packs.universal.cli_integration import validate_commands
+
     scan = CIScan(project_dir, diff, staged)
+    try:
+        config = load_config(project_dir, strict=True)
+        validate_commands(config.rules.get("cli-integration", {}))
+        rules = load_project_rules(config, project_dir)
+        missing = set(config.configured_packs) - {rule.pack for rule in rules}
+        if missing:
+            raise ValueError("Unknown or unavailable pack(s): " + ", ".join(sorted(missing)))
+    except (ValueError, OSError, yaml.YAMLError) as exc:
+        reason = "Invalid configuration YAML" if isinstance(exc, yaml.YAMLError) else str(exc)
+        if output_format == "json":
+            click.echo(
+                json.dumps(
+                    {
+                        "engine_version": __version__,
+                        "python_version": python_version(),
+                        "snapshot": scan.snapshot,
+                        "diff": diff,
+                        "status": "incomplete",
+                        "configuration_error": reason,
+                        "new_findings": 0,
+                        "existing_findings": 0,
+                        "current_findings": 0,
+                        "violations": [],
+                        "analysis_diagnostics": [],
+                        "external_checks": [],
+                        "files_scanned": 0,
+                        "rules_evaluated": 0,
+                        **counts,
+                    }
+                )
+            )
+        else:
+            click.echo(f"AgentLint configuration error: {reason}", err=True)
+        sys.exit(2)
     diagnostics = []
     metadata = {
         **_provenance(config),
@@ -1343,6 +1413,7 @@ def ci(
     if missing_packs:
         message = {
             **metadata,
+            "status": "incomplete",
             "new_findings": 0,
             "current_findings": len(missing_packs),
             "existing_findings": 0,
@@ -1373,6 +1444,7 @@ def ci(
     all_violations: list = []
     total_evaluated = 0
     project_commands = set()
+    engine = Engine(config=config, rules=rules)
 
     try:
         for change in changes(project_dir, diff, staged):
@@ -1384,16 +1456,10 @@ def ci(
                 continue
             counts["files_evaluated"] += 1
             file_path, content = change.path, change.after
-            # Resolve project-specific packs for monorepo
-            effective_config = config
-            if config.projects:
-                effective_packs = config.resolve_packs_for_file(file_path, project_dir)
-                effective_config = config.with_packs(effective_packs)
-            engine = Engine(config=effective_config, rules=rules)
-
             # Run PreToolUse (catches secrets, env, file-scope) and PostToolUse (file quality)
             pre_findings = []
             analysis = FileAnalysis()
+            first_check = len(scan.external_checks)
             for event in (HookEvent.PRE_TOOL_USE, HookEvent.POST_TOOL_USE):
                 context = RuleContext(
                     event=event,
@@ -1407,14 +1473,17 @@ def ci(
                     ci_scan=scan,
                     ci_snapshot_bytes=change.snapshot_bytes,
                     analysis=analysis,
-                    config=effective_config.rules,
+                    config=config.rules,
                 )
                 result = engine.evaluate(context)
                 all_violations.extend(v for v in result.violations if v not in pre_findings)
                 pre_findings = result.violations
                 total_evaluated += result.rules_evaluated
             diagnostics.extend(analysis.diagnostics)
-            if analysis.diagnostics:
+            if analysis.diagnostics or any(
+                row["file_path"] and row["status"] in {"timeout", "error", "skipped"}
+                for row in scan.external_checks[first_check:]
+            ):
                 counts["files_incomplete"] += 1
 
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
@@ -1434,6 +1503,19 @@ def ci(
         current_findings=len(current),
     )
     has_errors = any(v.severity == Severity.ERROR for v in all_violations)
+    unfinished = [
+        check
+        for check in scan.external_checks
+        if check["status"] in {"timeout", "error", "skipped"}
+    ]
+    incomplete = bool(unfinished or diagnostics or counts["files_unreadable"])
+    metadata["status"] = "incomplete" if incomplete else "failed" if has_errors else "passed"
+    if incomplete and (
+        require_complete
+        or any(check["required"] for check in unfinished)
+        or any(issue.rule_id in config.required_rules for issue in diagnostics)
+    ):
+        has_errors = True
     errors = [v for v in all_violations if v.severity == Severity.ERROR]
     warnings = [v for v in all_violations if v.severity == Severity.WARNING]
     infos = [v for v in all_violations if v.severity == Severity.INFO]
@@ -1472,7 +1554,9 @@ def ci(
             for issue in diagnostics:
                 click.echo(f"  {issue.describe()}")
             click.echo("Check source syntax and use the project's Python version for AgentLint.")
-        if not all_violations and diagnostics:
+        if incomplete:
+            click.echo("Verification incomplete. Review unreadable files and check diagnostics.")
+        if not all_violations and incomplete:
             click.echo("No rule findings. Review the incomplete analysis above.")
         elif not all_violations and any(
             "diagnostic" in row or "reason" in row for row in scan.external_checks
@@ -2460,7 +2544,7 @@ def _cloud_health(config) -> dict:
 def _local_protections(config, rules, policy: dict) -> list[str]:
     """What keeps running locally, regardless of cloud connectivity."""
     local = [r for r in rules if not type(r).__module__.startswith("agentlint.agentchute.")]
-    lines = [f"{len(local)} rules from packs: {', '.join(config.packs)}"]
+    lines = [f"{len(local)} rules from packs: {', '.join(config.configured_packs)}"]
     if config.required_rules:
         lines.append(f"required workspace rules: {', '.join(config.required_rules)}")
     if policy.get("cached_rules_enforced"):
@@ -3082,7 +3166,7 @@ def doctor(project_dir: str | None, fix: bool, online: bool):
                 )
                 # Check for orphaned packs (rules whose pack isn't in packs: list)
                 custom_rules = load_custom_rules(config.custom_rules_dir, project_dir)
-                orphaned = {r.pack for r in custom_rules} - set(config.packs)
+                orphaned = {r.pack for r in custom_rules} - set(config.configured_packs)
                 for p in sorted(orphaned):
                     issues.append(f"Custom pack '{p}' not in packs: list — rules will be skipped")
             else:

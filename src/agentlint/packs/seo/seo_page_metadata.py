@@ -36,7 +36,7 @@ class SeoPageMetadata(Rule):
         if not is_page_file(file_path, page_patterns or None):
             return []
 
-        content = context.tool_input.get("content", "")
+        content = context.proposed_content
         if not content:
             return []
 

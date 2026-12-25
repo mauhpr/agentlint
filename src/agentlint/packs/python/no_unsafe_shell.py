@@ -111,11 +111,7 @@ class NoUnsafeShell(Rule):
         if not file_path or not file_path.endswith(".py"):
             return []
 
-        content = (
-            context.file_content
-            if context.file_content is not None
-            else context.tool_input.get("content")
-        )
+        content = context.proposed_content
         if not content or not re.search(r"\b(?:os|subprocess)\b", content):
             return []
 

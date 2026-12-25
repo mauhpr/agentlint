@@ -35,7 +35,7 @@ class A11yImageAlt(Rule):
         if not is_frontend_file(context.file_path):
             return []
 
-        content = context.tool_input.get("content", "")
+        content = context.proposed_content
         if not content:
             return []
 

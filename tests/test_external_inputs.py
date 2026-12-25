@@ -75,7 +75,13 @@ rules:
         legacy, exact, both = data["external_checks"]
         assert legacy["input"] == "checkout"
         assert "differs" in legacy["diagnostic"] and "{file.snapshot}" in legacy["diagnostic"]
-        assert exact == {"name": "exact", "file_path": name, "input": source, "status": "passed"}
+        assert exact == {
+            "name": "exact",
+            "file_path": name,
+            "input": source,
+            "status": "passed",
+            "required": False,
+        }
         assert both["input"] == f"{source}+checkout"
         assert both["status"] == "failed"
         assert (tmp_path / "seen.checkout").read_bytes() == path.read_bytes()

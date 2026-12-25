@@ -164,11 +164,7 @@ class NoDangerousMigration(Rule):
         if not _is_migration_file(context.relative_file_path or file_path, migration_paths):
             return []
 
-        content = (
-            context.file_content
-            if context.file_content is not None
-            else context.tool_input.get("content", "")
-        )
+        content = context.proposed_content
         if not content:
             return []
 

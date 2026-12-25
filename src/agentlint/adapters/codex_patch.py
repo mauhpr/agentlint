@@ -327,6 +327,7 @@ def patch_contexts(context: RuleContext) -> list[RuleContext]:
         contexts.append(
             replace(
                 context,
+                project_dir=str(root),
                 tool_name="Write" if action == "add" else "Edit",
                 tool_input=payload,
                 file_content=after,

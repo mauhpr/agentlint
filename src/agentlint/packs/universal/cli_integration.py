@@ -126,6 +126,48 @@ def _filter_diff_violations(
     return "\n".join(filtered)
 
 
+def validate_commands(settings: dict) -> None:
+    """Validate CI checker configuration before the first command can run."""
+    if settings is False or settings is True:
+        return
+    if not isinstance(settings, dict) or not isinstance(settings.get("commands", []), list):
+        raise ValueError("cli-integration requires a list of commands")
+    for item in [settings, *settings.get("commands", [])]:
+        if not isinstance(item, dict):
+            raise ValueError("Each external check must be a mapping")
+        if item is not settings and any(
+            not isinstance(item.get(key), str) or not item[key].strip()
+            for key in ("name", "command")
+        ):
+            raise ValueError("Each external check requires a name and command")
+        if not isinstance(item.get("required", False), bool):
+            raise ValueError("External check required must be a boolean")
+        if item.get("severity", _DEFAULT_SEVERITY) not in tuple(_SEVERITY_MAP):
+            raise ValueError("External check severity must be error, warning or info")
+        if item.get("scope", "file") not in ("file", "project"):
+            raise ValueError("External check scope must be file or project")
+        if item.get("mode", "check") not in ("check", "auto-fix"):
+            raise ValueError("External check mode must be check or auto-fix")
+        if not isinstance(item.get("glob", ""), str) or not isinstance(
+            item.get("diff_only", False), bool
+        ):
+            raise ValueError("External check glob must be a string and diff_only a boolean")
+        limit = item.get("max_output", _MAX_OUTPUT_CHARS)
+        if type(limit) is not int or limit < 0:
+            raise ValueError("External check max_output must be a nonnegative integer")
+        # PyYAML also accepts unquoted 'on' as the boolean key True.
+        tools = item.get("on", item.get(True, _DEFAULT_ON))
+        if (
+            not isinstance(tools, list)
+            or not tools
+            or not all(isinstance(t, str) and t for t in tools)
+        ):
+            raise ValueError("External check on must be a nonempty list of tool names")
+        timeout = item.get("timeout", _DEFAULT_TIMEOUT)
+        if type(timeout) not in (int, float) or not 0 < timeout < float("inf"):
+            raise ValueError("External check timeout must be a positive number")
+
+
 class CliIntegration(Rule):
     id = "cli-integration"
     description = "Run external CLI tools on file changes and report violations"
@@ -135,6 +177,8 @@ class CliIntegration(Rule):
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
         rule_config = context.config.get(self.id, {})
+        if not isinstance(rule_config, dict):
+            return []
         commands = rule_config.get("commands", [])
         if not commands:
             return []
@@ -144,7 +188,7 @@ class CliIntegration(Rule):
         global_severity = rule_config.get("severity", _DEFAULT_SEVERITY)
         global_diff_only = rule_config.get("diff_only", False)
         global_max_output = rule_config.get("max_output", _MAX_OUTPUT_CHARS)
-        global_on = rule_config.get("on", _DEFAULT_ON)
+        global_on = rule_config.get("on", rule_config.get(True, _DEFAULT_ON))
 
         template_ctx = build_template_context(context)
         violations: list[Violation] = []
@@ -155,7 +199,7 @@ class CliIntegration(Rule):
                 continue
 
             # Filter by tool name (per-command overrides global)
-            on_tools = cmd_config.get("on", global_on)
+            on_tools = cmd_config.get("on", cmd_config.get(True, global_on))
             if context.tool_name not in on_tools:
                 continue
 
@@ -193,6 +237,8 @@ class CliIntegration(Rule):
             mode = cmd_config.get("mode", "check")
 
             report = _check_input(context, name, file_path, keys)
+            required = cmd_config.get("required", rule_config.get("required", severity.is_blocking))
+            report["required"] = required
             snapshot_path = None
             try:
                 with ExitStack() as stack:
@@ -205,33 +251,35 @@ class CliIntegration(Rule):
                     resolved = checker_command(command_template, inputs)
                     if resolved is None:
                         report["reason"] = "Unresolved command placeholder"
-                        continue
-                    argv, env = resolved
-                    result = subprocess.run(
-                        argv,
-                        env=env,
-                        cwd=context.project_dir,
-                        capture_output=True,
-                        text=True,
-                        errors="replace",
-                        timeout=timeout,
-                    )
+                    else:
+                        argv, env = resolved
+                        result = subprocess.run(
+                            argv,
+                            env=env,
+                            cwd=context.project_dir,
+                            capture_output=True,
+                            text=True,
+                            errors="replace",
+                            timeout=timeout,
+                        )
+                        report["status"] = "passed" if result.returncode == 0 else "failed"
             except subprocess.TimeoutExpired:
                 logger.warning("CLI command '%s' timed out after %ds", name, timeout)
                 report.update(status="timeout", reason=f"Timed out after {timeout}s")
             except (OSError, ValueError) as exc:
                 logger.warning("CLI command '%s' could not run: %s", name, exc)
                 report.update(status="error", reason=str(exc))
-            else:
-                report["status"] = "passed" if result.returncode == 0 else "failed"
-
-            if report["status"] in {"timeout", "error"}:
-                if "file.snapshot" in keys:
+            if report["status"] in {"timeout", "error", "skipped"}:
+                if required or context.ci_scan is not None or "file.snapshot" in keys:
                     violations.append(
                         Violation(
                             rule_id=f"{self.id}/{name}",
                             message=report["reason"],
-                            severity=severity,
+                            severity=Severity.ERROR
+                            if required
+                            else Severity.WARNING
+                            if severity.is_blocking
+                            else severity,
                             file_path=file_path,
                         )
                     )
