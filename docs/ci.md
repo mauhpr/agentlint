@@ -12,6 +12,7 @@ From the repository root:
 agentlint ci                              # staged, unstaged and untracked changes
 agentlint ci --staged                     # HEAD to index, including a partial stage
 agentlint ci --diff origin/main...HEAD    # a pull request's changes
+agentlint ci --review-scope --diff origin/parent...HEAD  # a stacked PR
 agentlint ci --staged --show-existing     # include unchanged findings in the text report
 agentlint ci --staged --require-complete  # fail when analysis cannot finish
 agentlint ci --format json
@@ -47,6 +48,31 @@ JSON reports `files_changed`, `files_evaluated`, `files_incomplete`, `files_bina
 are counted as unreadable. An evaluated file with one or more incomplete checks
 also counts once toward `files_incomplete`. Line totals include text deletions.
 
+### What still needs testing
+
+With [project test evidence](approvals-and-evidence.md#test-evidence-for-each-project)
+configured, `project_verification` in the JSON report lists the changed paths,
+effective packs and rules evaluated per project. Each row names the snapshot,
+revision and matching `verified_run`, or explains why verification is missing
+and lists any `next_commands`. A checkout pass cannot verify a different
+staged version. A range needs evidence for its committed tip at the current HEAD.
+Missing test evidence has no effect on CI status or `--require-complete`.
+
+### Review a stacked pull request
+
+Use `--review-scope --diff TARGET...HEAD` with the immediate target of the pull
+request. Both refs must be available locally. Run the command again if you
+retarget the change. AgentLint resolves the refs without fetching them.
+
+The `review_scope` report groups files, additions and removals by component.
+It separates authored files from tests, generated code, schemas, migrations,
+lockfiles, support files and mechanical changes such as pure renames.
+Project directories take precedence over common repository layouts.
+If several feature directories or matching source names span components,
+one informational suggestion names possible review boundaries. These are
+heuristics. Keep each outcome with the schema, clients and tests it requires.
+This report adds no violations and never changes severity or pass criteria.
+
 ### New and existing findings
 
 CI checks complete changed files and lists new findings first. It compares
@@ -66,6 +92,10 @@ JSON retains every finding in `violations`. Each has a `status` of `new`,
 baseline comparison. For example, CI keeps migration warnings visible and
 does not replay external commands, session checks or custom policies.
 
+For guard removals and migrations, a finding can include `review_sites`.
+Each site identifies its file, line, snapshot and role. Review candidates
+help locate moved checks or earlier backfills. They do not prove coverage.
+
 ### Incomplete analysis
 
 AgentLint uses the Python interpreter running the engine to parse Python
@@ -74,8 +104,8 @@ installed hook. For a project using Python 3.14 syntax, run both commands
 with Python 3.14. These examples use uv to select the interpreter explicitly.
 
 ```bash
-uvx --python 3.14 --from agentlint==2.15.0 agentlint ci --staged
-uvx --python 3.14 --from agentlint==2.15.0 agentlint ci --diff origin/main...HEAD
+uvx --python 3.14 --from agentlint==2.16.0 agentlint ci --staged
+uvx --python 3.14 --from agentlint==2.16.0 agentlint ci --diff origin/main...HEAD
 ```
 
 If a rule cannot parse a file, CI identifies the rule, path, snapshot, error
@@ -163,7 +193,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - run: python -m pip install agentlint==2.15.0
+      - run: python -m pip install agentlint==2.16.0
       - run: python -m agentlint ci --diff origin/${{ github.base_ref }}...HEAD
 ```
 
