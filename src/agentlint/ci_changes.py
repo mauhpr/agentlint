@@ -87,6 +87,14 @@ class Change:
     previous_path: str | None = None
     mode: str = ""
 
+    def project_events(self, root: str) -> tuple[tuple[str, str], ...]:
+        """Expose Git path transitions without inventing content for a missing file."""
+        if self.previous_path:
+            return (("Rename", os.path.join(root, self.previous_path)), ("Rename", self.path))
+        if self.skipped == "deleted":
+            return (("Delete", self.path),)
+        return ()
+
 
 def _checkout_bytes(root: str, filename: str) -> bytes:
     path = Path(filename)
@@ -216,7 +224,6 @@ def changes(
         "--no-ext-diff",
         "--no-textconv",
         "--relative",
-        "--find-renames",
     ]
     # Directory names come from project policy. Never treat them as glob patterns.
     paths = [f":(literal){path}" for path in directories] if "." not in directories else []

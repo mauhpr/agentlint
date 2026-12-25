@@ -1435,7 +1435,7 @@ def ci(
         lines_added=0,
         lines_removed=0,
     )
-    from agentlint.packs.universal.cli_integration import validate_commands
+    from agentlint.packs.universal.cli_integration import CliIntegration, validate_commands
 
     scan = CIScan(project_dir, diff, staged, require_complete=require_complete)
     try:
@@ -1534,6 +1534,9 @@ def ci(
     project_commands = set()
     unfinished_statuses = {"timeout", "error", "skipped", "incomplete"}
     engine = Engine(config=config, rules=rules)
+    # A removed path can select a project command without being a file to
+    # analyze. Use the engine so path exclusions and pack selection still apply.
+    project_engine = Engine(config, [r for r in rules if isinstance(r, CliIntegration)])
 
     try:
         review = None
@@ -1551,6 +1554,24 @@ def ci(
             counts["files_changed"] += 1
             counts["lines_added"] += change.added
             counts["lines_removed"] += change.removed
+            if config.rules.get("cli-integration"):
+                for tool, path in change.project_events(project_dir):
+                    result = project_engine.evaluate(
+                        RuleContext(
+                            event=HookEvent.POST_TOOL_USE,
+                            tool_name=tool,
+                            tool_input={"file_path": path},
+                            project_dir=project_dir,
+                            config=config.rules,
+                            ci_scan=scan,
+                            ci_project_commands=project_commands,
+                        )
+                    )
+                    all_violations.extend(result.violations)
+                    diagnostics.extend(result.analysis_diagnostics)
+                    total_evaluated += result.rules_evaluated
+                    if projects:
+                        projects.evaluated(path, result.rule_ids_evaluated)
             if change.skipped:
                 counts[f"files_{change.skipped}"] += 1
                 continue

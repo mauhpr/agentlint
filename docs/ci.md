@@ -125,9 +125,17 @@ controls timeouts, execution errors and unresolved placeholders. Completed
 commands with nonzero exit codes keep their configured finding severity.
 Each JSON entry reports `required`, `input`, `status` and any reason.
 
-Set `scope: project` to run a command once on the first matching text file in a
-CI invocation. A file placeholder such as `{file.path}` always runs per file.
-The default remains per file. Hooks keep their usual per-event behavior.
+Set `scope: project` to run a command once per CI invocation. Project checks
+match both paths of a Git rename and the former path of a deletion. The default
+`Write` trigger covers those path changes. To select only those events, use
+`"on": [Rename, Delete]`. If Git reports a move as a deletion and an addition,
+the triggers are `Delete` and `Write`. The first matching transition is recorded
+as `trigger` and `trigger_path` in its check result. Auto-fix commands require an
+explicit trigger to run on a removed path.
+
+A file placeholder such as `{file.path}` always runs per file, even with
+`scope: project`. Per-file commands only see surviving text files, using the
+new path for a rename. Hooks keep their usual per-event behavior.
 
 ```yaml
 rules:
