@@ -25,13 +25,16 @@ Do not publish from a local machine.
    uv run ruff check .
    uv run pytest -q
    uv build
+   uv run --frozen python scripts/verify_wheel.py dist/*.whl
    uv venv --seed .release-wheel-venv
    uv pip install --python .release-wheel-venv/bin/python dist/*.whl
    .release-wheel-venv/bin/agentlint --version
    ```
 
-   A focused test run is useful while developing, but it does not replace this
-   complete release gate.
+   Use a clean distribution directory containing just this release. Run the
+   full test suite and the wheel check. The latter installs the wheel with
+   locked test dependencies into a temporary Python 3.14 environment and runs
+   pack, policy and adapter tests with the checkout removed from the import path.
 
 4. Open the PR and wait for required GitHub checks.
    - Python matrix must pass.

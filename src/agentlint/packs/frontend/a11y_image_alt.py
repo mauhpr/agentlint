@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.frontend._helpers import _WRITE_TOOLS, is_frontend_file
 
@@ -39,7 +40,7 @@ class A11yImageAlt(Rule):
         if not content:
             return []
 
-        extra = set(context.config.get("extra_components", []))
+        extra = set(get_rule_setting(context.config, self.id, "extra_components", []))
         components = _DEFAULT_COMPONENTS | extra
         pattern = _build_pattern(components)
 

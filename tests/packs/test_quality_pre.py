@@ -325,8 +325,8 @@ class TestNoErrorHandlingRemoval:
         ctx = _ctx(tool_name="Bash", tool_input={"command": "echo hi"})
         assert self.rule.evaluate(ctx) == []
 
-    def test_allows_reduction_not_complete_removal(self):
-        """Reducing error handling (but not removing all) should not warn."""
+    def test_one_retained_handler_cannot_hide_a_removal(self):
+        """Match the surviving try block before comparing similar handlers."""
         old = "try:\n    a()\nexcept:\n    pass\ntry:\n    b()\nexcept:\n    pass\n"
         new = "a()\ntry:\n    b()\nexcept:\n    pass\n"
         ctx = _ctx(
@@ -335,7 +335,9 @@ class TestNoErrorHandlingRemoval:
             file_content=new,
             file_content_before=old,
         )
-        assert self.rule.evaluate(ctx) == []
+        [missing] = self.rule.evaluate(ctx)
+        assert missing.rule_id == "no-error-handling-removal"
+        assert missing.line == 3
 
     def test_python_none_check_removal(self):
         old = "if result is not None:\n    process(result)\n"

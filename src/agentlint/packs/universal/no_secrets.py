@@ -176,11 +176,7 @@ class NoSecrets(Rule):
             content = context.command or ""
             file_path = None
         else:
-            content = context.file_content
-            if content is None:
-                content = context.tool_input.get(
-                    "content", context.tool_input.get("new_string", "")
-                )
+            content = context.content_or_fragment
             file_path = context.file_path
 
         def report(message: str, evidence: str, offset: int, suggestion: str) -> None:

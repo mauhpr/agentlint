@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import ast
 import re
+from pathlib import PurePosixPath
 
+from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
+from agentlint.packs.file_patterns import exempt_test_file
 
 _WRITE_TOOLS = {"Write", "Edit"}
 
@@ -36,15 +40,69 @@ _PERCENT_SQL_RE = re.compile(
 )
 
 
-def _is_comment_line(line: str) -> bool:
-    return line.lstrip().startswith("#")
+def _literal(node: ast.expr) -> str:
+    while isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        node = node.left
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ""
 
 
-def _is_test_or_sql_file(file_path: str | None) -> bool:
-    if not file_path:
-        return False
-    lower = file_path.lower()
-    return lower.endswith(".sql") or "/test" in lower or "test_" in lower.split("/")[-1]
+def _interpolations(tree: ast.Module, keywords: set[str]) -> dict[int, str]:
+    """Locate executable interpolations. Never search strings for embedded Python."""
+    findings = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.JoinedStr) and any(
+            isinstance(arg, ast.FormattedValue) for arg in node.values
+        ):
+            prefix = _literal(node.values[0])
+            kind = "f-string SQL interpolation"
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"format", "format_map"}
+            and (node.args or node.keywords)
+        ):
+            prefix = _literal(node.func.value)
+            kind = ".format() SQL interpolation"
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add | ast.Mod):
+            if isinstance(node.op, ast.Add) and isinstance(node.right, ast.Constant):
+                continue
+            prefix = _literal(node.left)
+            kind = (
+                "string concatenation in SQL"
+                if isinstance(node.op, ast.Add)
+                else "% operator SQL interpolation"
+            )
+        else:
+            continue
+        if (match := re.match(r"\s*(\w+)\b", prefix)) and match[1].upper() in keywords:
+            findings.setdefault(node.lineno, kind)
+    return findings
+
+
+def _partial_matches(content: str, extra_keywords: list[str]) -> dict[int, str]:
+    """Keep conservative text checks available while an edit is incomplete."""
+    patterns = [
+        (_FSTRING_SQL_RE, "f-string SQL interpolation"),
+        (_FORMAT_SQL_RE, ".format() SQL interpolation"),
+        (_CONCAT_SQL_RE, "string concatenation in SQL"),
+        (_PERCENT_SQL_RE, "% operator SQL interpolation"),
+    ]
+    if extra_keywords:
+        joined = "|".join(re.escape(k) for k in extra_keywords)
+        patterns.append(
+            (
+                re.compile(r"""f['"](?:""" + joined + r""")\b""", re.IGNORECASE),
+                "f-string interpolation with custom keyword",
+            )
+        )
+    findings = {}
+    for line_num, line in enumerate(content.splitlines(), start=1):
+        if not line.lstrip().startswith("#"):
+            for pattern, desc in patterns:
+                if pattern.search(line):
+                    findings[line_num] = desc
+                    break
+    return findings
 
 
 class NoSqlInjection(Rule):
@@ -65,48 +123,33 @@ class NoSqlInjection(Rule):
         if not file_path or not file_path.endswith(".py"):
             return []
 
-        if _is_test_or_sql_file(file_path):
+        relative = (context.relative_file_path or file_path).replace("\\", "/")
+        if exempt_test_file(relative, {}) or {"tests", "test"}.intersection(
+            PurePosixPath(relative).parts[:-1]
+        ):
             return []
 
         content = context.proposed_content
         if not content:
             return []
-
-        extra_keywords = context.config.get("extra_keywords", [])
-
-        violations: list[Violation] = []
-        patterns = [
-            (_FSTRING_SQL_RE, "f-string SQL interpolation"),
-            (_FORMAT_SQL_RE, ".format() SQL interpolation"),
-            (_CONCAT_SQL_RE, "string concatenation in SQL"),
-            (_PERCENT_SQL_RE, "% operator SQL interpolation"),
-        ]
-
-        # Build extra patterns if configured
-        if extra_keywords:
-            extra_joined = "|".join(re.escape(k) for k in extra_keywords)
-            patterns.append(
-                (
-                    re.compile(r"""f['"](?:""" + extra_joined + r""")\b""", re.IGNORECASE),
-                    "f-string interpolation with custom keyword",
-                )
+        extra_keywords = get_rule_setting(context.config, self.id, "extra_keywords", [])
+        keywords = _SQL_KEYWORDS.union(key.upper() for key in extra_keywords)
+        if not keywords.intersection(re.findall(r"\w+", content.upper())):
+            return []
+        tree = context.analysis.python_tree(content, self.id, file_path, status="partial")
+        findings = (
+            _interpolations(tree, keywords)
+            if tree is not None
+            else _partial_matches(content, extra_keywords)
+        )
+        return [
+            Violation(
+                rule_id=self.id,
+                message=f"Possible SQL injection: {desc}",
+                severity=self.severity,
+                file_path=file_path,
+                line=line,
+                suggestion="Use parameterized queries instead of string interpolation.",
             )
-
-        for line_num, line in enumerate(content.splitlines(), start=1):
-            if _is_comment_line(line):
-                continue
-            for pattern, desc in patterns:
-                if pattern.search(line):
-                    violations.append(
-                        Violation(
-                            rule_id=self.id,
-                            message=f"Possible SQL injection: {desc}",
-                            severity=self.severity,
-                            file_path=file_path,
-                            line=line_num,
-                            suggestion="Use parameterized queries instead of string interpolation.",
-                        )
-                    )
-                    break  # one violation per line
-
-        return violations
+            for line, desc in sorted(findings.items())
+        ]

@@ -554,7 +554,14 @@ Detects unused imports in Python and JS/TS files after Write/Edit. Uses a grace 
 
 ### `no-error-handling-removal`
 
-Warns when error handling patterns (`try/except`, `.catch()`, null checks) are removed from existing code. Uses diff-based detection via `file_content_before`.
+Compares Python `None` checks, exception handlers and `finally` blocks in the
+original and proposed file. Each retained check counts once in its enclosing
+class or function. For example, deleting a guard in `first()` still warns when
+`second()` has an identical guard. A direct extraction can be verified when
+the same change includes the imported helper, matching arguments and guard.
+Renamed scopes or changed conditions can require manual verification. The
+JavaScript and TypeScript check looks for the loss of all local handling
+patterns, including `.catch()`.
 
 If either Python snapshot fails to parse, the rule reports incomplete analysis. If the original guard is known and the edited file cannot be parsed, the rule warns that the guard still needs verification. The line number on a removal refers to the original file.
 
@@ -615,7 +622,9 @@ Activates automatically when `pyproject.toml` or `setup.py` exists.
 Prevents bare `except:` clauses that catch all exceptions including `SystemExit` and `KeyboardInterrupt`.
 
 **Config options:**
-- `allow_reraise` — Allow bare except if it contains a bare `raise` (default: `true`)
+- `allow_reraise` allows a handler that ends with a direct bare `raise` (default `true`).
+  A comment, string or nested function cannot satisfy it. If parsing fails,
+  the rule reports partial analysis and flags bare handlers conservatively.
 
 ### `no-dangerous-migration`
 
@@ -655,7 +664,10 @@ Bind values through the database driver instead. For Python's `sqlite3` interfac
 cursor.execute("SELECT * FROM users WHERE name = ?", (name,))
 ```
 
-Use your driver's parameter syntax. This rule uses text patterns; it does not determine whether an input is attacker-controlled or whether every SQL construction is safe. It skips test paths, `.sql` files, and comment lines.
+Use your driver's parameter syntax. The rule inspects Python syntax, including
+multiline expressions and `.format_map()`. It skips test paths, `.sql` files,
+comments and quoted examples. It does not trace user input or prove query
+safety. An incomplete edit falls back to text checks with a partial diagnostic.
 
 **Config options:**
 - `extra_keywords` — Additional SQL keywords to detect beyond `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `CREATE`
@@ -685,7 +697,9 @@ edits and code passed to Python execution functions.
 
 ### `no-wildcard-import`
 
-Prevents `from module import *` which pollutes the namespace and makes dependencies unclear.
+Checks Python import statements for `from module import *`, including line
+continuations. Quoted examples are ignored. An incomplete edit falls back to
+text checks with a partial diagnostic.
 
 **Config options:**
 - `allow_in` — Files where wildcard imports are allowed (default: `["__init__.py"]`)

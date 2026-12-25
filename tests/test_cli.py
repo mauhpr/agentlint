@@ -482,8 +482,8 @@ class TestMonorepoCheck:
         )
         assert result.exit_code == 0
         # no-bare-except is a python pack rule — should fire for backend/
-        if result.output.strip():
-            assert "no-bare-except" in result.output
+        assert "[no-bare-except]" in result.output
+        assert "app.py:3" in result.output
 
 
 class TestStatusCommand:

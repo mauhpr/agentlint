@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.frontend._helpers import _WRITE_TOOLS, is_frontend_file
 
@@ -30,7 +31,7 @@ class A11yHeadingHierarchy(Rule):
         if not content:
             return []
 
-        max_h1 = context.config.get("max_h1", 1)
+        max_h1 = get_rule_setting(context.config, self.id, "max_h1", 1)
         violations: list[Violation] = []
         headings: list[tuple[int, int]] = []  # (level, line_num)
 

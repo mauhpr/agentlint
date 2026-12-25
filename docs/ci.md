@@ -74,8 +74,8 @@ installed hook. For a project using Python 3.14 syntax, run both commands
 with Python 3.14. These examples use uv to select the interpreter explicitly.
 
 ```bash
-uvx --python 3.14 --from agentlint==2.14.1 agentlint ci --staged
-uvx --python 3.14 --from agentlint==2.14.1 agentlint ci --diff origin/main...HEAD
+uvx --python 3.14 --from agentlint==2.15.0 agentlint ci --staged
+uvx --python 3.14 --from agentlint==2.15.0 agentlint ci --diff origin/main...HEAD
 ```
 
 If a rule cannot parse a file, CI identifies the rule, path, snapshot, error
@@ -163,7 +163,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - run: python -m pip install agentlint==2.14.1
+      - run: python -m pip install agentlint==2.15.0
       - run: python -m agentlint ci --diff origin/${{ github.base_ref }}...HEAD
 ```
 

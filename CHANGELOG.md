@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v2.15.0 (2026-12-24) — Pack contracts and Python analysis
+
+- Every built-in rule now has a positive example and controls for near misses, disabled rules, project selection and unsupported events. File rules also check equivalent write and edit results. The release checklist runs these cases against the wheel on Python 3.14.
+- Python checks parse bare exceptions, wildcard imports and interpolated SQL. Quoted code and comments stay quiet. Unfinished code retains conservative checks with a partial-analysis diagnostic.
+- The guard check reports the original line and enclosing scope of each missing Python guard, handler or cleanup block. A guard elsewhere in the file cannot cover the loss. Direct extractions still need a matching helper in the inspected change.
+- Python, frontend, React and SEO rules honor per-rule settings before global defaults. Rules that inspect replacement fragments prefer the full proposed file when available.
+
 ## v2.14.1 (2026-12-24) — Reliable file checks and CI completion
 
 - Project-specific packs run in their configured directories in live hooks, patch previews and CI. Deterministic native edits and full writes now supply the same proposed file to content rules. Ambiguous edits receive a follow-up check after the tool completes.

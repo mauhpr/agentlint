@@ -80,10 +80,7 @@ class EnvCredentialReference(Rule):
             content: str = context.command or ""
             file_path = ""
         else:
-            # For Write/Edit, check the new_string or content being written.
-            content = (
-                context.tool_input.get("new_string") or context.tool_input.get("content") or ""
-            )
+            content = context.content_or_fragment
             file_path = context.tool_input.get("file_path", "")
 
         if not content:

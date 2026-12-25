@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import ast
 import re
-from collections import Counter
+from collections import Counter, defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 
+from agentlint.core.analysis import scoped_statements
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 
 _FILE_TOOLS = {"Write", "Edit"}
@@ -16,7 +18,9 @@ _JS_TRY_RE = re.compile(r"\btry\s*\{", re.MULTILINE)
 _JS_CATCH_RE = re.compile(r"\.catch\s*\(", re.MULTILINE)
 _JS_ERROR_BOUNDARY_RE = re.compile(r"<ErrorBoundary\b", re.MULTILINE)
 
-_TEST_PATTERNS = re.compile(r"test[_/]|spec[_/]|_test\.|\.test\.|\.spec\.", re.IGNORECASE)
+_TEST_PATTERNS = re.compile(
+    r"(?:^|/)(?:tests?|specs?)(?:_|/)|_test\.|\.test\.|\.spec\.", re.IGNORECASE
+)
 
 
 def _js_guard(content: str) -> re.Match | None:
@@ -26,23 +30,80 @@ def _js_guard(content: str) -> re.Match | None:
     return None
 
 
-def _python_guards(tree: ast.Module) -> list[ast.AST]:
-    """Only executable handlers and None guards, never comments or strings."""
-    return [
-        node
-        for node in ast.walk(tree)
-        if (
-            isinstance(node, ast.Try | ast.TryStar)
-            and (node.handlers or node.finalbody)
-            or isinstance(node, ast.If)
-            and isinstance(node.test, ast.Compare)
-            and any(
+@dataclass(frozen=True)
+class _Guard:
+    scope: tuple[str, ...]
+    kind: str
+    condition: str
+    statement: ast.If | ast.Try | ast.TryStar
+    line: int
+
+    @property
+    def key(self) -> tuple[tuple[str, ...], str, str]:
+        return self.scope, self.kind, self.condition
+
+
+def _python_guards(tree: ast.Module) -> list[_Guard]:
+    """Track None checks, individual handlers and finally blocks by lexical owner."""
+    guards = []
+    for scope, node in scoped_statements(tree):
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Compare):
+            test = node.test
+            if any(
                 isinstance(value, ast.Constant) and value.value is None
-                for value in [node.test.left, *node.test.comparators]
-            )
-            and any(isinstance(op, ast.Is | ast.IsNot) for op in node.test.ops)
-        )
-    ]
+                for value in [test.left, *test.comparators]
+            ) and any(isinstance(op, ast.Is | ast.IsNot) for op in test.ops):
+                guards.append(_Guard(scope, "guard", ast.dump(test), node, node.lineno))
+        elif isinstance(node, ast.Try | ast.TryStar):
+            for handler in node.handlers:
+                caught = ast.dump(handler.type) if handler.type else "*"
+                guards.append(_Guard(scope, "handler", caught, node, handler.lineno))
+            if node.finalbody:
+                guards.append(_Guard(scope, "handler", "finally", node, node.lineno))
+    return guards
+
+
+def _missing_guards(old: list[_Guard], new: list[_Guard]) -> list[_Guard]:
+    """Match each retained guard once, starting with the most specific evidence."""
+    if not new:
+        return old
+    statements = {g.statement for g in old + new}
+    # All except/finally clauses on a try share the same (potentially large) tree.
+    signatures = {node: ast.dump(node) for node in statements}
+    bodies = {
+        node: tuple(ast.dump(item) for item in node.body)
+        for node in statements
+        if isinstance(node, ast.Try | ast.TryStar)
+    }
+
+    def protected_block(guard: _Guard):
+        if guard.kind == "handler" and guard.condition != "finally":
+            # Changing the exception type on the same protected block keeps
+            # a handler. The Python pack checks a bare exception separately.
+            return guard.scope, "except", bodies[guard.statement]
+        return guard.key
+
+    for key in (
+        lambda g: (g.key, signatures[g.statement]),
+        lambda g: (g.key, bodies.get(g.statement)),
+        protected_block,
+        lambda g: g.key,
+    ):
+        available = defaultdict(list)
+        for guard in new:
+            available[key(guard)].append(guard)
+        missing = []
+        for guard in old:
+            matches = available.get(key(guard))
+            if matches:
+                matches.pop()
+            else:
+                missing.append(guard)
+        old = missing
+        new = [guard for group in available.values() for guard in group]
+        if not old or not new:
+            break
+    return old
 
 
 def _bindings(tree: ast.AST) -> Counter:
@@ -61,7 +122,13 @@ def _bindings(tree: ast.AST) -> Counter:
     return Counter(names)
 
 
-def _verified_relocation(context: RuleContext, old: ast.Module, new: ast.Module) -> bool:
+def _verified_relocation(
+    context: RuleContext,
+    old: ast.Module,
+    new: ast.Module,
+    missing: _Guard,
+    relocated: dict[ast.Call, ast.stmt],
+) -> bool:
     """Recognize a direct extraction only from the same inspected patch.
 
     Require the same guard AST, direct invocation in the original scope, exact
@@ -116,78 +183,78 @@ def _verified_relocation(context: RuleContext, old: ast.Module, new: ast.Module)
                     helpers[alias.asname or alias.name] = functions[0]
 
         def scopes(tree):
-            return [tree, *(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef))]
-
-        for guard in _python_guards(old):
-            # A helper has its own frame: exits and local bindings cannot be
-            # moved there without changing the caller's behavior.
-            if any(
-                isinstance(node, ast.Return | ast.Break | ast.Continue | ast.Yield | ast.YieldFrom)
-                or isinstance(node, ast.Name)
-                and isinstance(node.ctx, ast.Store | ast.Del)
-                for node in ast.walk(guard)
-            ):
-                return False
-            guarded_names = {node.id for node in ast.walk(guard) if isinstance(node, ast.Name)}
-            old_scopes = [
-                scope
-                for scope in scopes(old)
-                if any(node.lineno == guard.lineno for node in scope.body)
+            if not missing.scope:
+                return [tree]
+            return [
+                node
+                for parent, node in scoped_statements(tree)
+                if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+                and (*parent, node.name) == missing.scope
             ]
-            if len(old_scopes) != 1:
-                return False
-            name = getattr(old_scopes[0], "name", None)
-            new_scopes = [scope for scope in scopes(new) if getattr(scope, "name", None) == name]
-            if len(new_scopes) != 1:
-                return False
-            relocated = False
-            reachable = []
-            for statement in new_scopes[0].body:
-                reachable.append(statement)
-                if any(
-                    isinstance(node, ast.Return | ast.Raise | ast.Break | ast.Continue)
-                    for node in ast.walk(statement)
-                ):
-                    break
-            for index, stmt in enumerate(reachable):
-                call = getattr(stmt, "value", None)
-                if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
-                    continue
-                if any(
-                    isinstance(node, ast.Name) and node.id in guarded_names
-                    for preceding in reachable[:index]
-                    for node in ast.walk(preceding)
-                ):
-                    continue
-                helper = helpers.get(call.func.id)
-                if helper is None or helper.decorator_list or call.keywords:
-                    continue
-                params = helper.args.posonlyargs + helper.args.args
-                if (
-                    helper.args.vararg
-                    or helper.args.kwarg
-                    or helper.args.kwonlyargs
-                    or len(params) != len(call.args)
-                    or any(
-                        not isinstance(arg, ast.Name) or arg.id != param.arg
-                        for arg, param in zip(call.args, params, strict=True)
-                    )
-                ):
-                    continue
-                body = helper.body
-                if (
-                    body
-                    and isinstance(body[0], ast.Expr)
-                    and isinstance(body[0].value, ast.Constant)
-                    and isinstance(body[0].value.value, str)
-                ):
-                    body = body[1:]
-                if body and ast.dump(body[0]) == ast.dump(guard):
-                    relocated = True
-                    break
-            if not relocated:
-                return False
-        return True
+
+        guard = missing.statement
+        # A helper has its own frame: exits and local bindings cannot be
+        # moved there without changing the caller's behavior.
+        if any(
+            isinstance(node, ast.Return | ast.Break | ast.Continue | ast.Yield | ast.YieldFrom)
+            or isinstance(node, ast.Name)
+            and isinstance(node.ctx, ast.Store | ast.Del)
+            for node in ast.walk(guard)
+        ):
+            return False
+        guarded_names = {node.id for node in ast.walk(guard) if isinstance(node, ast.Name)}
+        old_scopes = [scope for scope in scopes(old) if guard in scope.body]
+        new_scopes = scopes(new)
+        if len(old_scopes) != 1 or len(new_scopes) != 1:
+            return False
+        reachable = []
+        for statement in new_scopes[0].body:
+            reachable.append(statement)
+            if any(
+                isinstance(node, ast.Return | ast.Raise | ast.Break | ast.Continue)
+                for node in ast.walk(statement)
+            ):
+                break
+        for index, stmt in enumerate(reachable):
+            call = getattr(stmt, "value", None)
+            if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
+                continue
+            if any(
+                isinstance(node, ast.Name) and node.id in guarded_names
+                for preceding in reachable[:index]
+                for node in ast.walk(preceding)
+            ):
+                continue
+            helper = helpers.get(call.func.id)
+            if helper is None or helper.decorator_list or call.keywords:
+                continue
+            params = helper.args.posonlyargs + helper.args.args
+            if (
+                helper.args.vararg
+                or helper.args.kwarg
+                or helper.args.kwonlyargs
+                or len(params) != len(call.args)
+                or any(
+                    not isinstance(arg, ast.Name) or arg.id != param.arg
+                    for arg, param in zip(call.args, params, strict=True)
+                )
+            ):
+                continue
+            body = helper.body
+            if (
+                body
+                and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)
+            ):
+                body = body[1:]
+            if (
+                body
+                and ast.dump(body[0]) == ast.dump(guard)
+                and relocated.setdefault(call, guard) is guard
+            ):
+                return True
+        return False
     except (SyntaxError, ValueError, RecursionError, OSError):
         return False
 
@@ -214,12 +281,10 @@ class NoErrorHandlingRemoval(Rule):
             return []
 
         # Skip test files
-        if _TEST_PATTERNS.search(context.relative_file_path or file_path):
+        if _TEST_PATTERNS.search((context.relative_file_path or file_path).replace("\\", "/")):
             return []
 
-        new_content = context.file_content
-        if new_content is None:
-            new_content = context.tool_input.get("content", context.tool_input.get("new_string"))
+        new_content = context.proposed_content
         if new_content is None:
             return []
 
@@ -247,34 +312,35 @@ class NoErrorHandlingRemoval(Rule):
                         suggestion="Check the Python syntax and verify the original guard is preserved.",
                     )
                 ]
-            if _python_guards(new):
-                return []
-            if context.related_files and _verified_relocation(context, old, new):
-                return []
-            node = guards[0]
-            if isinstance(node, ast.Try | ast.TryStar) and node.handlers:
-                node = node.handlers[0]
-            line = node.lineno
-            evidence = old_content.splitlines()[line - 1].strip()
-            kind = "guard" if isinstance(node, ast.If) else "handler"
+            relocated: dict[ast.Call, ast.stmt] = {}
+            locations = [
+                (guard.line, guard.kind, ".".join(guard.scope))
+                for guard in _missing_guards(guards, _python_guards(new))
+                if not context.related_files
+                or not _verified_relocation(context, old, new, guard, relocated)
+            ]
         else:
             match = _js_guard(old_content)
             if match is None or _js_guard(new_content):
                 return []
-            line = old_content.count("\n", 0, match.start()) + 1
-            evidence = old_content.splitlines()[line - 1].strip()
-            kind = "handler"
+            locations = [(old_content.count("\n", 0, match.start()) + 1, "handler", "")]
+        previous = old_content.splitlines()
         return [
             Violation(
                 rule_id=self.id,
-                message=f"Local {kind} removed or relocated: {evidence}",
+                message=(
+                    f"Local {kind} removed or relocated"
+                    + (f" in {scope}" if scope else "")
+                    + f": {previous[line - 1].strip()}"
+                ),
                 severity=self.severity,
                 file_path=file_path,
                 line=line,
                 suggestion=(
                     "Verify equivalent handling in the called helper. This per-file "
-                    "check cannot establish removal across files; preserve the guard "
+                    "check cannot establish removal across files. Preserve the guard "
                     "or confirm its relocation."
                 ),
             )
+            for line, kind, scope in sorted(locations)
         ]

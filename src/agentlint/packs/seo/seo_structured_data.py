@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.seo._helpers import _WRITE_TOOLS
 
@@ -38,7 +39,8 @@ class SeoStructuredData(Rule):
             return []
 
         content_patterns = (
-            set(context.config.get("content_path_patterns", [])) or _DEFAULT_CONTENT_PATTERNS
+            set(get_rule_setting(context.config, self.id, "content_path_patterns", []))
+            or _DEFAULT_CONTENT_PATTERNS
         )
         path_lower = file_path.lower()
 

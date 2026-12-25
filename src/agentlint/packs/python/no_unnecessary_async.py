@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterator
 from hashlib import sha256
 from pathlib import PurePosixPath
 
 from agentlint.config import get_rule_setting
-from agentlint.core.analysis import AnalysisDiagnostic
+from agentlint.core.analysis import AnalysisDiagnostic, scoped_statements
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 
 _FASTAPI_METHODS = {
@@ -76,23 +75,6 @@ def _uses_async(function: ast.AsyncFunctionDef) -> bool:
         else:
             pending.extend(ast.iter_child_nodes(node))
     return False
-
-
-def _functions(tree: ast.Module) -> Iterator[tuple[tuple[str, ...], ast.AsyncFunctionDef]]:
-    pending: list[tuple[tuple[str, ...], ast.AST]] = [((), tree)]
-    while pending:
-        scope, node = pending.pop()
-        if isinstance(node, ast.AsyncFunctionDef):
-            yield scope, node
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            scope = (*scope, node.name)
-        # Expressions cannot contain a function definition.
-        children = [
-            child
-            for child in ast.iter_child_nodes(node)
-            if isinstance(child, (ast.stmt, ast.ExceptHandler, ast.match_case))
-        ]
-        pending.extend((scope, child) for child in reversed(children))
 
 
 def _fastapi_names(tree: ast.Module) -> tuple[set[str], set[str]]:
@@ -173,7 +155,9 @@ class NoUnnecessaryAsync(Rule):
         ignore_routes = get_rule_setting(context.config, self.id, "ignore_fastapi_routes", True)
         receivers, dependencies = _fastapi_names(tree)
         violations = []
-        for scope, function in _functions(tree):
+        for scope, function in scoped_statements(tree):
+            if not isinstance(function, ast.AsyncFunctionDef):
+                continue
             if any(_name(_target(d)) in ignored for d in function.decorator_list):
                 continue
             if _is_stub(function) or _uses_async(function):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 
 _WRITE_TOOLS = {"Write", "Edit"}
@@ -42,7 +43,7 @@ class ReactQueryLoadingState(Rule):
         if not content:
             return []
 
-        hooks = set(context.config.get("hooks", [])) or _DEFAULT_QUERY_HOOKS
+        hooks = set(get_rule_setting(context.config, self.id, "hooks", [])) or _DEFAULT_QUERY_HOOKS
         violations: list[Violation] = []
 
         # Check query hooks

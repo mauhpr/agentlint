@@ -83,7 +83,16 @@ See [docs/custom-rules.md](docs/custom-rules.md#events) for all events and the
 
 - Keep rules fast (under 10 ms per evaluation).
 - Return an empty list to pass, a list of `Violation` to fail.
-- Read per-rule options with `context.config.get(self.id, {})`.
+- Read options with `get_rule_setting(context.config, self.id, key, default)`
+  to honor per-rule values, including `false` and empty lists, before global ones.
+- Use `context.proposed_content` for full-file analysis. Use
+  `context.content_or_fragment` only when a partial edit is meaningful.
+  Python rules should share `context.analysis.python_tree` and report partial or
+  skipped analysis when parsing fails.
+- Add a case to `tests/packs/test_contracts.py`. Each rule needs a violation
+  and a similar valid input. The suite checks rule selection, disabled and
+  unsupported events, and parity between full writes and deterministic edits.
+  Add focused tests for exact locations, decisions and incomplete analysis.
 - Avoid I/O in `PreToolUse` rules; they are on the critical path.
 - Use `session_state` for state across calls.
 - Built-in rules match Claude Code tool names (`Bash`, `Write`, `Edit`). Test

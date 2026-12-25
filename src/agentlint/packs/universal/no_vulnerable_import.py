@@ -211,7 +211,7 @@ class NoVulnerableImport(Rule):
 
         # Edit tools deliver new content under different keys depending
         # on the agent's call form. Match the env_credential_reference pattern.
-        content = context.tool_input.get("new_string") or context.tool_input.get("content") or ""
+        content = context.content_or_fragment
         if not content:
             return []
 

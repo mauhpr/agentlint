@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.frontend._helpers import _WRITE_TOOLS, is_frontend_file
 
@@ -42,7 +43,10 @@ class A11yInteractiveElements(Rule):
         if not content:
             return []
 
-        anti_patterns = set(context.config.get("link_anti_patterns", [])) or _DEFAULT_ANTI_PATTERNS
+        anti_patterns = (
+            set(get_rule_setting(context.config, self.id, "link_anti_patterns", []))
+            or _DEFAULT_ANTI_PATTERNS
+        )
         violations: list[Violation] = []
 
         for line_num, line in enumerate(content.splitlines(), start=1):

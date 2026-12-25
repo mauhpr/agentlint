@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 
 _WRITE_TOOLS = {"Write", "Edit"}
@@ -57,8 +58,14 @@ class ReactLazyLoading(Rule):
             return []
 
         file_path = context.file_path or ""
-        heavy = set(context.config.get("heavy_components", [])) or _DEFAULT_HEAVY_COMPONENTS
-        page_patterns = set(context.config.get("page_patterns", [])) or _DEFAULT_PAGE_PATTERNS
+        heavy = (
+            set(get_rule_setting(context.config, self.id, "heavy_components", []))
+            or _DEFAULT_HEAVY_COMPONENTS
+        )
+        page_patterns = (
+            set(get_rule_setting(context.config, self.id, "page_patterns", []))
+            or _DEFAULT_PAGE_PATTERNS
+        )
 
         violations: list[Violation] = []
 

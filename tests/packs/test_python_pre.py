@@ -159,7 +159,7 @@ class TestNoSqlInjection:
             "Write",
             {
                 "file_path": "app/db.py",
-                "content": 'query = f"MERGE INTO users"',
+                "content": 'query = f"MERGE INTO {table}"',
             },
             config={"extra_keywords": ["MERGE"]},
         )
