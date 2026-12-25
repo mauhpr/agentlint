@@ -46,9 +46,86 @@ def _literal(node: ast.expr) -> str:
     return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ""
 
 
+def _template(node: ast.expr) -> str:
+    """Read only literal fragments, keeping clauses after a dynamic table name."""
+    if isinstance(node, ast.JoinedStr):
+        return "".join(
+            _literal(part) if isinstance(part, ast.Constant) else "?" for part in node.values
+        )
+    if isinstance(node, ast.BinOp):
+        if isinstance(node.op, ast.Add):
+            return _template(node.left) + _template(node.right)
+        if isinstance(node.op, ast.Mod):
+            return _literal(node.left)
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in {"format", "format_map"}
+    ):
+        return _literal(node.func.value)
+    return _literal(node) or "?"
+
+
+def _name(node: ast.expr) -> str:
+    if isinstance(node, ast.Name):
+        return node.id.lower()
+    return node.attr.lower() if isinstance(node, ast.Attribute) else ""
+
+
+def _sql_expression(node: ast.expr, keyword: str, parents: dict[ast.AST, ast.AST]) -> bool:
+    """Distinguish statements and query fragments from instructions in UI copy."""
+    if keyword not in _SQL_KEYWORDS:
+        return True  # Explicit project keywords retain their configured meaning.
+    parent = parents.get(node)
+    while isinstance(parent, ast.BinOp) and isinstance(parent.op, ast.Add) and parent.left is node:
+        node, parent = parent, parents.get(parent)
+    if isinstance(parent, ast.keyword):
+        parent = parents.get(parent)
+    if isinstance(parent, ast.Call) and _name(parent.func) in {
+        "execute",
+        "executemany",
+        "executescript",
+        "query",
+        "raw",
+        "sql",
+        "text",
+        "read_sql",
+    }:
+        return True
+    if isinstance(parent, ast.Assign | ast.AnnAssign):
+        targets = parent.targets if isinstance(parent, ast.Assign) else [parent.target]
+        if any(
+            _name(target).split("_")[-1] in {"q", "query", "sql", "statement", "stmt"}
+            for target in targets
+        ):
+            return True
+
+    tail = _template(node).lstrip()[len(keyword) :].strip().upper()
+    if keyword == "UPDATE":
+        return bool(re.search(r"\bSET\s+(?:[?{%]|[^;]*=)", tail))
+    if keyword == "INSERT":
+        return bool(re.search(r"^(?:(?:OR \w+|IGNORE)\s+)?INTO\b|\b(?:VALUES\s*\(|SELECT\b)", tail))
+    if keyword == "DELETE":
+        return bool(re.search(r"^(?:\w+\s+)?FROM\b|\bWHERE\b", tail))
+    if keyword == "SELECT":
+        return bool(
+            re.search(
+                r"^(?:[*?{%('\"\x60\d]|\w+\s*\()|\b(?:AS|FROM|WHERE|LIMIT|UNION|DISTINCT|GROUP BY|ORDER BY)\b",
+                tail,
+            )
+        )
+    return bool(
+        re.search(
+            r"\b(?:TABLE|INDEX|VIEW|SCHEMA|DATABASE|TRIGGER|PROCEDURE|FUNCTION|SEQUENCE|ROLE|USER|TYPE)\b",
+            tail,
+        )
+    )
+
+
 def _interpolations(tree: ast.Module, keywords: set[str]) -> dict[int, str]:
     """Locate executable interpolations. Never search strings for embedded Python."""
     findings = {}
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
     for node in ast.walk(tree):
         if isinstance(node, ast.JoinedStr) and any(
             isinstance(arg, ast.FormattedValue) for arg in node.values
@@ -74,7 +151,11 @@ def _interpolations(tree: ast.Module, keywords: set[str]) -> dict[int, str]:
             )
         else:
             continue
-        if (match := re.match(r"\s*(\w+)\b", prefix)) and match[1].upper() in keywords:
+        if (
+            (match := re.match(r"\s*(\w+)\b", prefix))
+            and (keyword := match[1].upper()) in keywords
+            and _sql_expression(node, keyword, parents)
+        ):
             findings.setdefault(node.lineno, kind)
     return findings
 

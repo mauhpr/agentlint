@@ -697,7 +697,10 @@ cursor.execute("SELECT * FROM users WHERE name = ?", (name,))
 ```
 
 Use your driver's parameter syntax. The rule inspects Python syntax, including
-multiline expressions and `.format_map()`. It skips test paths, `.sql` files,
+multiline expressions and `.format_map()`. For verbs also used in ordinary messages,
+it looks for SQL clauses, query assignments or database calls. For example,
+an interpolated table name followed by a SET clause still triggers a finding.
+It skips test paths, `.sql` files,
 comments and quoted examples. It does not trace user input or prove query
 safety. An incomplete edit falls back to text checks with a partial diagnostic.
 
