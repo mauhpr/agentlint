@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v2.14.1 (2026-12-24) — Reliable file checks and CI completion
+
+- Project-specific packs run in their configured directories in live hooks, patch previews and CI. Deterministic native edits and full writes now supply the same proposed file to content rules. Ambiguous edits receive a follow-up check after the tool completes.
+- CI retains every error and its severity regardless of source order. Live warning throttling and the unused-import grace period no longer suppress findings in CI.
+- CI exits 2 for invalid policy or an unavailable pack. External checks with error severity require completion by default, including timeouts and unresolved placeholders. Use `required` to set this explicitly, and `--require-complete` to require complete analysis across the scan.
+- JSON distinguishes passed, failed and incomplete scans.
+
 ## v2.14.0 (2026-12-24) — Python analysis and change-aware reports
 
 - CI reports the engine's Python version and names the rule, file, snapshot and line when analysis is skipped or partial. A known guard that cannot be verified still raises a warning. Migration checks retain their whole-file fallback.

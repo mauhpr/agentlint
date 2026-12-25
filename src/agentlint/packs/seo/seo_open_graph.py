@@ -27,7 +27,7 @@ class SeoOpenGraph(Rule):
         if not is_page_file(file_path):
             return []
 
-        content = context.tool_input.get("content", "")
+        content = context.proposed_content
         if not content:
             return []
 

@@ -13,11 +13,18 @@ agentlint ci                              # staged, unstaged and untracked chang
 agentlint ci --staged                     # HEAD to index, including a partial stage
 agentlint ci --diff origin/main...HEAD    # a pull request's changes
 agentlint ci --staged --show-existing     # include unchanged findings in the text report
+agentlint ci --staged --require-complete  # fail when analysis cannot finish
 agentlint ci --format json
 ```
 
-It exits `1` when there are ERROR findings and `0` otherwise. Binary files are
-skipped. `agentlint ci-setup` writes a workflow for you (`--dry-run` prints it).
+CI exits `1` for error findings or incomplete required checks and `2` for invalid
+policy, including malformed YAML or an unavailable configured pack. Other scans
+exit `0`. Binary files are skipped. `agentlint ci-setup` can generate a workflow.
+
+JSON `status` is `passed`, `failed` or `incomplete`. Incomplete scans retain any
+findings. Use `--require-complete` to fail on skipped or partial analysis,
+unreadable paths and unfinished external checks, including optional checks.
+Intentional exclusions, binary files and deletions do not require analysis.
 
 Warnings remain advisory under standard severity. If you choose `severity: strict`,
 warning findings become errors in CI too; see [severity modes](configuration.md#severity).
@@ -67,19 +74,26 @@ installed hook. For a project using Python 3.14 syntax, run both commands
 with Python 3.14. These examples use uv to select the interpreter explicitly.
 
 ```bash
-uvx --python 3.14 --from agentlint==2.14.0 agentlint ci --staged
-uvx --python 3.14 --from agentlint==2.14.0 agentlint ci --diff origin/main...HEAD
+uvx --python 3.14 --from agentlint==2.14.1 agentlint ci --staged
+uvx --python 3.14 --from agentlint==2.14.1 agentlint ci --diff origin/main...HEAD
 ```
 
 If a rule cannot parse a file, CI identifies the rule, path, snapshot, error
 type and line when available. JSON includes `python_version` and
 `analysis_diagnostics`. A `skipped` check could not evaluate that snapshot.
 A `partial` check still ran a fallback, such as scanning an entire migration.
-A skipped comparison cannot prove that a guard was removed. These diagnostics
-are advisory and separate from violations. Jobs that require complete analysis
-can also check that `analysis_diagnostics` is empty.
+A skipped comparison cannot prove that a guard was removed.
+These diagnostics stay separate from violations. CI requires analysis for
+workspace-required rules. Use `--require-complete` to require it for all checks.
 
 ### External commands
+
+A command with `severity: error` requires completion by default. Other commands
+are advisory by default. Set `required: true` or `required: false` on the rule or
+one command to choose explicitly. The command setting takes precedence. This
+controls timeouts, execution errors and unresolved placeholders. Completed
+commands with nonzero exit codes keep their configured finding severity.
+Each JSON entry reports `required`, `input`, `status` and any reason.
 
 Set `scope: project` to run a command once on the first matching text file in a
 CI invocation. A file placeholder such as `{file.path}` always runs per file.
@@ -149,7 +163,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - run: python -m pip install agentlint==2.14.0
+      - run: python -m pip install agentlint==2.14.1
       - run: python -m agentlint ci --diff origin/${{ github.base_ref }}...HEAD
 ```
 

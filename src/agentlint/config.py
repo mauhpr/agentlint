@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 
 import yaml
@@ -92,12 +93,21 @@ class AgentLintConfig:
                 return Severity.INFO
         return base
 
+    @property
+    def configured_packs(self) -> list[str]:
+        """Load each requested pack once. The engine selects the active subset per file."""
+        names = list(self.packs)
+        for project in self.projects.values():
+            if packs := project.get("packs"):
+                names.extend(with_core_packs(packs, self.exclude_packs))
+        return list(dict.fromkeys(names))
+
     def resolve_packs_for_file(self, file_path: str, project_dir: str) -> list[str]:
         """Resolve effective packs for a file, checking project overrides."""
         if not self.projects or not file_path:
             return self.packs
         try:
-            relative = os.path.relpath(file_path, project_dir)
+            relative = os.path.relpath(os.path.join(project_dir, file_path), project_dir)
         except ValueError:
             return self.packs
 
@@ -148,6 +158,23 @@ def get_rule_setting(rules_dict: dict, rule_id: str, key: str, default=None):
     return default
 
 
+def _validate_structure(raw: dict) -> None:
+    """Reject malformed pack selectors before they can silently change rule coverage."""
+    for key in ("projects", "rules", "evidence"):
+        if not isinstance(raw.get(key, {}), dict):
+            raise ValueError(f"{key} must be a mapping")
+    selectors = {"packs": raw.get("packs", []), "exclude_packs": raw.get("exclude_packs", [])}
+    for prefix, project in raw.get("projects", {}).items():
+        if not isinstance(prefix, str) or not prefix.strip("/") or not isinstance(project, dict):
+            raise ValueError("projects must map directory names to settings")
+        selectors[f"projects.{prefix}.packs"] = project.get("packs", [])
+    for key, names in selectors.items():
+        if not isinstance(names, list) or any(
+            not isinstance(n, str) or not n.strip() for n in names
+        ):
+            raise ValueError(f"{key} must be a list of pack names")
+
+
 def _load_local_config(project_dir: str, *, strict: bool = False) -> AgentLintConfig:
     """Load config from agentlint.yml or auto-detect defaults."""
     root = Path(project_dir)
@@ -159,7 +186,9 @@ def _load_local_config(project_dir: str, *, strict: bool = False) -> AgentLintCo
         if config_path.exists():
             selected_path = config_path
             try:
-                raw = yaml.safe_load(config_path.read_text()) or {}
+                raw = yaml.safe_load(config_path.read_text())
+                if raw is None:
+                    raw = {}
             except yaml.YAMLError:
                 if strict:
                     raise ValueError(f"Invalid workspace/project YAML: {config_path}") from None
@@ -169,13 +198,16 @@ def _load_local_config(project_dir: str, *, strict: bool = False) -> AgentLintCo
 
     if not isinstance(raw, dict):
         raise ValueError("AgentLint configuration must be a mapping")
+    _validate_structure(raw)
     from agentlint.exceptions import validate_exceptions
 
     exceptions = validate_exceptions(raw.get("exceptions", []))
 
     # Validate severity
     severity = raw.get("severity", "standard")
-    if severity not in VALID_SEVERITY_MODES:
+    if not isinstance(severity, str) or severity not in VALID_SEVERITY_MODES:
+        if strict:
+            raise ValueError("severity must be strict, standard or relaxed")
         logger.warning("Invalid severity '%s', falling back to 'standard'", severity)
         severity = "standard"
 
@@ -220,8 +252,8 @@ def _load_local_config(project_dir: str, *, strict: bool = False) -> AgentLintCo
     )
 
 
-def load_config(project_dir: str) -> AgentLintConfig:
+def load_config(project_dir: str, *, strict: bool = False) -> AgentLintConfig:
     """Load local policy, optionally composed with an explicitly selected workspace."""
     from agentlint.workspace import load_workspace_config
 
-    return load_workspace_config(project_dir, _load_local_config)
+    return load_workspace_config(project_dir, partial(_load_local_config, strict=strict))

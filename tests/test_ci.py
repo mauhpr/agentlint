@@ -129,10 +129,11 @@ class TestCiCommand(GitRepo):
         )
         (tmp_path / "backend").mkdir(exist_ok=True)
         (tmp_path / "backend" / "app.py").write_text("try:\n    pass\nexcept:\n    pass\n")
-        runner = CliRunner()
-        result = runner.invoke(main, ["ci", "--project-dir", str(tmp_path)])
-        # no-bare-except should fire (python pack active for backend/)
-        assert result.exit_code == 0  # warning, not error
+        (tmp_path / "other.py").write_text("try:\n    pass\nexcept:\n    pass\n")
+        result = self.scan(tmp_path)
+        [issue] = [v for v in result["violations"] if v["rule_id"] == "no-bare-except"]
+        assert issue["file_path"] == str(tmp_path / "backend" / "app.py")
+        assert (issue["line"], issue["severity"], issue["status"]) == (3, "warning", "new")
 
     def test_ci_skips_binary_files(self, tmp_path):
         """Binary files should be skipped without false positives."""

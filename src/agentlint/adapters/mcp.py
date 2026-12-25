@@ -157,11 +157,7 @@ class MCPAdapter(AgentAdapter):
         project_dir = self.resolve_project_dir()
         config = load_config(project_dir)
 
-        # Resolve project-specific packs for monorepo support
-        effective_packs = config.resolve_packs_for_file(file_path, project_dir)
-        effective_config = config.with_packs(effective_packs)
-
-        rules = load_project_rules(effective_config, project_dir)
+        rules = load_project_rules(config, project_dir)
 
         try:
             agent_event = AgentEvent.from_string(event)
@@ -182,11 +178,11 @@ class MCPAdapter(AgentAdapter):
             tool_input=tool_input,
             project_dir=project_dir,
             file_content=content if tool_name != "Bash" else None,
-            config=effective_config.rules,
+            config=config.rules,
             agent_platform="mcp",
         )
 
-        engine = Engine(config=effective_config, rules=rules)
+        engine = Engine(config=config, rules=rules)
         result = engine.evaluate(context)
         return [v.to_dict() for v in result.violations]
 

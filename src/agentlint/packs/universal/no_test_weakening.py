@@ -55,7 +55,7 @@ class NoTestWeakening(Rule):
         if not file_path or not _TEST_FILE_RE.search(context.relative_file_path or file_path):
             return []
 
-        content = context.tool_input.get("content", "")
+        content = context.proposed_content
         if not content:
             return []
 

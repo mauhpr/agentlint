@@ -30,7 +30,7 @@ class NoWildcardImport(Rule):
         if not file_path or not file_path.endswith(".py"):
             return []
 
-        content = context.tool_input.get("content", "")
+        content = context.proposed_content
         if not content:
             return []
 

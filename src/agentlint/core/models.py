@@ -327,10 +327,20 @@ class RuleContext:
     ci_scan: CIScan | None = None
     ci_snapshot_bytes: bytes | None = None
     analysis: FileAnalysis = field(default_factory=FileAnalysis, repr=False, compare=False)
+    # A native edit could not be previewed exactly. Check the observed file after the tool.
+    deferred_edit: bool = False
 
     @property
     def file_path(self) -> str | None:
         return self.tool_input.get("file_path")
+
+    @property
+    def proposed_content(self) -> str | None:
+        """Full file text for a content rule, including deterministic Edit previews."""
+        if self.file_content is not None:
+            return self.file_content
+        value = self.tool_input.get("content")
+        return value if isinstance(value, str) else None
 
     @property
     def relative_file_path(self) -> str | None:

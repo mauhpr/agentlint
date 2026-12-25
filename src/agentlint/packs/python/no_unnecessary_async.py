@@ -160,11 +160,7 @@ class NoUnnecessaryAsync(Rule):
         ):
             return []
 
-        source = (
-            context.file_content
-            if context.file_content is not None
-            else context.tool_input.get("content")
-        )
+        source = context.proposed_content
         if not source:
             return []
         tree = context.analysis.python_tree(source, self.id, file_path)

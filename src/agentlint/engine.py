@@ -103,6 +103,9 @@ class Engine:
         result = EvaluationResult()
         diagnostic_start = len(context.analysis.diagnostics)
         required = set(self.config.required_rules)
+        active_packs = self.config.resolve_packs_for_file(
+            context.file_path or "", context.project_dir
+        )
         mutation_context = context
         operations: list[Operation] | None = None
         if context.tool_name == "Bash" and isinstance(context.command, str):
@@ -145,11 +148,20 @@ class Engine:
             context = replace(context, config={**context.config, "_circuit_breaker_global": cb})
 
         for rule in self.rules:
-            if rule.pack not in self.config.packs and rule.id not in required:
+            if rule.pack not in active_packs and rule.id not in required:
                 continue
             if not getattr(rule, "locked", False) and not self.config.is_rule_enabled(rule.id):
                 continue
-            if not rule.matches_event(context.event):
+            if not rule.matches_event(context.event) and not (
+                context.deferred_edit
+                and rule.matches_event(HookEvent.PRE_TOOL_USE)
+                and type(rule).__module__.startswith("agentlint.packs.")
+                and (
+                    rule.compare_snapshots
+                    or rule.id
+                    in {"no-dangerous-migration", "no-error-handling-removal", "no-test-weakening"}
+                )
+            ):
                 continue
 
             # Global ignore_paths — skip all rules for matching files
@@ -326,6 +338,12 @@ class Engine:
                 if not exempted:
                     result.violations.append(v)
 
+        result.analysis_diagnostics = context.analysis.diagnostics[diagnostic_start:]
+        # CI must retain the full set of policy findings, independent of order or
+        # how often a rule fired. Session controls only manage live interruptions.
+        if context.ci_scan is not None:
+            return result
+
         # Apply circuit breaker degradation
         result.violations = apply_circuit_breaker(
             result.violations,
@@ -381,7 +399,6 @@ class Engine:
                     if v.rule_id not in newly_suppressed or v.severity == Severity.ERROR
                 ]
 
-        result.analysis_diagnostics = context.analysis.diagnostics[diagnostic_start:]
         return result
 
     @staticmethod
