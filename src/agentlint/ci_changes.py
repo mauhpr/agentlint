@@ -85,6 +85,8 @@ class Change:
     skipped: str | None = None
     tool: str = "Write"
     snapshot_bytes: bytes | None = None
+    previous_path: str | None = None
+    mode: str = ""
 
 
 def _checkout_bytes(root: str, filename: str) -> bytes:
@@ -158,9 +160,9 @@ def _git(root: str, *args: str) -> bytes:
     ).stdout
 
 
-def _read(root: str, change: Change, old: str, new: str | None) -> Change:
+def _read(root: str, change: Change, old: str | None, new: str | None) -> Change:
     try:
-        before = _git(root, "cat-file", "blob", old) if old.strip("0") else None
+        before = _git(root, "cat-file", "blob", old) if old and old.strip("0") else None
         if new is None:
             after = _checkout_bytes(root, change.path)
         else:
@@ -170,16 +172,23 @@ def _read(root: str, change: Change, old: str, new: str | None) -> Change:
         else:
             change.before = before.decode(errors="replace") if before is not None else None
             change.after = after.decode(errors="replace")
-            if new is not None:
-                change.snapshot_bytes = after
-            if not old:
+            change.snapshot_bytes = after
+            if old == "":
+                change.mode = "100755" if os.access(change.path, os.X_OK) else "100644"
                 change.added = len(after.splitlines())
     except (OSError, subprocess.SubprocessError):
         change.skipped = "unreadable"
     return change
 
 
-def changes(root: str, diff: str | None, staged: bool):
+def changes(
+    root: str,
+    diff: str | None,
+    staged: bool,
+    *,
+    read_before: bool = True,
+    directories: tuple[str, ...] = (),
+):
     """Use raw blob IDs so merge bases, renames and index versions agree with Git."""
     if diff and diff.startswith("-"):
         raise ValueError("Expected a Git revision or range")
@@ -195,9 +204,13 @@ def changes(root: str, diff: str | None, staged: bool):
         "--relative",
         "--find-renames",
     ]
+    # Directory names come from project policy. Never treat them as glob patterns.
+    paths = [f":(literal){path}" for path in directories] if "." not in directories else []
     untracked = []
     if not staged and not diff:
-        untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0")
+        untracked = _git(
+            root, "ls-files", "--others", "--exclude-standard", "-z", "--", *paths
+        ).split(b"\0")
     if staged:
         args.append("--cached")
     elif diff:
@@ -213,7 +226,7 @@ def changes(root: str, diff: str | None, staged: bool):
         # An unborn branch has no base commit. Compare against the empty tree.
         args.append(_git(root, "hash-object", "-t", "tree", "--stdin").decode().strip())
     snapshot = _snapshot_source(diff, staged) != "checkout"
-    fields = iter(_git(root, *args, "--").split(b"\0"))
+    fields = iter(_git(root, *args, "--", *paths).split(b"\0"))
     # --raw and --numstat emit two blocks in the same order. A rename
     # consumes two paths in each block, even when a path contains tabs.
     records = []
@@ -221,11 +234,12 @@ def changes(root: str, diff: str | None, staged: bool):
     while field.startswith(b":"):
         _, mode, old, new, status = field.decode().split()
         path = next(fields)
+        previous_path = path if status.startswith("R") else None
         if status.startswith(("R", "C")):
             path = next(fields)
-        records.append((mode, old, new, status, path))
+        records.append((mode, old, new, status, path, previous_path))
         field = next(fields)
-    for mode, old, new, status, path in records:
+    for mode, old, new, status, path, previous_path in records:
         added, removed, name = field.split(b"\t", 2)
         if not name:
             next(fields)
@@ -234,7 +248,10 @@ def changes(root: str, diff: str | None, staged: bool):
             raise ValueError("Git change and line counts disagree")
         field = next(fields)
         change = Change(
-            os.path.join(root, os.fsdecode(path)), tool="Edit" if status == "M" else "Write"
+            os.path.join(root, os.fsdecode(path)),
+            tool="Edit" if status == "M" else "Write",
+            previous_path=os.fsdecode(previous_path) if previous_path else None,
+            mode=mode,
         )
         if added != b"-":
             change.added, change.removed = int(added), int(removed)
@@ -245,7 +262,7 @@ def changes(root: str, diff: str | None, staged: bool):
         elif not mode.startswith("100") or status == "U":
             change.skipped = "unreadable"
         else:
-            _read(root, change, old, new if snapshot else None)
+            _read(root, change, old if read_before else None, new if snapshot else None)
         yield change
     for path in untracked:
         if path:

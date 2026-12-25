@@ -94,6 +94,64 @@ def _table_key(call: ast.Call) -> tuple[str, str | None] | None:
     return None
 
 
+_IDENT = r'(?:"[\w]+"|[\w]+)'
+_UPDATE = re.compile(
+    rf"\s*UPDATE\s+(?:({_IDENT})\.)?({_IDENT})\s+SET\s+({_IDENT})\s*=",
+    re.IGNORECASE,
+)
+
+
+def _preceding_updates(tree: ast.Module) -> dict[int, tuple[int, str]]:
+    """Match direct, earlier UPDATEs by literal schema, table and column.
+
+    This is a review hint only. Even a matching WHERE clause cannot establish
+    that all existing rows will satisfy the constraint.
+    """
+    upgrade = next(
+        (
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == "upgrade"
+        ),
+        tree,
+    )
+    updates = {}
+    matches = {}
+    for stmt in upgrade.body:
+        if isinstance(stmt, ast.Return | ast.Raise):
+            break
+        if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
+            continue
+        call = stmt.value
+        if _member(call.func, "op") == "execute" and call.args:
+            sql = call.args[0]
+            if isinstance(sql, ast.Call) and _member(sql.func, "sa") == "text" and sql.args:
+                sql = sql.args[0]
+            if not isinstance(sql, ast.Constant) or not isinstance(sql.value, str):
+                continue
+            if update := _UPDATE.match(sql.value):
+                key = tuple(name.strip('"') for name in update.groups() if name)
+                updates[key] = call.lineno
+        elif _member(call.func, "op") == "alter_column" and _has_flag(call, "nullable", False):
+            table_key = _table_key(call)
+            column = (
+                call.args[1]
+                if len(call.args) > 1
+                else next((kw.value for kw in call.keywords if kw.arg == "column_name"), None)
+            )
+            if (
+                not table_key
+                or not isinstance(column, ast.Constant)
+                or not isinstance(column.value, str)
+            ):
+                continue
+            table, schema = table_key
+            key = (schema, table, column.value) if schema is not None else (table, column.value)
+            if key in updates and updates[key] < call.lineno:
+                matches[call.lineno] = updates[key], ".".join(key)
+    return matches
+
+
 def _migration_findings(tree: ast.Module) -> Iterator[tuple[int, str]]:
     functions = {
         node.name: node
@@ -173,10 +231,24 @@ class NoDangerousMigration(Rule):
 
         tree = context.analysis.python_tree(content, self.id, file_path, status="partial")
         findings = _migration_findings(tree) if tree is not None else _fallback_findings(content)
+        updates = _preceding_updates(tree) if tree is not None else {}
         for line, kind in sorted(findings):
             if kind == "datetime" and not require_timezone:
                 continue
             message, suggestion = _WARNINGS[kind]
+            sites = []
+            if kind == "alter_column" and line in updates:
+                earlier, target = updates[line]
+                suggestion = (
+                    f"Possible backfill for {target} at line {earlier} before NOT NULL at line {line}. "
+                    "Check the execution order and whether the update covers every NULL row."
+                )
+                sites = [
+                    dict(
+                        kind=role, file_path=file_path, snapshot="after", line=number, symbol=target
+                    )
+                    for role, number in (("backfill", earlier), ("not_null", line))
+                ]
             violations.append(
                 Violation(
                     rule_id=self.id,
@@ -185,6 +257,7 @@ class NoDangerousMigration(Rule):
                     file_path=file_path,
                     line=line,
                     suggestion=suggestion,
+                    review_sites=sites,
                 )
             )
         return violations

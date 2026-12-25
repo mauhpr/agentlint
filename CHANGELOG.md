@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## v2.16.0 (2026-12-24) — Project test evidence and review context
+
+- Hook denials identify the engine, adapter and decision ID. Add `--replay-sample` to `check --diagnostic-bundle PATH` to include a synthetic input for supported shell operations.
+- Repeated attempts cannot lower the severity of shell write, file scope or workflow guards. Workflow denials point to the human approval process.
+- Scope passing tests to changed projects, their Git revision and file contents. Use `evidence.suites` to map exact commands to one or more projects. The CI and evidence reports show which projects still need verification.
+- Recognize AWK comparisons and diagnostics sent to stderr as read-only. Keep checks for shell output paths and AWK `print` and `printf` destinations.
+- Keep test filename exemptions by default. Set `rules.exempt_native_test_roots: true` to exempt Swift, Kotlin and Java test helpers from both size rules.
+- Show the original Python guard and possible new validation sites. Point to an earlier matching backfill before a migration adds a NOT NULL constraint. Both warnings remain when the change needs review.
+- Use `agentlint ci --review-scope --diff TARGET...HEAD` to see a local breakdown by component and a single optional suggestion for splitting a large change. This advisory leaves findings and exit codes unchanged.
+
 ## v2.15.0 (2026-12-24) — Pack contracts and Python analysis
 
 - Every built-in rule now has a positive example and controls for near misses, disabled rules, project selection and unsupported events. File rules also check equivalent write and edit results. The release checklist runs these cases against the wheel on Python 3.14.

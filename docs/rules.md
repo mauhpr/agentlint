@@ -197,16 +197,16 @@ Tracks file edits and test runs. Fires through two channels:
 2. **Commit boundary** (PreToolUse): fires once per
    `git commit` attempt when the agent has crossed the threshold without
    running tests. `git commit --amend --no-edit` is skipped (no new
-   content). Resets after a successful test run. A fresh
-   evidence receipt (written by AgentLint or another tool) newer than the
-   last edit also satisfies the check, and the warning cites the latest
-   evidence.
+   content). A fresh matching test receipt newer than the last edit also
+   satisfies the check.
 
 The count is scoped to the agent, session and Git worktree. Warnings show
 three example paths. For the full list use
 `agentlint status --diagnostics --session-id SESSION`.
-Only verified passes reset the counter. Collection, dry runs, failed, skipped
-and inconclusive tests leave the reminder in place.
+Only verified passes reset the counter. With `projects` or `evidence.suites`
+configured, each pass clears only the edits it covers. Commit warnings name
+the projects still awaiting tests and suggest configured commands when available.
+Collection, dry runs, failed, skipped and inconclusive tests leave the reminder in place.
 See [test evidence](approvals-and-evidence.md#evidence) for supported runners,
 instrumentation results and project commands.
 
@@ -280,6 +280,7 @@ The action proceeds in standard mode. Split a distinct responsibility into anoth
 - `allow_paths` — Skip this rule for matching files (e.g., `["**/hybrid_parser.py"]`)
 - `exempt_test_files` defaults to `true`. Set it to `false` to enforce the limit on test files.
 - `test_file_patterns` replaces the default [test filename patterns](#no-large-diff) for this rule.
+- `exempt_native_test_roots` also exempts [native test helpers](#native-test-helpers) when enabled. The default is `false`.
 - `exempt_json_data` — Exempt `.json` files whose content parses as valid JSON (default: `true`). Set `false` to count their lines too. Other rules still inspect JSON content.
 
 ### `no-compromised-dependency`
@@ -563,6 +564,12 @@ Renamed scopes or changed conditions can require manual verification. The
 JavaScript and TypeScript check looks for the loss of all local handling
 patterns, including `.catch()`.
 
+If handling may have moved, CI shows the original location and candidate
+calls or conditions in the changed code. An imported helper may lead to a
+validation site in another inspected Python file. Treat these locations as
+review prompts. Check the arguments, failure paths and caller behavior before
+concluding that a replacement is equivalent.
+
 If either Python snapshot fails to parse, the rule reports incomplete analysis. If the original guard is known and the edited file cannot be parsed, the rule warns that the guard still needs verification. The line number on a removal refers to the original file.
 
 ### `no-file-creation-sprawl`
@@ -592,11 +599,31 @@ exempt by default — a single migration is one conceptual unit even at
 - `max_lines_added` — Maximum lines added (default: `200`)
 - `max_lines_removed` — Maximum lines removed (default: `100`)
 - `exempt_test_files` — Skip test files (default: `true`)
+- `exempt_native_test_roots` also exempts native test helpers when enabled. The default is `false`.
 - `test_file_patterns` replaces the default basename patterns. Both size rules recognize `test_*`, `*_test.*`, `*.spec.*`, `*.test.*`, `*_spec.*`, `conftest.py` and names ending in `Test` or `Tests` before `.kt`, `.swift` or `.java`. For example, `SessionUITests.swift` is exempt while `SessionTestHelper.kt` is checked.
 - `migration_paths` — Path fragments for migration exemption
   (default: `["alembic/versions/", "migrations/versions/", "db/migrate/"]`).
   Honors a top-level `migration_paths` global config too — same key as
   `no-dangerous-migration` so you only configure it once.
+
+#### Native test helpers
+
+Both size rules use test filenames by default. Enable directory matching for
+helpers such as `AppTests/Server.swift` and `src/androidTest/java/Server.kt`
+with the following setting.
+
+```yaml
+rules:
+  exempt_native_test_roots: true
+```
+
+For Swift, a directory name must end in `Tests`. For Java and Kotlin, the
+source set must be `src/test`, `src/androidTest`, `src/testFixtures`,
+`src/commonTest`, `src/jvmTest` or `src/iosTest`. A production path such as
+`src/main/java/Server.kt` keeps its checks. A per-rule
+`exempt_native_test_roots` setting overrides the global one. Setting
+`exempt_test_files: false` on a size rule includes all test files for that rule.
+Other checks still inspect these files.
 
 ### `self-review-prompt`
 
@@ -638,6 +665,11 @@ in `upgrade()`, the rule looks for a direct `op.create_table()` with the same
 literal table and schema in `downgrade()`. A dynamic identifier or an
 indirect rollback needs manual verification. Matching a name does not
 establish data recovery.
+
+When an `op.alter_column(..., nullable=False)` follows a literal SQL
+`UPDATE` on the same schema, table and column in the upgrade, the warning
+can show both line numbers. Check the order and whether the update covers
+all existing rows. The backfill hint keeps the warning active.
 
 Python syntax distinguishes operations from comments and strings, and
 preserves the line of a call with nested arguments. If the file cannot
@@ -864,6 +896,11 @@ Blocks file writes via Bash commands, enforcing use of the Write/Edit
 tools instead. Detects: `cat >`, `echo >`, `tee`, `sed -i`, `cp`, `mv`,
 `perl -pi`, `awk >`, `dd of=`, `python -c ... open(...).write()`, and
 heredocs.
+
+AWK comparisons such as `awk 'NR > 1 {print $1}' report.tsv` are reads.
+Output from `print` or `printf` redirected to a file is checked separately
+from shell redirects. A diagnostic sent to stderr with `>&2` duplicates a
+descriptor. Any actual file target in the same command is still checked.
 
 **Activation:** this ERROR rule belongs to the opt-in `security` pack. Add `security` to the packs you have chosen; for a project using only the core and security packs:
 

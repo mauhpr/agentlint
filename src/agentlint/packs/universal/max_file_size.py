@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import PurePath
 
+from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.file_patterns import exempt_test_file
 
@@ -31,7 +32,8 @@ class MaxFileSize(Rule):
             return []
 
         rule_config = context.config.get(self.id, {})
-        if exempt_test_file(context.file_path, rule_config):
+        native_roots = get_rule_setting(context.config, self.id, "exempt_native_test_roots", False)
+        if exempt_test_file(context.relative_file_path, rule_config, native_roots=native_roots):
             return []
 
         # JSON is structured data: pretty-printing a receipt must not turn it

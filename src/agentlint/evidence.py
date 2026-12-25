@@ -16,9 +16,13 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from agentlint.runners import GRADLE_TEST_TASK, identify_runner
 from agentlint.utils.shell import Operation, split_operations
+
+if TYPE_CHECKING:
+    from agentlint.verification import ScopedRun
 
 KINDS = ("test-run", "review", "deploy-verified")
 LEVEL_LABELS = {
@@ -187,7 +191,9 @@ def _report(command: str, response: dict, runner: str) -> TestAssessment | None:
             return TestAssessment(command, "skipped", "Instrumentation ran zero tests")
         return TestAssessment(command, "passed")
     if runner in {"connected", "gradle"}:
-        tasks = re.findall(r"(?m)^> Task (\S+)(?: ([A-Z-]+))?[ \t]*$", output)
+        tasks = re.findall(
+            r"(?m)^[ \t]*(?:> Task[ \t]+|(?=:))(\S+)[ \t]+([A-Z-]+)[ \t]*\r?$", output
+        )
         for task, status in tasks:
             if GRADLE_TEST_TASK.fullmatch(task.split(":")[-1]) and status in {
                 "NO-SOURCE",
@@ -227,8 +233,14 @@ def assess_test_run(context) -> TestAssessment | None:
     from agentlint.models import HookEvent
 
     command = context.command or ""
-    commands = context.config.get("_evidence", {}).get("test_commands", [])
+    settings = context.config.get("_evidence", {})
+    commands = settings.get("test_commands", [])
     commands = tuple(commands) if isinstance(commands, list) else ()
+    commands += tuple(
+        suite["command"]
+        for suite in settings.get("suites", [])
+        if suite["command"] == command.strip()
+    )
     operations = split_operations(command) or []
     runners = [
         identify_runner(list(op.words), commands) if op.kind != "display" else None
@@ -304,6 +316,7 @@ def write_receipt(
     producer: str = "agentlint",
     agent_id: str | None = None,
     result: str | None = None,
+    scoped_run: ScopedRun | None = None,
 ) -> Path:
     if kind not in KINDS:
         raise ValueError(f"unknown receipt kind '{kind}'")
@@ -325,6 +338,14 @@ def write_receipt(
     }
     if result is not None:
         receipt["result"] = result
+    if scoped_run is not None:
+        receipt.update(
+            git_sha=scoped_run.revision,
+            projects=list(scoped_run.projects),
+            project_snapshots=scoped_run.snapshots,
+            scope_reason=scoped_run.reason,
+            capture=scoped_run.capture,
+        )
     target = directory / f"{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}.json"
     tmp = target.with_suffix(".tmp")
     tmp.write_text(json.dumps(receipt, sort_keys=True))
@@ -388,6 +409,7 @@ def find_receipts(
                 or (session_id is not None and data.get("agent_id") != agent_id)
                 or (kind == "test-run" and not _passed(data))
                 or created < oldest
+                or created > now
                 or (since is not None and created < since)
                 or (data.get("git_sha") and head and data["git_sha"] != head)
                 or (isinstance(data.get("exit_code"), int) and data["exit_code"] != 0)

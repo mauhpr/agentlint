@@ -138,6 +138,12 @@ failure means the proposed patch could not be interpreted safely; fix its order,
 syntax, anchors or project boundary before retrying. Neither result is a test
 failure.
 
+Hook denials also show the running AgentLint version, adapter and a short
+decision ID. Check the version in the denial when the CLI on your path differs
+from a project pin. A local diagnostic bundle written during the same call
+contains the same ID. A new check receives a new ID. No lookup service or
+additional recording is involved.
+
 An interpreter, dependency, cache-permission or sandbox error comes from the
 tool's execution environment. Keep that error and exit status when reporting
 the result; do not infer that the code failed its tests or that verification
@@ -276,6 +282,38 @@ rule IDs, and the Codex output validation result. It omits raw command
 arguments, prompts, file contents, paths, rule messages and credentials.
 Review the file before sharing it. Diagnostic files are written with
 owner-only permissions.
+
+### Reproduce a shell decision
+
+For a Claude or Codex `PreToolUse` shell call, add `--replay-sample` to opt in
+to a synthetic example. Keep your original input local. The following commands
+use Codex and a private temporary directory. Run them in a trusted checkout
+with the policy you want to compare.
+
+```sh
+dir="$(mktemp -d)"
+agentlint check --event PreToolUse --adapter codex \
+  --diagnostic-bundle "$dir/diagnostic.json" --replay-sample < hook-input.json
+jq '.replay_sample' "$dir/diagnostic.json"
+```
+
+The sample is always labeled `partial` or `unavailable`. Supported operations
+include simple AWK, sed, search and output commands. AgentLint constructs a
+new example with synthetic values. It can preserve separators, redirections
+and some quoting. A different path, operation or argument may change the
+decision. Unsupported input has no payload.
+
+Review the sample. Send only its payload back to the hook checker as JSON.
+Use `--adapter claude` in both commands for a Claude sample.
+
+```sh
+jq -e '.replay_sample.payload // empty' "$dir/diagnostic.json" > "$dir/example.json" &&
+  agentlint check --event PreToolUse --adapter codex < "$dir/example.json"
+```
+
+Compare the decision and rule IDs with the original before sharing an
+example. The checker inspects the sample as data. Never execute the embedded
+shell text. A successful process exit can still carry a JSON denial.
 
 New session recordings and AgentChute event summaries likewise omit raw Bash
 arguments, prompt text, file paths, search queries, URLs and task descriptions.

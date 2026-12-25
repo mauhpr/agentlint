@@ -10,6 +10,7 @@ from pathlib import Path
 
 from agentlint.core.analysis import scoped_statements
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
+from agentlint.packs.quality.guard_sites import GuardIndex, local_sites
 
 _FILE_TOOLS = {"Write", "Edit"}
 
@@ -296,6 +297,7 @@ class NoErrorHandlingRemoval(Rule):
         if not rule_config.get("enabled", True):
             return []
 
+        review = {}
         if file_path.endswith(".py"):
             old = context.analysis.python_tree(old_content, self.id, file_path, snapshot="before")
             new = context.analysis.python_tree(new_content, self.id, file_path)
@@ -319,13 +321,14 @@ class NoErrorHandlingRemoval(Rule):
                 if not context.related_files
                 or not _verified_relocation(context, old, new, guard, relocated)
             ]
+            review = local_sites(file_path, old_content, new_content, new, locations)
         else:
             match = _js_guard(old_content)
             if match is None or _js_guard(new_content):
                 return []
             locations = [(old_content.count("\n", 0, match.start()) + 1, "handler", "")]
         previous = old_content.splitlines()
-        return [
+        findings = [
             Violation(
                 rule_id=self.id,
                 message=(
@@ -336,6 +339,7 @@ class NoErrorHandlingRemoval(Rule):
                 severity=self.severity,
                 file_path=file_path,
                 line=line,
+                review_sites=review.get(line, []),
                 suggestion=(
                     "Verify equivalent handling in the called helper. This per-file "
                     "check cannot establish removal across files. Preserve the guard "
@@ -344,3 +348,11 @@ class NoErrorHandlingRemoval(Rule):
             )
             for line, kind, scope in sorted(locations)
         ]
+        if review and context.ci_scan is None:
+            index = GuardIndex()
+            index.add(file_path, context.analysis, old_content, new_content)
+            for path, text in context.related_files.items():
+                if path != file_path:
+                    index.add(path, context.analysis, None, text)
+            index.annotate(findings, context.project_dir)
+        return findings

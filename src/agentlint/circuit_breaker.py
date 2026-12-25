@@ -23,7 +23,13 @@ logger = logging.getLogger("agentlint")
 # Security-critical rules that must never be degraded or suppressed by default.
 # Users may extend this via the ``circuit_breaker.never_degrade`` config key —
 # values are merged with the defaults so security rules cannot be removed.
-_CB_NEVER_DEGRADE: set[str] = {"no-secrets", "no-env-commit"}
+_CB_NEVER_DEGRADE: set[str] = {
+    "no-secrets",
+    "no-env-commit",
+    "no-bash-file-write",
+    "file-scope",
+    "cicd-pipeline-guard",
+}
 
 
 def _resolve_never_degrade(rules_config: dict) -> set[str]:

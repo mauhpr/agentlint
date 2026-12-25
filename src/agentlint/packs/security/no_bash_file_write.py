@@ -364,6 +364,10 @@ _DEFAULT_SAFE_PATTERNS = [
 ]
 
 # --- File-write patterns in Bash commands ---
+# When a compound statement cannot be split, remove only a complete literal
+# descriptor duplication or close. A pathname such as >&2log still opens a file.
+_FD_DUPLICATION = re.compile(r"(?<!>)>&[ \t]*(?:[0-9]+|-)(?=$|[\s;&|)])")
+
 # Each tuple: (compiled_regex, human-readable label).
 _WRITE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # cat/echo/printf redirecting to a file.
@@ -598,12 +602,19 @@ class NoBashFileWrite(Rule):
         violations: list[Violation] = []
 
         for pattern, label in _WRITE_PATTERNS:
+            candidate = stripped
+            if label == "redirect (>/>>)":
+                if operations and binary in {"cat", "echo", "printf"}:
+                    # output_redirects already checked the shell operands.
+                    # A quoted argument or a duplicate descriptor is not a path.
+                    continue
+                candidate = _FD_DUPLICATION.sub(" ", stripped)
             finding = _python_finding(command) if label == "python -c write" else None
             # Python code lives in quoted arguments; inspect syntax, never execute it.
             matched = (
                 finding is not None
                 if label == "python -c write"
-                else bool(pattern.search(stripped))
+                else bool(pattern.search(candidate))
             )
             if matched:
                 # Heredocs inside $(cat <<'EOF' ...) are command substitution

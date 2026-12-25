@@ -62,6 +62,42 @@ def _strip_wrappers(words: list[str]) -> list[str]:
     return words
 
 
+_DIRECTORY_OPTIONS = {
+    "uv": {"--directory"},
+    "npm": {"--prefix"},
+    "yarn": {"--cwd"},
+    "pnpm": {"--dir", "-C"},
+    "swift": {"--package-path"},
+    "gradle": {"-p", "--project-dir"},
+    "gradlew": {"-p", "--project-dir"},
+    "make": {"-C", "--directory"},
+}
+
+
+def runner_directory(binary: str, args: list[str]) -> str | None:
+    """Return '.' for no override and None for an ambiguous directory selection."""
+    options = _DIRECTORY_OPTIONS.get(binary)
+    if not options:
+        return "."
+    if binary == "uv" and args[:1] == ["run"]:
+        # Arguments following the wrapped executable belong to that executable.
+        args = args[1:]
+        args = args[: len(args) - len(_skip_options(args))]
+    directory = None
+    words = iter(args)
+    for word in words:
+        if word == "--":
+            break
+        option, equals, value = word.partition("=")
+        if option in options:
+            if directory is not None:
+                return None
+            directory = value if equals else next(words, "")
+            if not directory or directory.startswith("-"):
+                return None
+    return directory or "."
+
+
 _NON_EXECUTION = {
     "--collect-only",
     "--co",
@@ -174,12 +210,15 @@ def identify_runner(words: list[str], commands: tuple[str, ...] = ()) -> str | N
         return binary
     if re.fullmatch(r"python(3(\.\d+)?)?", binary) and args[:2] == ["-m", "pytest"]:
         return "pytest"
-    if (
-        binary == "make"
-        and "-n" not in args
-        and any(re.fullmatch(r"test[\w-]*|check", a) for a in args)
-    ):
-        return binary
+    if binary == "make":
+        if any(
+            a in {"--just-print", "--recon", "--question", "--touch"}
+            or re.fullmatch(r"-[a-zA-Z]*[nqt][a-zA-Z]*", a)
+            for a in args
+        ):
+            return None
+        if any(re.fullmatch(r"test[\w-]*|check", a) for a in args):
+            return binary
     if binary in {"npm", "pnpm", "yarn", "bun"}:
         args = _skip_options(args)
         if args[:1] in (["run"], ["run-script"]):

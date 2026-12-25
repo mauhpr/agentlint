@@ -11,7 +11,7 @@ def output_redirects(op: Operation) -> list[str]:
     paths = []
     for operator, target in op.redirects:
         redirect = operator.lstrip("0123456789")
-        if redirect not in {">", ">>", "&>", "&>>", ">&"}:
+        if redirect not in {">", ">>", ">|", "&>", "&>>", ">&"}:
             continue
         if redirect == ">&" and (target.isdigit() or target == "-"):
             continue
@@ -27,6 +27,8 @@ def write_operands(op: Operation) -> tuple[str, list[str]] | None:
     binary, args = words[0].rsplit("/", 1)[-1], words[1:]
     if binary == "sed":
         return _sed_outputs(args)
+    if binary in {"awk", "gawk", "nawk", "mawk"}:
+        return _awk_outputs(args)
     if binary not in {"cp", "mv", "tee"}:
         return None
 
@@ -43,6 +45,65 @@ def write_operands(op: Operation) -> tuple[str, list[str]] | None:
         if not arg.startswith("-") or arg == "-":
             files.append(arg)
     return binary, files if binary == "tee" else files[-1:]
+
+
+_AWK_TOKEN = re.compile(
+    r'"(?:[^"\\\n]|\\.)*"|(?:^|~)[ \t]*/(?:[^/\\\n]|\\.)*/|#[^\n]*|'
+    r"[A-Za-z_]\w*|>>|>=|\|\||[^ \t\r]",
+    re.MULTILINE,
+)
+_AWK_LITERAL_TARGET = re.compile(r'[ \t]*"([^"\\\n]+)"[ \t]*(?=[;}#\n]|$)')
+
+
+def _awk_outputs(args: list[str]) -> tuple[str, list[str]] | None:
+    """A bare > redirects only at the outer level of a print/printf statement.
+
+    The shell redirects are checked separately. Keep conservative handling for
+    unmodelled programs and computed destinations.
+    """
+    tokens = iter(args)
+    for arg in tokens:
+        if arg in {"-F", "-v"}:
+            next(tokens, None)
+        elif arg.startswith(("-F", "-v")):
+            continue
+        elif arg == "--":
+            program = next(tokens, "")
+            break
+        elif arg.startswith("-"):
+            return None
+        else:
+            program = arg
+            break
+    else:
+        return None
+
+    outputs = []
+    printing = False
+    depth = 0
+    previous = ""
+    program = program.replace("\\\n", "")
+    for match in _AWK_TOKEN.finditer(program):
+        token = match[0]
+        if token == "system" or (printing and token == "|"):
+            return None
+        if token in {'"', "\\"} or (token == "/" and not re.search(r"[\w)\]]$", previous)):
+            # Keep ambiguous literals on the conservative text path.
+            return None
+        previous = token
+        if token in {"(", "["}:
+            depth += 1
+        elif token in {")", "]"}:
+            depth -= 1
+        elif not depth:
+            if token in {"print", "printf"}:
+                printing = True
+            elif token in {";", "{", "}", "\n"}:
+                printing = False
+            elif printing and token in {">", ">>"}:
+                target = _AWK_LITERAL_TARGET.match(program, match.end())
+                outputs.append(target[1] if target else "<computed AWK output>")
+    return None if depth else ("awk output", outputs)
 
 
 def _sed_outputs(args: list[str]) -> tuple[str, list[str]]:

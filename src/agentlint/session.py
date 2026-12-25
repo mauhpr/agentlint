@@ -98,8 +98,9 @@ def native_key(platform: str, identity: str) -> str:
     return platform + "-" + hashlib.sha256(identity.encode()).hexdigest()
 
 
-def operation_workspace(context, test_command: str | None = None) -> str | None:
+def operation_directory(context, test_command: str | None = None) -> Path | None:
     """Resolve the literal cd and git -C chain leading to a test or commit."""
+    from agentlint.runners import runner_directory
     from agentlint.utils.shell import split_operations, unwrap_simple_command
 
     directory = Path(context.working_directory or context.project_dir)
@@ -119,21 +120,10 @@ def operation_workspace(context, test_command: str | None = None) -> str | None:
         if test_command:
             if op.text != test_command:
                 continue
-            if binary in {"uv", "npm", "yarn", "pnpm", "gradle", "gradlew", "swift"}:
-                options = {
-                    "uv": {"--directory"},
-                    "npm": {"--prefix"},
-                    "yarn": {"--cwd"},
-                    "pnpm": {"--dir", "-C"},
-                    "swift": {"--package-path"},
-                }.get(binary, {"-p", "--project-dir"})
-                for i, arg in enumerate(args):
-                    key, eq, value = arg.partition("=")
-                    if key in options:
-                        if not eq and i + 1 == len(args):
-                            return None
-                        directory = directory / (value if eq else args[i + 1])
-                        break
+            override = runner_directory(binary, args)
+            if override is None:
+                return None
+            directory /= override
         else:
             if binary != "git":
                 continue
@@ -147,23 +137,37 @@ def operation_workspace(context, test_command: str | None = None) -> str | None:
             directory = target
         if any(c in str(directory) for c in "$`*?"):
             return None
-        root = workspace_dir(str(directory), str(directory))
-        if not (Path(root) / ".git").exists() and directory.resolve().is_relative_to(
-            Path(context.project_dir).resolve()
-        ):
-            return str(Path(context.project_dir).resolve())
-        return root
+        return directory.resolve()
     return None
 
 
-def drift_diagnostics(project_dir: str, session_id: str | None, platform: str | None) -> list[dict]:
-    """Read only the selected session and worktree. Never enumerate unrelated sessions."""
+def operation_workspace(context, test_command: str | None = None) -> str | None:
+    """Preserve the effective directory until the caller needs its enclosing worktree."""
+    directory = operation_directory(context, test_command)
+    if directory is None:
+        return None
+    root = workspace_dir(str(directory))
+    if not (Path(root) / ".git").exists() and directory.is_relative_to(
+        Path(context.project_dir).resolve()
+    ):
+        return str(Path(context.project_dir).resolve())
+    return root
+
+
+def session_keys(session_id: str | None, platform: str | None = None) -> set[str]:
+    """Resolve the keys for a selected host session."""
     keys = {_session_key()}
     if session_id:
         keys = {session_id} if session_id == _session_key() else set()
         keys.update(
             native_key(p, session_id) for p in ([platform] if platform else ["claude", "codex"])
         )
+    return keys
+
+
+def drift_diagnostics(project_dir: str, session_id: str | None, platform: str | None) -> list[dict]:
+    """Read only the selected session and worktree. Never enumerate unrelated sessions."""
+    keys = session_keys(session_id, platform)
     groups = []
     root = workspace_dir(project_dir)
     keys.update(child.stem for key in tuple(keys) for child in _drift_files(key))
@@ -180,6 +184,7 @@ def drift_diagnostics(project_dir: str, session_id: str | None, platform: str | 
                             "_test_results", dict(passed=0, failed=0, skipped=0, unknown=0)
                         ),
                         test_reasons=state.get("_test_reasons", {}),
+                        project_tests=state.get("_project_tests", {}),
                     )
                 )
     return groups

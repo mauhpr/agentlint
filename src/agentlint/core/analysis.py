@@ -7,7 +7,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 
-def scoped_statements(tree: ast.Module) -> Iterator[tuple[tuple[str, ...], ast.AST]]:
+def scoped_statements(tree: ast.AST) -> Iterator[tuple[tuple[str, ...], ast.AST]]:
     """Yield statements in source order with their lexical class and function path."""
     pending: list[tuple[tuple[str, ...], ast.AST]] = [((), tree)]
     while pending:
@@ -46,6 +46,11 @@ class FileAnalysis:
     snapshot: str = "after"
     diagnostics: list[AnalysisDiagnostic] = field(default_factory=list)
     _trees: dict[str, ast.Module | tuple[str, int | None]] = field(default_factory=dict, repr=False)
+
+    def parsed_tree(self, source: str) -> ast.Module | None:
+        """Only expose a tree successfully inspected by a selected rule."""
+        tree = self._trees.get(source)
+        return tree if isinstance(tree, ast.Module) else None
 
     def python_tree(
         self,

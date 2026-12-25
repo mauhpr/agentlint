@@ -106,7 +106,7 @@ sequenceDiagram
   CLI-->>Agent: platform-specific allow/block/warn response
 ```
 
-ERROR rules can block an action on `PreToolUse`. WARNING rules advise the agent. INFO rules show in reports. The circuit breaker can degrade noisy rules over a session; `no-secrets`, `no-env-commit`, required workspace rules and locked organization rules are never degraded.
+ERROR rules can block an action on `PreToolUse`. WARNING rules advise the agent. INFO rules show in reports. The [circuit breaker](configuration.md#circuit-breaker) can lower severity for noisy rules. The built-in file and secret protections listed there, required workspace rules and locked organization rules retain their severity.
 
 For shell commands, the engine first parses the command into operations with `utils/shell.py`. Built-in operation guards evaluate the state-changing operations (and `no-destructive-commands`, `no-force-push` and `no-push-to-main` evaluate each operation separately). Credential, file-write, custom and organization rules always see the original command.
 

@@ -88,10 +88,9 @@ class CicdPipelineGuard(Rule):
                     severity=Severity.ERROR,
                     file_path=file_path,
                     suggestion=(
-                        f"CI/CD pipeline changes can introduce supply-chain vulnerabilities. "
-                        f"To allow this file for the session, set "
-                        f"session_state['approved_cicd_files'] = ['{file_path}']. "
-                        f"For a permanent bypass, add to cicd-pipeline-guard.allowed_files in agentlint.yml."
+                        "Ask a person to review the workflow and grant a short-lived "
+                        "cicd-edit approval if appropriate. Only a trusted integration "
+                        "should supply approved_cicd_files."
                     ),
                 )
             ]

@@ -255,7 +255,7 @@ def is_readonly_psql_command(command: str, project_dir: str) -> bool:
 from dataclasses import dataclass, field  # noqa: E402
 
 _CONTROL_OPS = ("&&", "||", ";", "|", "&")
-_REDIRECT_RE = re.compile(r"^(\d*)(>>|>&|>|<&|<|&>>|&>)$")
+_REDIRECT_RE = re.compile(r"^(\d*)(>>|>&|>\||>|<&|<|&>>|&>)$")
 _BRACE_NAMES = re.compile(r"\{\w[\w.-]*(?:,\w[\w.-]*)+\}")
 
 
@@ -368,7 +368,7 @@ def _tokenize(command: str, *, for_writes: bool = False) -> list[tuple[str, bool
             if in_word and c in "<>" and joined.isdigit() and command[i - 1].isdigit():
                 fd, word, in_word, op_start = joined, [], False, word_start
             flush()
-            for op in ("&>>", ">>", ">&", "<&", "&>", "&&", "||", "<<"):
+            for op in ("&>>", ">>", ">&", ">|", "<&", "&>", "&&", "||", "<<"):
                 if command.startswith(op, i):
                     if op == "<<":
                         return None  # heredocs are not modelled
@@ -481,7 +481,7 @@ def _classify(words: list[str], redirects: list[tuple[str, str]]) -> str:
     binary = unwrapped[0].rsplit("/", 1)[-1]
     args = unwrapped[1:]
     writes_file = any(
-        op.lstrip("0123456789&") in {">", ">>"} and target != "/dev/null"
+        op.lstrip("0123456789&") in {">", ">>", ">|"} and target != "/dev/null"
         for op, target in redirects
     )
     if binary in _DISPLAY_BINARIES:

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 
+from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.file_patterns import exempt_test_file
 
@@ -82,7 +83,8 @@ class NoLargeDiff(Rule):
                 return []
 
         # Exempt test files — comprehensive tests should not be penalized
-        if exempt_test_file(context.file_path, rule_config):
+        native_roots = get_rule_setting(context.config, self.id, "exempt_native_test_roots", False)
+        if exempt_test_file(context.relative_file_path, rule_config, native_roots=native_roots):
             return []
 
         # Exempt migrations — a 220-line Alembic migration is a single
