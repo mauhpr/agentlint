@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v2.16.1 (2026-12-25) — Git inputs, moves and review accuracy
+
+- With `--require-complete`, an external check that cannot verify its checkout against the staged or committed input marks the scan incomplete and exits 1. JSON retains the checkout result and explains the mismatch. Default scans still report the checkout result.
+- Project checks run once when a watched path is deleted or either side of a rename matches. File commands only run on surviving text files. Use explicit `Delete` and `Rename` triggers to select path transitions.
+- Python checks distinguish instructions such as updating a preview from unsafe SQL construction using the expression, query clauses and execution context.
+- Codex moves count changed lines and compare guards across the move. Whole-file deletions get one guard review prompt, with a narrow exception for ignored, untracked temporary output.
+- Review scope groups related source names across platforms and shows the files and evidence behind each group. Split suggestions remain informational.
+
 ## v2.16.0 (2026-12-24) — Project test evidence and review context
 
 - Hook denials identify the engine, adapter and decision ID. Add `--replay-sample` to `check --diagnostic-bundle PATH` to include a synthetic input for supported shell operations.
