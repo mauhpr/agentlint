@@ -294,6 +294,18 @@ class Violation:
         return result
 
 
+@dataclass(frozen=True)
+class FileMove:
+    """One inspected move, shared by the separate source and destination checks."""
+
+    source: str
+    destination: str
+    before: str | None
+    after: str
+    added: int
+    removed: int
+
+
 @dataclass
 class RuleContext:
     """Context passed to rules during evaluation."""
@@ -335,6 +347,7 @@ class RuleContext:
     # A native edit could not be previewed exactly. Check the observed file after the tool.
     deferred_edit: bool = False
     scoped_run: ScopedRun | None = None
+    file_move: FileMove | None = field(default=None, repr=False)
 
     @property
     def file_path(self) -> str | None:

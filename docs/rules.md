@@ -570,6 +570,12 @@ validation site in another inspected Python file. Treat these locations as
 review prompts. Check the arguments, failure paths and caller behavior before
 concluding that a replacement is equivalent.
 
+A Codex whole-file deletion produces one review prompt for the removed
+protections. The rule skips that prompt for ignored, untracked output under
+`test-results`, `test-output`, `tmp` or `.tmp` if Git confirms no staged
+change. Edits to surviving code, tracked deletions and the separate
+large-deletion warning keep their checks.
+
 If either Python snapshot fails to parse, the rule reports incomplete analysis. If the original guard is known and the edited file cannot be parsed, the rule warns that the guard still needs verification. The line number on a removal refers to the original file.
 
 ### `no-file-creation-sprawl`
