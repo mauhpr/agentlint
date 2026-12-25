@@ -115,8 +115,9 @@ def _sql_expression(node: ast.expr, keyword: str, parents: dict[ast.AST, ast.AST
             )
         )
     return bool(
-        re.search(
-            r"\b(?:TABLE|INDEX|VIEW|SCHEMA|DATABASE|TRIGGER|PROCEDURE|FUNCTION|SEQUENCE|ROLE|USER|TYPE)\b",
+        re.match(
+            r"(?:(?:OR\s+REPLACE|GLOBAL|LOCAL|TEMP(?:ORARY)?|VIRTUAL|UNLOGGED|UNIQUE|MATERIALIZED)\s+)*"
+            r"(?:TABLE|INDEX|VIEW|SCHEMA|DATABASE|TRIGGER|PROCEDURE|FUNCTION|SEQUENCE|ROLE|USER|TYPE|EXTENSION|POLICY)\b",
             tail,
         )
     )

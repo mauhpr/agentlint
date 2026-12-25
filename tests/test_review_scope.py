@@ -52,11 +52,20 @@ def test_stack_uses_immediate_target_and_recomputes_after_retarget(root):
         },
     )
     git(root, "branch", "parent")
-    commit(root, {"src/new/api/feature.ts": "export const ready = true;\n"})
+    commit(
+        root,
+        {
+            "src/new/api/feature.ts": "export const ready = true;\n",
+            "mobile/ios/features/messages/tests/ComposeTests.swift": "// coverage\n",
+            "mobile/android/Main.kt": "// entry\n",
+        },
+    )
     child = review(root, "parent")
     assert child["advisory"] is None
     assert child["components"] == {
-        "src/new/api": {"authored": {"files": 1, "added": 1, "removed": 0}}
+        "src/new/api": {"authored": {"files": 1, "added": 1, "removed": 0}},
+        "mobile/ios": {"tests": {"files": 1, "added": 1, "removed": 0}},
+        "mobile/android": {"authored": {"files": 1, "added": 1, "removed": 0}},
     }
     retargeted = review(root)
     assert retargeted["base_sha"] != child["base_sha"] and retargeted["tip_sha"] == child["tip_sha"]
@@ -64,6 +73,10 @@ def test_stack_uses_immediate_target_and_recomputes_after_retarget(root):
     assert set(retargeted["groups"]) == {"messages", "reports"}
     assert "feature directory" in retargeted["groups"]["messages"]["evidence"]
     assert len(retargeted["groups"]["messages"]["files"]) == 12
+    assert retargeted["groups"]["messages"]["supporting_files"] == [
+        "mobile/ios/features/messages/tests/ComposeTests.swift"
+    ]
+    assert retargeted["groups"]["reports"]["supporting_files"] == []
     assert retargeted["advisory"]["severity"] == "info"
     text = CliRunner().invoke(
         main, ["ci", "--project-dir", str(root), "--diff", "trunk...HEAD", "--review-scope"]

@@ -64,6 +64,8 @@ def main() -> None:
                 "pythonpath=",
                 "tests/packs/test_contracts.py",
                 "tests/test_reliable_evaluation.py",
+                "tests/test_external_inputs.py",
+                "tests/test_patch_transitions.py",
                 "tests/test_semantic_packs.py",
                 "tests/test_project_evidence.py",
                 "tests/test_review_context.py",

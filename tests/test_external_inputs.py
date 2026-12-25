@@ -425,6 +425,8 @@ def test_deleted_path_with_checkout_copy_cannot_verify_removal(tmp_path):
         tmp_path,
         files={"catalog/item": "old"},
         config="""packs: [universal]
+projects:
+  catalog/: {}
 rules:
   cli-integration:
     commands:
@@ -448,6 +450,9 @@ rules:
     assert data["status"] == check["status"] == "incomplete"
     assert check["input_status"] == "mismatch"
     assert check["checkout_status"] == "passed"
+    [project] = data["project_verification"]
+    assert project["files"] == ["catalog/item"]
+    assert project["rules_evaluated"] == ["cli-integration"]
 
 
 def test_deleted_path_still_respects_rule_exclusions(tmp_path):
