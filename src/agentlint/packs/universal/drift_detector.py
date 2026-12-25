@@ -21,6 +21,7 @@ import time
 from pathlib import Path, PurePath
 
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
+from agentlint.project_tests import project_of, scoped, suite_commands
 
 _WRITE_TOOLS = {"Write", "Edit"}
 _BASH_TOOLS = {"Bash"}
@@ -63,10 +64,18 @@ class DriftDetector(Rule):
         from agentlint.evidence import assess_test_run
         from agentlint.session import _session_key, operation_workspace, workspace_dir
 
+        evidence_cfg = context.config.get("_evidence", {}) or {}
+        project_tests = scoped(evidence_cfg)
+        projects = evidence_cfg.get("_projects", [])
+        run = context.scoped_run
         assessment = None
         if context.tool_name in _BASH_TOOLS:
             if context.event != HookEvent.PRE_TOOL_USE:
-                assessment = assess_test_run(context)
+                if project_tests and run is None:
+                    from agentlint.verification import observe_run
+
+                    run = observe_run(context)
+                assessment = run.assessment if run else assess_test_run(context)
                 if not assessment:
                     return []
             worktree = operation_workspace(context, assessment.command if assessment else None)
@@ -100,6 +109,8 @@ class DriftDetector(Rule):
             "_drift_worktree",
             "_test_results",
             "_test_reasons",
+            "_project_edit_times",
+            "_project_tests",
         )
         previous = state.get("_drift_scope")
         if previous != scope:
@@ -126,22 +137,8 @@ class DriftDetector(Rule):
                     return []
                 from agentlint.evidence import describe, find_receipts
 
-                evidence_cfg = context.config.get("_evidence", {}) or {}
                 extra = evidence_cfg.get("receipts_dirs") or []
                 max_age = evidence_cfg.get("max_age")
-                # A passing test receipt newer than the last edit,
-                # possibly written by another tool, satisfies this check.
-                if find_receipts(
-                    worktree,
-                    kind="test-run",
-                    since=state.get("last_edit_ts"),
-                    extra_dirs=extra,
-                    max_age=max_age,
-                    session_id=session_id,
-                    agent_id=actor,
-                ):
-                    return []
-                state["_drift_warned_at_commit"] = True
                 latest = find_receipts(
                     worktree,
                     kind="test-run",
@@ -150,23 +147,45 @@ class DriftDetector(Rule):
                     session_id=session_id,
                     agent_id=actor,
                 )
-                evidence = (
-                    f" Latest evidence predates these edits — {describe(latest[0])}."
-                    if latest
-                    else " No test evidence found for this repository, worktree and session."
-                )
+                suggestion = "Run your test suite before committing — drift this large is a common source of regressions."
+                if project_tests:
+                    from agentlint.verification import uncovered_edits
+
+                    pending = uncovered_edits(worktree, evidence_cfg, state, latest)
+                    files_edited = len(pending)
+                    if files_edited <= threshold:
+                        return []
+                    owners = sorted({project_of(path, worktree, projects) for path in pending})
+                    labels = [owner if owner != "." else "worktree root" for owner in owners]
+                    evidence = f" Unverified projects: {', '.join(labels)}."
+                    commands = list(
+                        dict.fromkeys(
+                            cmd
+                            for owner in owners
+                            for cmd in suite_commands(evidence_cfg, owner)[:1]
+                        )
+                    )
+                    if commands:
+                        suggestion = "Review configured test commands: " + " · ".join(commands)
+                else:
+                    if latest and latest[0]["_created_ts"] >= (state.get("last_edit_ts") or 0):
+                        return []
+                    pending = state["edited_files"]
+                    evidence = (
+                        f" Latest evidence predates these edits — {describe(latest[0])}."
+                        if latest
+                        else " No test evidence found for this repository, worktree and session."
+                    )
+                state["_drift_warned_at_commit"] = True
                 return [
                     Violation(
                         rule_id=self.id,
                         message=(
                             f"Committing {files_edited} edits without running tests "
-                            "since last test run." + evidence + self._accounting(state)
+                            "since last test run." + evidence + self._accounting(state, pending)
                         ),
                         severity=self.severity,
-                        suggestion=(
-                            "Run your test suite before committing — drift this large "
-                            "is a common source of regressions."
-                        ),
+                        suggestion=suggestion,
                     )
                 ]
             return []
@@ -186,10 +205,26 @@ class DriftDetector(Rule):
                 "reason": assessment.reason,
                 "timestamp": time.time(),
             }
+            if run is not None:
+                last = state["_drift_last_test"]
+                last.update(
+                    projects=list(run.projects), scope_reason=run.reason, revision=run.revision
+                )
+                for project in run.projects or ("?",):
+                    state.setdefault("_project_tests", {})[project] = last
             if result == "passed":
-                state["edited_files"] = []
-                state["last_test_run"] = True
-                state["_drift_warned"] = False
+                if project_tests:
+                    if not run or not run.snapshots:
+                        return []
+                    state["edited_files"] = [
+                        path
+                        for path in state.get("edited_files", [])
+                        if project_of(path, worktree, projects) not in run.snapshots
+                    ]
+                else:
+                    state["edited_files"] = []
+                state["last_test_run"] = not state["edited_files"]
+                state["_drift_warned"] = len(state["edited_files"]) > threshold
                 state["_drift_warned_at_commit"] = False
                 return []
 
@@ -198,6 +233,13 @@ class DriftDetector(Rule):
             edited = set(state.get("edited_files", []))
             file_path = context.file_path or context.tool_input.get("file_path", "")
             if file_path and PurePath(file_path).suffix in extensions:
+                if project_tests:
+                    file_path = str(
+                        Path(context.working_directory or context.project_dir, file_path).resolve()
+                    )
+                    owner = project_of(file_path, worktree, projects)
+                    state.setdefault("_project_edit_times", {})[owner] = time.time()
+                    state["_drift_warned_at_commit"] = False
                 edited.add(file_path)
                 state["last_test_run"] = False
                 state["last_edit_ts"] = time.time()
@@ -224,7 +266,7 @@ class DriftDetector(Rule):
         return []
 
     @staticmethod
-    def _accounting(state: dict) -> str:
+    def _accounting(state: dict, pending: list[str] | None = None) -> str:
         last = state.get("_drift_last_test")
         reason = f" ({last['reason']})" if last and last.get("reason") else ""
         detail = (
@@ -232,7 +274,11 @@ class DriftDetector(Rule):
             if last
             else "No test run recognized in this session/worktree. "
         )
-        paths = sorted(state.get("edited_files", []))
+        if last and "projects" in last:
+            detail += "Test scope: " + (", ".join(last["projects"]) or "unknown") + ". "
+            if last.get("scope_reason"):
+                detail += last["scope_reason"] + ". "
+        paths = sorted(state.get("edited_files", []) if pending is None else pending)
         files = ", ".join(paths[:3])
         more = (
             f" (+{len(paths) - 3} more, see agentlint status --diagnostics --session-id <session>)"

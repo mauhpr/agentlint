@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -22,6 +23,16 @@ VALID_SEVERITY_MODES = {"strict", "standard", "relaxed"}
 
 # Rules that are disabled unless explicitly enabled in config.
 _DISABLED_BY_DEFAULT = {"git-checkpoint"}
+
+
+def project_prefix(relative: str, projects: Iterable[str]) -> str | None:
+    """Use the longest directory match for both packs and test evidence."""
+    path = os.path.normpath(relative).replace(os.sep, "/")
+    return max(
+        (name for name in projects if path.startswith(name.rstrip("/") + "/")),
+        key=lambda name: len(name.rstrip("/")),
+        default=None,
+    )
 
 
 @dataclass
@@ -111,16 +122,20 @@ class AgentLintConfig:
         except ValueError:
             return self.packs
 
-        best_match = ""
-        best_packs = None
-        for prefix, project_config in self.projects.items():
-            clean = prefix.rstrip("/")
-            if (relative.startswith(clean + "/") or relative.startswith(clean + os.sep)) and len(
-                clean
-            ) > len(best_match):
-                best_match = clean
-                best_packs = project_config.get("packs")
+        prefix = project_prefix(relative, self.projects)
+        best_packs = self.projects[prefix].get("packs") if prefix else None
         return with_core_packs(best_packs, self.exclude_packs) if best_packs else self.packs
+
+    @property
+    def hook_rules(self) -> dict:
+        """Pass the resolved project list and evidence options to the live evaluator."""
+        rules = dict(self.rules)
+        rules.pop("_evidence", None)
+        if self.circuit_breaker:
+            rules["_circuit_breaker_global"] = self.circuit_breaker
+        if self.evidence or self.projects:
+            rules["_evidence"] = {**self.evidence, "_projects": list(self.projects)}
+        return rules
 
     def with_packs(self, packs: list[str]) -> AgentLintConfig:
         """Return a copy with different packs."""
@@ -256,4 +271,15 @@ def load_config(project_dir: str, *, strict: bool = False) -> AgentLintConfig:
     """Load local policy, optionally composed with an explicitly selected workspace."""
     from agentlint.workspace import load_workspace_config
 
-    return load_workspace_config(project_dir, partial(_load_local_config, strict=strict))
+    config = load_workspace_config(project_dir, partial(_load_local_config, strict=strict))
+    for key in ("test_commands", "receipts_dirs"):
+        values = config.evidence.get(key, [])
+        if not isinstance(values, list) or any(
+            not isinstance(item, str) or not item.strip() for item in values
+        ):
+            raise ValueError(f"evidence.{key} must be a list of nonempty strings")
+    if "suites" in config.evidence:
+        from agentlint.project_tests import validate_suites
+
+        validate_suites(config.evidence["suites"], config.projects)
+    return config

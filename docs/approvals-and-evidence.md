@@ -150,7 +150,7 @@ evidence:
   test_commands: ["mobile/check.py", "python mobile/check.py"]
 ```
 
-Only a confirmed pass writes a test receipt and clears the reminder. Collection,
+Only a confirmed pass can write a test receipt or clear a reminder. Collection,
 listing and dry runs are excluded. Display commands, background jobs, recovery
 such as `pytest || true` and pipelines without verified pipefail cannot prove
 success. A host reporting only completion leaves the result unknown.
@@ -180,6 +180,52 @@ receipts remain visible through `agentlint evidence`.
 Absolute-path edits are attributed to the file's actual Git worktree, even when
 the selected project is a parent directory. Saving evidence or other non-code
 files does not advance the last code-edit timestamp.
+
+### Test evidence for each project
+
+When a repository declares `projects`, a passing docs test clears only the
+docs edits. A literal directory such as `cd api && pytest` or
+`npm --prefix docs/design test` can identify a declared project. The longest
+matching project directory owns each changed file. A bare root command has
+unknown scope until you declare what it covers.
+
+Use `evidence.suites` for commands run from the repository root. Each command
+is a single literal invocation. List every project it covers on the same
+entry. Use `.` for files outside the named projects.
+
+```yaml
+projects:
+  api/: {packs: [python]}
+  docs/design/: {packs: [frontend]}
+  shared/: {}
+evidence:
+  suites:
+    - command: uv run --directory api --locked pytest -q
+      projects: [api]
+    - command: python3 -I tools/check.py
+      projects: [api, shared]
+```
+
+In this example either command can verify `api`. Only the second verifies
+`shared`. A project listed in a suite requires an exact command match.
+Adding a filter such as `-k one_case` leaves that project unverified. The
+`test_commands` prefixes above identify runners but do not assign coverage.
+Without `projects` or `suites`, the original worktree-wide reminder applies.
+
+AgentLint fingerprints each project's changes against HEAD, including file
+modes, untracked files, deletions and both paths of a rename. When both hook
+events are available, the start and completion fingerprints must agree.
+Overlapping calls without distinct host IDs cannot establish a match. A
+completion-only observation is labeled `completion`. A missing revision,
+unreadable change or binary change leaves that project unverified.
+
+Use `agentlint evidence --session-id SESSION --json` to see the latest
+observed results in `session_project_tests` and the changed projects in
+`project_verification`. The latter reports the matching run or a reason
+and the configured commands to try. The CLI never runs those suggestions.
+An older receipt without a project fingerprint remains visible. It cannot
+clear a project reminder. These local records are advisory and rely on
+trusted hosts, receipt directories and project configuration.
 
 ### Local logs and JSON evidence
 

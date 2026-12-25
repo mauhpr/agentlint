@@ -12,6 +12,7 @@ from agentlint.core.analysis import FileAnalysis
 
 if TYPE_CHECKING:
     from agentlint.ci_changes import CIScan
+    from agentlint.verification import ScopedRun
 
 
 class Severity(Enum):
@@ -268,6 +269,8 @@ class Violation:
     # CI compares independent file snapshots without changing rule identity or approvals.
     comparison_key: str | None = field(default=None, repr=False, compare=False)
     status: str | None = field(default=None, compare=False)
+    # Additional source locations are review hints only. They never change a decision.
+    review_sites: list[dict] = field(default_factory=list, compare=False)
 
     def to_dict(self) -> dict:
         result = {
@@ -286,6 +289,8 @@ class Violation:
             result["policy_source"] = self.policy_source
         if self.status is not None:
             result["status"] = self.status
+        if self.review_sites:
+            result["review_sites"] = self.review_sites
         return result
 
 
@@ -329,6 +334,7 @@ class RuleContext:
     analysis: FileAnalysis = field(default_factory=FileAnalysis, repr=False, compare=False)
     # A native edit could not be previewed exactly. Check the observed file after the tool.
     deferred_edit: bool = False
+    scoped_run: ScopedRun | None = None
 
     @property
     def file_path(self) -> str | None:
