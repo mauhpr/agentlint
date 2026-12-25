@@ -286,6 +286,13 @@ class TestApplyCircuitBreaker:
         assert "no-secrets" in _CB_NEVER_DEGRADE
         assert "no-env-commit" in _CB_NEVER_DEGRADE
 
+    def test_file_boundaries_keep_blocking_after_repeated_events(self) -> None:
+        for rule in ("file-scope", "cicd-pipeline-guard", "no-bash-file-write"):
+            session = {}
+            for _ in range(12):
+                [finding] = apply_circuit_breaker([self._make_violation(rule_id=rule)], session, {})
+                assert finding.severity == Severity.ERROR
+
     def test_no_env_commit_never_degrades(self) -> None:
         """no-env-commit is also security-critical and never degrades."""
         session: dict = {}

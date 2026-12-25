@@ -10,6 +10,12 @@ from tests.test_shell_semantics import _rule_ids
     "command",
     [
         "sed -n '1p' README.md; wc -l example/.env",
+        "sed -n '1,12p' example.txt",
+        "sed -n '1,12p' example.txt; rg -i 'sample' example.txt",
+        "sed -n '1,12p' example.txt\nrg -i 'sample' example.txt",
+        "sed -n '1,12p' example.txt | grep -i 'sample'",
+        'export TEST_APP_API_KEY="${APP_API_KEY}"',
+        'env APP_API_KEY="$auth" pytest -q',
         "sed -n '1p' README.md; grep -n -i abc docs/README.md | head; ls docs/{a,b}",
         "sed -n '1p' README.md; grep -n -i abc docs/README.md | head",
         "sed -n '1p' example/.env; ls docs/{a,b}",
@@ -55,3 +61,7 @@ def test_target_directory_flags_are_writes(copy):
 def test_opaque_syntax_stays_conservative_with_literal_targets():
     assert {"no-env-commit", "no-bash-file-write"} <= _rule_ids("sed -i \"$script\" 'example/.env'")
     assert "no-env-commit" not in _rule_ids('sed -i "$script" /tmp/example; wc -l example/.env')
+
+
+def test_in_place_edit_still_denied_for_regular_files():
+    assert "no-bash-file-write" in _rule_ids("sed -i 's/a/b/' example.txt")

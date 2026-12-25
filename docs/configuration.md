@@ -222,7 +222,9 @@ If an ERROR rule keeps firing, the circuit breaker lowers it step by step
 (`ERROR → WARNING → INFO → off`) so a misfiring rule can't stall a session.
 Degraded findings are labelled, a notice explains how to re-enable the rule,
 and `agentlint report --summary` shows each rule's history. `no-secrets`,
-`no-env-commit`, required rules and organization rules never degrade.
+`no-env-commit`, `no-bash-file-write`, `file-scope`, `cicd-pipeline-guard`,
+required rules and organization rules never degrade. Repeating a denied write
+does not grant permission.
 
 ```yaml
 circuit_breaker:

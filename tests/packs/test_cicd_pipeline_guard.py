@@ -181,3 +181,5 @@ class TestCicdPipelineGuard:
         ctx = _ctx("Write", ".github/workflows/deploy.yml")
         violations = self.rule.evaluate(ctx)
         assert "approved_cicd_files" in violations[0].suggestion
+        assert "cicd-edit approval" in violations[0].suggestion
+        assert "session_state[" not in violations[0].suggestion
