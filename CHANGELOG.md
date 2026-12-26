@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v2.16.2 (2026-12-26) — Module checks and stacked pull requests
+
+- JavaScript and TypeScript checks now cover `.mjs`, `.cjs`, `.mts` and `.cts`. Removed handlers and large changes get the same checks as their `.js` and `.ts` counterparts. Filename conventions, custom extension lists and test and migration exemptions still apply.
+- The unused import check recognizes static ES imports and CommonJS bindings, including aliases. It checks references on the declaration line and skips comments, string examples and side-effect-only imports.
+- Use `agentlint ci --rule-coverage` to see how many files of each suffix completed the naming, unused import, handler and size checks.
+- `--review-scope` reports grouped and total path counts and lists `ungrouped_files` in JSON. A single shared word no longer assigns a supporting file to a multiword feature.
+- Repeat `--stack-parent REF` in base-to-tip order to see the largest additions and removals in the supplied ranges. The combined comparison still determines each finding, severity and CI result.
+
 ## v2.16.1 (2026-12-26) — Reliable project checks, shell decisions and test evidence
 
 - With `--require-complete`, an external check that cannot verify its checkout against the staged or committed input marks the scan incomplete and exits 1. JSON retains the checkout result and explains the mismatch. Default scans still report the checkout result.

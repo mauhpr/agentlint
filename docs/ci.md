@@ -15,6 +15,7 @@ agentlint ci --diff origin/main...HEAD    # a pull request's changes
 agentlint ci --review-scope --diff origin/parent...HEAD  # a stacked PR
 agentlint ci --staged --show-existing     # include unchanged findings in the text report
 agentlint ci --staged --require-complete  # fail when analysis cannot finish
+agentlint ci --staged --rule-coverage     # count completed checks by file suffix
 agentlint ci --format json
 ```
 
@@ -48,6 +49,21 @@ JSON reports `files_changed`, `files_evaluated`, `files_incomplete`, `files_bina
 are counted as unreadable. An evaluated file with one or more incomplete checks
 also counts once toward `files_incomplete`. Line totals include text deletions.
 
+### Which checks ran
+
+An evaluated file can be outside a rule's scope. Add `--rule-coverage` to see
+completed checks for each suffix. The JSON field `rule_coverage` contains
+`files_evaluated` and `checks` per suffix, using `(none)` for extensionless files.
+The four counters cover `naming-conventions`, `no-dead-imports`,
+`no-error-handling-removal` and `no-large-diff`. Each counts a file at most once,
+even when the check finds no issues. No source or paths are included in these counts.
+
+For example, a new `.mjs` file can receive a size check without a handler
+comparison because it has no prior content. Disabled rules, exemptions and
+incomplete checks do not increase their counters. A zero alone does not tell
+you why a rule did not run. Use `analysis_diagnostics` to investigate incomplete
+analysis. This report leaves `--require-complete` and exit codes unchanged.
+
 ### What still needs testing
 
 With [project test evidence](approvals-and-evidence.md#test-evidence-for-each-project)
@@ -77,12 +93,46 @@ test names in multiple components. New files such as `TrailStop` and
 `NativeStopMap` can join that group when only one feature shares the
 `StopMap` suffix. Other related names with the same final word can form
 one group. Screen and navigation edits, boards, fixtures and tests provide
-context.
+context. A supporting filename must match the complete multiword phrase,
+or have a matching directory. Ambiguous matches stay ungrouped.
+
+`grouped_count` counts distinct implementation and supporting paths.
+The sorted `ungrouped_files` list contains every remaining path, including
+unmatched binary and deleted files. Together they account for `total_count`
+using the same rename handling as the Git comparison. A path outside the
+suggested groups still contributes to the scan totals.
 
 When multiple groups remain, one informational suggestion names possible
 review boundaries and shows example paths. These are heuristics. Keep each
 outcome with the schema, clients and tests it requires.
 This report adds no violations and never changes severity or pass criteria.
+
+#### Compare an assembled stack
+
+Supply the intermediate PR tips in order from the target toward HEAD. For
+three PRs based on `main`, where `api` comes first and `client` builds on `api`,
+run the following command from the third branch.
+
+```bash
+agentlint ci --diff origin/main...HEAD \
+  --stack-parent origin/api --stack-parent origin/client --format json
+```
+
+This includes `--review-scope`. The first range starts at the merge base
+of the target and the first PR. Each later range starts at the preceding
+tip. Supply distinct intermediate commits in ancestor order. AgentLint
+never infers review boundaries or approval from individual commits.
+
+For each `no-large-diff` finding, `review_scope.stack.files` shows the largest
+nonzero `added` and `removed` counts independently, with `lines`, `base_sha`
+and `tip_sha` for each. Git renames are followed across ranges where available.
+If the counts cannot be determined, the entry has `status` set to
+`unavailable`. Only Git line counts are collected for these ranges. Rules
+and external checks run on the combined comparison as usual.
+
+For example, 150 additions followed by 70 can still exceed the 200-line
+limit. The report shows the 220-line finding and the largest individual
+addition of 150. The cumulative finding retains its configured severity.
 
 ### New and existing findings
 
@@ -115,8 +165,8 @@ installed hook. For a project using Python 3.14 syntax, run both commands
 with Python 3.14. These examples use uv to select the interpreter explicitly.
 
 ```bash
-uvx --python 3.14 --from agentlint==2.16.1 agentlint ci --staged --require-complete
-uvx --python 3.14 --from agentlint==2.16.1 agentlint ci --diff origin/main...HEAD --require-complete
+uvx --python 3.14 --from agentlint==2.16.2 agentlint ci --staged --require-complete
+uvx --python 3.14 --from agentlint==2.16.2 agentlint ci --diff origin/main...HEAD --require-complete
 ```
 
 If a rule cannot parse a file, CI identifies the rule, path, snapshot, error
@@ -231,7 +281,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - run: python -m pip install agentlint==2.16.1
+      - run: python -m pip install agentlint==2.16.2
       - run: python -m agentlint ci --diff origin/${{ github.base_ref }}...HEAD
 ```
 

@@ -214,7 +214,7 @@ Only counts code files — config files (`.yml`, `.md`, etc.) are excluded.
 
 **Config options:**
 - `threshold` — Unique file edit count before warning (default: `15`)
-- `extensions` — List of file extensions to count (default: `.py`, `.ts`, `.tsx`, `.js`, `.jsx`, `.rs`, `.go`, `.rb`, `.java`, `.kt`, `.swift`, `.c`, `.cpp`, `.h`, `.cs`, `.ex`, `.vue`, `.svelte`)
+- `extensions` replaces the default list of source suffixes. Defaults include `.py`, `.ts`, `.mts`, `.cts`, `.tsx`, `.js`, `.mjs`, `.cjs`, `.jsx`, `.rs`, `.go`, `.rb`, `.java`, `.kt`, `.swift`, `.c`, `.cpp`, `.h`, `.cs`, `.ex`, `.vue` and `.svelte`.
 
 ### `file-scope`
 
@@ -546,17 +546,26 @@ Checks file names against language-specific conventions (snake_case for Python, 
 
 **Config options:**
 - `python` — Convention for .py files (default: `"snake_case"`)
-- `typescript` — Convention for .ts/.js files (default: `"camelCase"`)
+- `typescript` controls `.ts`, `.mts`, `.cts`, `.js`, `.mjs` and `.cjs`. It defaults to `"camelCase"`. Set it to `"kebab-case"` for names such as `load-rates.mjs`.
 - `react_components` — Convention for .tsx/.jsx files (default: `"PascalCase"`)
 - `migration_paths` — Path markers for migration file exemption (default: `["migration", "alembic", "versions"]`)
 
 ### `no-dead-imports`
 
-Detects unused imports in Python and JS/TS files after Write/Edit. Uses a grace period by default to avoid false positives during multi-edit workflows — violations only fire if imports are still unused after a subsequent edit to the same file.
+Detects potentially unused imports in Python and JavaScript or TypeScript
+files, including JSX, TSX, `.mjs`, `.cjs`, `.mts` and `.cts`. Live hooks
+allow a second edit to use the imports. CI checks the selected snapshot
+immediately.
+
+The JavaScript and TypeScript check recognizes static ES imports and simple
+CommonJS bindings such as `const {read: load} = require('./store')`. It looks
+for uses of `load`. Side-effect-only imports and dynamic module paths create
+no binding to check. The check uses source patterns and cannot resolve every
+scope, computed binding or re-export.
 
 **Config options:**
 - `grace_period` — Defer violations until 2nd consecutive edit to same file (default: `true`)
-- `ignore_files` — File basenames to skip, typically re-export files (default: `["__init__.py", "index.ts", "index.js", "index.tsx", "index.jsx"]`)
+- `ignore_files` replaces the default exclusions of `__init__.py` and `index` with any of the supported JavaScript or TypeScript suffixes.
 
 ### `no-error-handling-removal`
 
@@ -567,7 +576,8 @@ class or function. For example, deleting a guard in `first()` still warns when
 the same change includes the imported helper, matching arguments and guard.
 Renamed scopes or changed conditions can require manual verification. The
 JavaScript and TypeScript check looks for the loss of all local handling
-patterns, including `.catch()`.
+patterns, including `.catch()`. This applies to `.js`, `.jsx`, `.mjs`, `.cjs`,
+`.ts`, `.tsx`, `.mts` and `.cts`.
 
 If handling may have moved, CI shows the original location and candidate
 calls or conditions in the changed code. An imported helper may lead to a
@@ -610,7 +620,11 @@ files (`alembic/versions/`, `migrations/versions/`, `db/migrate/`) are
 exempt by default — a single migration is one conceptual unit even at
 200+ lines.
 
+For assembled pull requests, [compare the supplied stack boundaries](ci.md#compare-an-assembled-stack)
+to see the largest change in each direction alongside the cumulative finding.
+
 **Config options:**
+- `extensions` replaces the [default source suffixes](#drift-detector), which include `.mjs`, `.cjs`, `.mts` and `.cts`. Extensionless files are checked by default. Include `""` to keep them in a custom list.
 - `max_lines_added` — Maximum lines added (default: `200`)
 - `max_lines_removed` — Maximum lines removed (default: `100`)
 - `exempt_test_files` — Skip test files (default: `true`)
