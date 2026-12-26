@@ -86,6 +86,8 @@ def test_saved_status_does_not_hide_test_outcomes(runner, suffix):
         "echo pytest" + SAVED,
         "false || pytest" + SAVED,
         "pytest; rc=$?; tail run.log; exit $other",
+        'pytest; _=$?; tail -n 1 0; exit "$_"',
+        'pytest; rç=$?; exit "$rç"',
         "pytest; rc=$?; rc=0; exit $rc",
         "pytest; rc=$?; tail run.log; exit 0",
         "pytest; rc=$?; tail run.log; exit '$rc'",

@@ -12,6 +12,10 @@ _SAMPLE = "example-value-42978"
 _PATTERN = "grep -E '^    [0-9]+ => [+-.0-9]+$' | awk '{print $3}'"
 
 
+def test_empty_export_has_no_secret_value():
+    assert not evaluate(f"export {_FIELD}=").is_blocking
+
+
 @pytest.mark.parametrize("prefix", ["env ", "export ", ""])
 @pytest.mark.parametrize(
     "reference",
@@ -113,6 +117,7 @@ def test_real_nested_and_external_writes_stay_blocked(command):
     "command",
     [
         "cat # <<'EOF'\necho changed > maintained.py\nEOF",
+        "tee maintained.py <<'DATA'\ntext\nDATA",
         "python3 - <<'PY'\nprint(1)\nPY\necho x > file\nPY",
         "python3 - <<'PY' > /tmp/out\nopen(path, 'w')\nPY",
         "python3 - <<'PY'\nopen(path, 'w')\nPY\n",

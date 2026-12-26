@@ -15,7 +15,9 @@ _END = r"(?:;[ \t]*\n?|\n)[ \t]*"
 _LOG_PATH = rf"""(?:[\w./-]+|'[\w ./-]+'|"(?:[\w ./-]+|{VARIABLE_REF.pattern})")"""
 _SAVED_EXIT = re.compile(
     _END
-    + r'(?P<name>[a-z_]\w*|RC|STATUS|CODE|EXIT_CODE|TEST_STATUS)=(?:"\$\?"|\$\?)'
+    # The shell rewrites $_ after every command, including tail.
+    + r"(?P<name>(?!_=)[a-z_][a-zA-Z0-9_]*|RC|STATUS|CODE|EXIT_CODE|TEST_STATUS)"
+    + r'=(?:"\$\?"|\$\?)'
     + _END
     + r"(?:(?:/usr/bin/)?tail(?:[ \t]+-(?:n[ \t]*)?\d+)?[ \t]+"
     + _LOG_PATH
