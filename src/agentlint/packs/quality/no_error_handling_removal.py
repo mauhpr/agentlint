@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
+import subprocess
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -264,6 +265,54 @@ def _is_code_file(path: str) -> bool:
     return any(path.endswith(ext) for ext in (".py", ".js", ".jsx", ".ts", ".tsx"))
 
 
+def _ignored_test_output(context: RuleContext) -> bool:
+    """Limit cleanup to untracked scratch output with no pending Git change."""
+    path = context.relative_file_path
+    if not path or not {"test-results", "test-output", "tmp", ".tmp"}.intersection(
+        Path(path).parts[:-1]
+    ):
+        return False
+    try:
+        # check-ignore excludes indexed files. A staged deletion can also
+        # disappear from the index, so check that case separately.
+        for args in (
+            ("check-ignore", "--quiet", "--", "./" + path),
+            ("--literal-pathspecs", "diff", "--cached", "--quiet", "--no-ext-diff", "--", path),
+        ):
+            result = subprocess.run(
+                ["git", *args],
+                cwd=context.project_dir,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=1,
+            )
+            if result.returncode:
+                return False
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
+def _deleted_file(context: RuleContext, rule: Rule, line: int, count: int) -> list[Violation]:
+    if _ignored_test_output(context):
+        return []
+    return [
+        Violation(
+            rule_id=rule.id,
+            message=(
+                f"Deleting this file removes {count} error-handling sites"
+                if count > 1
+                else "Deleting this file removes error handling"
+            ),
+            severity=rule.severity,
+            file_path=context.file_path,
+            line=line,
+            operation="delete",
+            suggestion="Verify the protected behavior is retired or preserved by the replacement.",
+        )
+    ]
+
+
 class NoErrorHandlingRemoval(Rule):
     """Warn when error handling is removed from code."""
 
@@ -286,6 +335,13 @@ class NoErrorHandlingRemoval(Rule):
             return []
 
         new_content = context.proposed_content
+        move = context.file_move
+        if (
+            move
+            and move.source == file_path
+            and Path(move.destination).suffix == Path(file_path).suffix
+        ):
+            new_content = move.after
         if new_content is None:
             return []
 
@@ -297,6 +353,11 @@ class NoErrorHandlingRemoval(Rule):
         if not rule_config.get("enabled", True):
             return []
 
+        deleting = (
+            not move
+            and context.tool_input.get("patch_action") == "delete"
+            and context.related_files.get(file_path) == ""
+        )
         review = {}
         if file_path.endswith(".py"):
             old = context.analysis.python_tree(old_content, self.id, file_path, snapshot="before")
@@ -304,6 +365,8 @@ class NoErrorHandlingRemoval(Rule):
             guards = _python_guards(old) if old is not None else []
             if not guards:
                 return []
+            if deleting:
+                return _deleted_file(context, self, min(g.line for g in guards), len(guards))
             if new is None:
                 return [
                     Violation(
@@ -327,6 +390,8 @@ class NoErrorHandlingRemoval(Rule):
             if match is None or _js_guard(new_content):
                 return []
             locations = [(old_content.count("\n", 0, match.start()) + 1, "handler", "")]
+            if deleting:
+                return _deleted_file(context, self, locations[0][0], 1)
         previous = old_content.splitlines()
         findings = [
             Violation(

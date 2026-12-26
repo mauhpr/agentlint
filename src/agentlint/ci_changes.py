@@ -6,7 +6,6 @@ import os
 import subprocess
 from collections import Counter
 from dataclasses import dataclass, field, replace
-from functools import cached_property
 from pathlib import Path
 
 from agentlint.core.analysis import AnalysisDiagnostic
@@ -88,6 +87,14 @@ class Change:
     previous_path: str | None = None
     mode: str = ""
 
+    def project_events(self, root: str) -> tuple[tuple[str, str], ...]:
+        """Expose Git path transitions without inventing content for a missing file."""
+        if self.previous_path:
+            return (("Rename", os.path.join(root, self.previous_path)), ("Rename", self.path))
+        if self.skipped == "deleted":
+            return (("Delete", self.path),)
+        return ()
+
 
 def _checkout_bytes(root: str, filename: str) -> bytes:
     path = Path(filename)
@@ -115,12 +122,13 @@ class CIScan:
     diff: str | None
     staged: bool
     external_checks: list[dict] = field(default_factory=list)
+    require_complete: bool = False
 
     @property
     def snapshot(self) -> str:
         return _snapshot_source(self.diff, self.staged)
 
-    @cached_property
+    @property
     def _project_matches(self) -> bool | None:
         # Commands without a file argument may inspect a *different* tracked
         # path, even when their first matching file is identical.
@@ -132,11 +140,25 @@ class CIScan:
             args.append(tip)
         try:
             _git(self.root, *args, "--", ".")
+            # Git diff omits untracked inputs, including files restored only in
+            # the checkout after an indexed deletion. Ignore build artifacts
+            # excluded by the project's Git rules.
+            untracked = _git(
+                self.root,
+                "ls-files",
+                "--others",
+                "--directory",
+                "--no-empty-directory",
+                "--exclude-standard",
+                "-z",
+                "--",
+                ".",
+            )
         except subprocess.CalledProcessError as exc:
             return False if exc.returncode == 1 else None
         except (OSError, subprocess.SubprocessError):
             return None
-        return True
+        return not untracked
 
     def checkout_matches(self, path: str | None, blob: bytes | None) -> bool | None:
         if self.snapshot == "checkout":
@@ -202,7 +224,6 @@ def changes(
         "--no-ext-diff",
         "--no-textconv",
         "--relative",
-        "--find-renames",
     ]
     # Directory names come from project policy. Never treat them as glob patterns.
     paths = [f":(literal){path}" for path in directories] if "." not in directories else []

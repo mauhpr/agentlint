@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## v2.16.1 (2026-12-26) — Reliable project checks, shell decisions and test evidence
+
+- With `--require-complete`, an external check that cannot verify its checkout against the staged or committed input marks the scan incomplete and exits 1. JSON retains the checkout result and explains the mismatch. Default scans still report the checkout result.
+- Project checks run once when a watched path is deleted or either side of a rename matches. File commands only run on surviving text files. Use explicit `Delete` and `Rename` triggers to select path transitions.
+- Python checks distinguish instructions such as updating a preview from unsafe SQL construction using the expression, query clauses and execution context.
+- Codex moves count changed lines and compare guards across the move. Whole-file deletions get one guard review prompt, with a narrow exception for ignored, untracked temporary output.
+- Review scope groups related source names across platforms and shows the files and evidence behind each group. Split suggestions remain informational.
+- Shell checks distinguish quoted search patterns, literal Python input and runtime credential lookups from redirects, file writes and embedded secrets. Ambiguous Python operations name the reason for the denial.
+- A test command can save its exit status, show a log tail and return the original status. Output redirects preserve the exact suite selection. Unchecked pipelines and missing instrumentation results still leave a reminder.
+- File creation warnings show the session window, worktree and project counts, plus up to three recent paths from that worktree. Each limit crossing produces one warning.
+- Python syntax diagnostics use nearby project metadata from the relevant Git snapshot. When the interpreter differs, AgentLint suggests a version-pinned retry. Parsing failures remain visible in strict mode.
+
 ## v2.16.0 (2026-12-24) — Project test evidence and review context
 
 - Hook denials identify the engine, adapter and decision ID. Add `--replay-sample` to `check --diagnostic-bundle PATH` to include a synthetic input for supported shell operations.

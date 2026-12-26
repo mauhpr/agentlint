@@ -661,6 +661,10 @@ def _evaluate_tool_context(context, config, rules):
         session_state=session_state,
         required_rules=config.required_rules,
     )
+    if result.analysis_diagnostics:
+        from agentlint.python_guidance import python_guidance
+
+        result.analysis_diagnostics = python_guidance(result.analysis_diagnostics, project_dir)
     for issue in result.analysis_diagnostics:
         result.violations.append(
             Violation(
@@ -672,7 +676,11 @@ def _evaluate_tool_context(context, config, rules):
                 ),
                 file_path=issue.file_path,
                 line=issue.line,
-                suggestion="Check the source syntax and run AgentLint with the project's Python version.",
+                suggestion=(
+                    issue.python_project.describe()
+                    if issue.python_project
+                    else "Check the source syntax and run AgentLint with the project's Python version."
+                ),
             )
         )
 
@@ -1435,9 +1443,9 @@ def ci(
         lines_added=0,
         lines_removed=0,
     )
-    from agentlint.packs.universal.cli_integration import validate_commands
+    from agentlint.packs.universal.cli_integration import CliIntegration, validate_commands
 
-    scan = CIScan(project_dir, diff, staged)
+    scan = CIScan(project_dir, diff, staged, require_complete=require_complete)
     try:
         config = load_config(project_dir, strict=True)
         validate_commands(config.rules.get("cli-integration", {}))
@@ -1532,7 +1540,12 @@ def ci(
     all_violations: list = []
     total_evaluated = 0
     project_commands = set()
+    previous_paths = {}
+    unfinished_statuses = {"timeout", "error", "skipped", "incomplete"}
     engine = Engine(config=config, rules=rules)
+    # A removed path can select a project command without being a file to
+    # analyze. Use the engine so path exclusions and pack selection still apply.
+    project_engine = Engine(config, [r for r in rules if isinstance(r, CliIntegration)])
 
     try:
         review = None
@@ -1543,6 +1556,8 @@ def ci(
             review = ReviewScope(project_dir, base, tip, config.projects)
         comparison = f"{review.base_sha}...{review.tip_sha}" if review else diff
         for change in changes(project_dir, comparison, staged):
+            if change.previous_path:
+                previous_paths[change.path] = change.previous_path
             if review:
                 review.add(change)
             if projects:
@@ -1550,6 +1565,24 @@ def ci(
             counts["files_changed"] += 1
             counts["lines_added"] += change.added
             counts["lines_removed"] += change.removed
+            if config.rules.get("cli-integration"):
+                for tool, path in change.project_events(project_dir):
+                    result = project_engine.evaluate(
+                        RuleContext(
+                            event=HookEvent.POST_TOOL_USE,
+                            tool_name=tool,
+                            tool_input={"file_path": path},
+                            project_dir=project_dir,
+                            config=config.rules,
+                            ci_scan=scan,
+                            ci_project_commands=project_commands,
+                        )
+                    )
+                    all_violations.extend(result.violations)
+                    diagnostics.extend(result.analysis_diagnostics)
+                    total_evaluated += result.rules_evaluated
+                    if projects:
+                        projects.evaluated(path, result.rule_ids_evaluated)
             if change.skipped:
                 counts[f"files_{change.skipped}"] += 1
                 continue
@@ -1587,7 +1620,7 @@ def ci(
                 total_evaluated += result.rules_evaluated
             diagnostics.extend(analysis.diagnostics)
             if analysis.diagnostics or any(
-                row["file_path"] and row["status"] in {"timeout", "error", "skipped"}
+                row["file_path"] and row["status"] in unfinished_statuses
                 for row in scan.external_checks[first_check:]
             ):
                 counts["files_incomplete"] += 1
@@ -1608,6 +1641,10 @@ def ci(
             max_age=config.evidence.get("max_age"),
         )
         metadata["project_verification"] = projects.report(config, receipts, scan)
+    if diagnostics:
+        from agentlint.python_guidance import python_guidance
+
+        diagnostics = python_guidance(diagnostics, project_dir, scan, previous_paths)
     scanned = counts["files_evaluated"]
     new = [v for v in all_violations if v.status == "new"]
     existing = [v for v in all_violations if v.status == "existing"]
@@ -1622,11 +1659,7 @@ def ci(
         current_findings=len(current),
     )
     has_errors = any(v.severity == Severity.ERROR for v in all_violations)
-    unfinished = [
-        check
-        for check in scan.external_checks
-        if check["status"] in {"timeout", "error", "skipped"}
-    ]
+    unfinished = [check for check in scan.external_checks if check["status"] in unfinished_statuses]
     incomplete = bool(unfinished or diagnostics or counts["files_unreadable"])
     metadata["status"] = "incomplete" if incomplete else "failed" if has_errors else "passed"
     if incomplete and (
@@ -1671,11 +1704,17 @@ def ci(
                 click.echo(f"  {component} · {totals}")
             if summary["advisory"]:
                 click.echo("  INFO  " + summary["advisory"]["message"])
+                for name, group in list(summary["groups"].items())[:4]:
+                    files = group["files"]
+                    click.echo(f"    {name} · {group['evidence']} · {files[0]!r}, {files[-1]!r}")
+                click.echo("    Use --format json for all files and supporting changes.")
         if scan.external_checks:
             click.echo("External checks (working directory is the checkout)")
             for check in scan.external_checks:
                 path = check["file_path"] or "project"
                 click.echo(f"  {check['name']}  {path}  input={check['input']}  {check['status']}")
+                if "checkout_status" in check:
+                    click.echo(f"    Checkout command {check['checkout_status']}")
                 for key in ("diagnostic", "reason"):
                     if check.get(key):
                         click.echo(f"    {check[key]}")
@@ -1683,7 +1722,13 @@ def ci(
             click.echo(f"Incomplete analysis in {counts['files_incomplete']} file(s)")
             for issue in diagnostics:
                 click.echo(f"  {issue.describe()}")
-            click.echo("Check source syntax and use the project's Python version for AgentLint.")
+            for hint in dict.fromkeys(d.python_project for d in diagnostics):
+                if hint:
+                    click.echo("  " + hint.describe())
+                else:
+                    click.echo(
+                        "Check source syntax and use the project's Python version for AgentLint."
+                    )
         if incomplete:
             click.echo("Verification incomplete. Review unreadable files and check diagnostics.")
         if not all_violations and incomplete:
@@ -2813,9 +2858,19 @@ def status(
         if item["state"] == "awaiting_approval" and item["approval_status"] == "observed_only"
     ]
     if diagnostics:
-        from agentlint.session import drift_diagnostics
+        from agentlint.packs.quality.no_file_creation_sprawl import (
+            creation_summary,
+            describe_creations,
+        )
+        from agentlint.session import drift_diagnostics, session_keys, workspace_dir
 
-        drift = drift_diagnostics(project_dir, session_id, platform)
+        drift_groups = drift_diagnostics(project_dir, session_id, platform)
+        root = workspace_dir(project_dir)
+        creations = [
+            summary_row
+            for key in sorted(session_keys(session_id, platform))
+            if (summary_row := creation_summary(load_session(key), root))
+        ]
     past_blocks = [item for item in activity["actions"] if item["state"] == "agentlint_blocked"]
     if as_json:
         payload = {
@@ -2896,7 +2951,8 @@ def status(
                 }
             )
         if diagnostics:
-            payload["drift"] = drift
+            payload["drift"] = drift_groups
+            payload["file_creation"] = creations
         if section:
             payload = {
                 key: value
@@ -3057,7 +3113,11 @@ def status(
     for problem in cloud["problems"]:
         click.echo(f"  ! {problem}")
     if diagnostics:
-        for group in drift:
+        for window in creations:
+            click.echo("  " + describe_creations(window))
+            for name, count in sorted(window["projects"].items()):
+                click.echo(f"    {name}  {count} files")
+        for group in drift_groups:
             click.echo(f"  Agent={group['agent_id'] or 'unknown'}, worktree={group['worktree']}")
             click.echo(
                 "  Test runs " + ", ".join(f"{v} {k}" for k, v in group["test_results"].items())

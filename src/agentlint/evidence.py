@@ -18,8 +18,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from agentlint.runners import GRADLE_TEST_TASK, identify_runner
-from agentlint.utils.shell import Operation, split_operations
+from agentlint.runners import GRADLE_TEST_TASK, identify_runner, runner_operations
+from agentlint.utils.shell import Operation
 
 if TYPE_CHECKING:
     from agentlint.verification import ScopedRun
@@ -47,7 +47,7 @@ def find_test_command(command: str, commands: tuple[str, ...] = ()) -> str | Non
     are fine. Display text such as `echo pytest` is not a test run. Commands the
     parser cannot model are discovery-only when they start with a known runner.
     """
-    operations = split_operations(command)
+    operations = runner_operations(command)
     if operations is None:
         return command if command.lstrip().startswith(_LEGACY_TEST_RUNNERS) else None
     for operation in operations:
@@ -58,7 +58,7 @@ def find_test_command(command: str, commands: tuple[str, ...] = ()) -> str | Non
 
 def test_result_is_reliable(command: str, commands: tuple[str, ...] = ()) -> bool:
     """Instrumentation requires a runner report in addition to shell proof."""
-    operations = split_operations(command) or []
+    operations = runner_operations(command) or []
     runners = [identify_runner(list(op.words), commands) for op in operations]
     return _shell_reliable(operations, runners) and not any(
         r in {"instrumentation", "connected"} for r in runners
@@ -236,12 +236,13 @@ def assess_test_run(context) -> TestAssessment | None:
     settings = context.config.get("_evidence", {})
     commands = settings.get("test_commands", [])
     commands = tuple(commands) if isinstance(commands, list) else ()
+    suites = settings.get("suites", [])
+    operations = runner_operations(command, suites) or []
     commands += tuple(
         suite["command"]
-        for suite in settings.get("suites", [])
-        if suite["command"] == command.strip()
+        for suite in suites
+        if len(operations) == 1 and suite["command"] == operations[0].text
     )
-    operations = split_operations(command) or []
     runners = [
         identify_runner(list(op.words), commands) if op.kind != "display" else None
         for op in operations
@@ -261,9 +262,8 @@ def assess_test_run(context) -> TestAssessment | None:
     if not _shell_reliable(operations, runners):
         return TestAssessment(recognized, "unknown", "Shell command can mask the test result")
     # Combined output from another process cannot certify instrumentation.
-    if (
-        runner in {"instrumentation", "connected"}
-        and sum(op.binary not in {"cd", "set"} for op in operations) != 1
+    if runner in {"instrumentation", "connected"} and (
+        "$?" in command or sum(op.binary not in {"cd", "set"} for op in operations) != 1
     ):
         return TestAssessment(
             recognized, "unknown", "Instrumentation output mixed with another command"

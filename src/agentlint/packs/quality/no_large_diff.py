@@ -106,7 +106,15 @@ class NoLargeDiff(Rule):
         max_added = rule_config.get("max_lines_added", _DEFAULT_MAX_ADDED)
         max_removed = rule_config.get("max_lines_removed", _DEFAULT_MAX_REMOVED)
 
-        if context.diff_counts is not None:
+        move = context.file_move
+        if move:
+            # Charge removals to the old path and additions to the new one,
+            # preserving each path's own policy and exemptions.
+            added = move.added if context.file_path == move.destination else 0
+            removed = move.removed if context.file_path == move.source else 0
+            scope = "during a file move"
+            limit_label = "max"
+        elif context.diff_counts is not None:
             added, removed = context.diff_counts
             scope = "in this Git comparison"
             limit_label = "per-file total, max"
@@ -133,7 +141,7 @@ class NoLargeDiff(Rule):
             )
 
         if removed > max_removed:
-            deleting = context.tool_input.get("patch_action") == "delete"
+            deleting = not move and context.tool_input.get("patch_action") == "delete"
             violations.append(
                 Violation(
                     rule_id=self.id,

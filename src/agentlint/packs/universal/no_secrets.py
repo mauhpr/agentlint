@@ -12,6 +12,7 @@ from fnmatch import fnmatch
 
 from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
+from agentlint.utils.shell import VARIABLE_REF, split_operations
 
 _WRITE_TOOLS = {"Write", "Edit"}
 _BASH_TOOLS = {"Bash"}
@@ -71,6 +72,10 @@ _SECRET_KEY_RE = re.compile(
     r"(?:api_?key|secret|password|token|secret_?key|private_?key|auth_?token)$",
     re.IGNORECASE,
 )
+_SHELL_KEY = re.compile(r"\b([a-zA-Z_]\w*)[ \t]*=[ \t]*")
+_SHELL_VALUE = re.compile(
+    r"""(?:"?\$\([^()\n]*\)"?|"(?:\\.|[^"\\\n])*"|'[^'\n]*'|[^\s;&|'"]+)[^\s;&|]*"""
+)
 _SYMBOLIC_TOKEN_RE = re.compile(r"[A-Z][a-z]+(?:[A-Z][a-z]+)+")
 _NPM_AUTH_RE = re.compile(r"\b_authToken\s*=\s*['\"]?([A-Za-z0-9_-]{10,})")
 
@@ -128,6 +133,58 @@ def _is_placeholder(value: str) -> bool:
 def _has_env_ref(value: str) -> bool:
     """Return True if *value* references an environment variable."""
     return any(ref in value for ref in _ENV_REF_PATTERNS)
+
+
+def _runtime_lookup(value: str) -> bool:
+    """Recognize a whole runtime reference without expanding or executing it."""
+    if VARIABLE_REF.fullmatch(value):
+        return True
+    if not (value.startswith("$(") and value.endswith(")")):
+        return False
+    inner = value[2:-1].strip()
+    # Bash also spells a file read as $(< file). Supply the implicit
+    # command only to parse the input operand. Never read the file.
+    stdin = inner.startswith("<")
+    operations = split_operations("cat " + inner if stdin else inner, for_writes=True)
+    if not operations or len(operations) != 1:
+        return False
+    op = operations[0]
+    if stdin:
+        return len(op.words) == 1 and len(op.redirects) == 1 and op.redirects[0][0] == "<"
+    if op.redirects:
+        return False
+    if op.binary in {"cat", "printenv"}:
+        return len(op.words) == 2 and not op.words[1].startswith("-")
+    if op.binary == "security":
+        return (
+            op.words[1:2] in {("find-generic-password",), ("find-internet-password",)}
+            and "-w" in op.words
+        )
+    return bool(_SECRETS_MANAGER_START_RE.match(op.source))
+
+
+def _assignments(content: str, *, shell: bool):
+    if not shell:
+        for match in _KEY_VALUE_RE.finditer(content):
+            if _SECRET_KEY_RE.search(match[1]) and not _has_env_ref(match[2]):
+                yield match[1], match[2], match.start()
+        return
+
+    # Search keys independently so a nested assignment never disappears
+    # inside a command substitution. Only a complete lookup is exempt.
+    for key in _SHELL_KEY.finditer(content):
+        if not _SECRET_KEY_RE.search(key[1]):
+            continue
+        word = _SHELL_VALUE.match(content, key.end())
+        if not word:
+            continue
+        raw = word.group()
+        value = raw[1:-1] if raw[0] in "'\"" and raw[-1] == raw[0] else raw
+        if len(value) < 10 and not value.startswith("$("):
+            continue
+        if not raw.startswith("'") and _runtime_lookup(value):
+            continue
+        yield key[1], value, key.start()
 
 
 def _is_db_placeholder(password: str) -> bool:
@@ -252,11 +309,7 @@ class NoSecrets(Rule):
                 )
 
         # Check key=value secret assignments.
-        for match in _KEY_VALUE_RE.finditer(content):
-            value = match.group(2)
-            key = match.group(1)
-            if not _SECRET_KEY_RE.search(key):
-                continue
+        for key, value, offset in _assignments(content, shell=context.tool_name in _BASH_TOOLS):
             # Constant lexical tokens can name public symbols, such as XBRL axes.
             # Known credential prefixes remain independently checked above.
             symbolic = (
@@ -264,12 +317,12 @@ class NoSecrets(Rule):
                 and key.lower().endswith("token")
                 and _SYMBOLIC_TOKEN_RE.fullmatch(value)
             )
-            if symbolic or _is_placeholder(value) or _has_env_ref(value):
+            if symbolic or _is_placeholder(value):
                 continue
             report(
                 f"Secret assignment detected: {key}=...",
                 key + "\0" + value,
-                match.start(),
+                offset,
                 "Use environment variables instead of hard-coded secrets.",
             )
 

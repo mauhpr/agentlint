@@ -5,8 +5,10 @@ from __future__ import annotations
 import ast
 import re
 from dataclasses import replace
+from difflib import SequenceMatcher
 from pathlib import Path
 
+from agentlint.core.models import FileMove
 from agentlint.models import HookEvent, RuleContext
 from agentlint.utils.paths import is_safe_path
 
@@ -285,6 +287,21 @@ def _update(before: str, body: list[str], path: str | None = None) -> str:
     return "\n".join(output) + ("\n" if output else "")
 
 
+def _move_counts(body: list[str], before: str | None, after: str, pre: bool) -> tuple[int, int]:
+    """Use validated hunk counts, including replacements with no net growth."""
+    if not pre and before is not None:
+        try:
+            expected = _update(before, body)
+        except PatchError:
+            expected = None
+        if expected != after:
+            # The observed destination takes precedence over the requested edit.
+            old, new = before.splitlines(), after.splitlines()
+            unchanged = sum(b.size for b in SequenceMatcher(None, old, new).get_matching_blocks())
+            return len(new) - unchanged, len(old) - unchanged
+    return sum(s.startswith("+") for s in body), sum(s.startswith("-") for s in body)
+
+
 def patch_contexts(context: RuleContext) -> list[RuleContext]:
     """Inspect all add/update/delete/rename targets, including both sides of a move."""
     patch = context.tool_input.get("command")
@@ -307,7 +324,9 @@ def patch_contexts(context: RuleContext) -> list[RuleContext]:
     seen: set[Path] = set()
     i = 1
 
-    def emit(path: Path, before: str | None, after: str, action: str) -> None:
+    def emit(
+        path: Path, before: str | None, after: str, action: str, move: FileMove | None = None
+    ) -> None:
         if path in seen:
             raise PatchError("Repeated patch target")
         seen.add(path)
@@ -332,6 +351,7 @@ def patch_contexts(context: RuleContext) -> list[RuleContext]:
                 tool_input=payload,
                 file_content=after,
                 file_content_before=before,
+                file_move=move,
             )
         )
 
@@ -379,8 +399,11 @@ def patch_contexts(context: RuleContext) -> list[RuleContext]:
             before = None
             after = "" if action == "Delete" else _read(destination)
         if destination != path:
-            emit(path, before, "", "delete")
-            emit(destination, None, after, "add")
+            original = before if pre else cache.get(str(path))
+            added, removed = _move_counts(body, original, after, pre)
+            move = FileMove(str(path), str(destination), original, after, added, removed)
+            emit(path, before, "", "delete", move)
+            emit(destination, None, after, "add", move)
         else:
             emit(path, before, after, action.lower())
     related = {item.file_path: item.file_content for item in contexts}

@@ -54,7 +54,7 @@ class MaxFileSize(Rule):
 
         if line_count > limit:
             # Don't fire on pre-existing large files — only when crossing the threshold
-            before = context.file_content_before
+            before = context.file_move.before if context.file_move else context.file_content_before
             if before is not None:
                 before_count = before.count("\n") + (
                     1 if before and not before.endswith("\n") else 0

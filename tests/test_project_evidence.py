@@ -132,6 +132,42 @@ def test_docs_pass_cannot_clear_api_reminder_without_explicit_suites(root):
     assert not group["edited_files"] and "drift-detector" not in commit_hint(root)
 
 
+@pytest.mark.parametrize("runner", [DOCS, "cd docs/design && npm test"])
+def test_saved_status_keeps_the_real_runner_project(root, runner):
+    from tests.test_saved_status import SAVED
+
+    edit(root)
+    edit(root, "docs/design/view.ts", "const n = 2\n")
+    hook(root, runner + SAVED, result=2)
+    assert statuses(evidence(root)) == {"api": "unverified", "docs/design": "unverified"}
+    hook(root, runner + SAVED)
+    data = evidence(root)
+    assert data["session_test_runs"]["failed"] == data["session_test_runs"]["passed"] == 1
+    assert statuses(data) == {"api": "unverified", "docs/design": "verified"}
+
+
+@pytest.mark.parametrize("runner", [MULTI, API])
+def test_logged_exact_suite_binds_just_the_declared_command(root, runner):
+    from tests.test_saved_status import SAVED
+
+    edit(root)
+    hook(root, runner + " --filter one" + SAVED)
+    assert statuses(evidence(root)) == {"api": "unverified"}
+    hook(root, runner + SAVED, event="PreToolUse")
+    hook(root, runner + SAVED)
+    data = evidence(root)
+    assert statuses(data) == {"api": "verified"}
+    assert rows(data)["api"]["verified_run"]["command"] == runner
+    assert rows(data)["api"]["verified_run"]["capture"] == "start-and-completion"
+
+
+@pytest.mark.parametrize("suffix", [" < settings", " 2>&3", " --dry-run", " > output || true"])
+def test_only_output_logging_can_preserve_the_configured_suite(root, suffix):
+    edit(root)
+    hook(root, MULTI + suffix)
+    assert statuses(evidence(root)) == {"api": "unverified"}
+
+
 @pytest.mark.parametrize(
     "command",
     [

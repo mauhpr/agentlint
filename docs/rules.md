@@ -402,6 +402,11 @@ api_key = os.environ["SERVICE_API_KEY"]
 
 The environment lookup avoids the literal-assignment pattern; it does not create or validate the environment variable. Other findings can still apply to the file.
 
+In shell commands, a complete variable reference or a recognized lookup
+such as `$(printenv NAME)` is a runtime value. AgentLint inspects the text
+without resolving it. Literal fallbacks, appended credentials and nested
+assignments still get checked. Findings omit the credential value.
+
 The rule scans proposed `Write`/`Edit` content and reported shell commands for recognizable patterns. It is not a complete credential inventory, a runtime data-flow analysis, or proof that a file is safe to publish. Use a dedicated secret scanner in CI too.
 
 Detects patterns:
@@ -570,14 +575,24 @@ validation site in another inspected Python file. Treat these locations as
 review prompts. Check the arguments, failure paths and caller behavior before
 concluding that a replacement is equivalent.
 
+A Codex whole-file deletion produces one review prompt for the removed
+protections. The rule skips that prompt for ignored, untracked output under
+`test-results`, `test-output`, `tmp` or `.tmp` if Git confirms no staged
+change. Edits to surviving code, tracked deletions and the separate
+large-deletion warning keep their checks.
+
 If either Python snapshot fails to parse, the rule reports incomplete analysis. If the original guard is known and the edited file cannot be parsed, the rule warns that the guard still needs verification. The line number on a removal refers to the original file.
 
 ### `no-file-creation-sprawl`
 
-Warns when too many new files are created in a single session. Files
-under common categories that legitimately proliferate (tests, docs,
-migrations) are exempt by default so the counter reflects real source-
-file sprawl rather than routine additions.
+Warns once when the session crosses the limit and again when an individual
+worktree or configured project crosses it. Simultaneous crossings produce
+one warning. The warning shows the UTC window from the first counted file
+to the most recent, the session total and limit, local counts and up to
+three recent paths in this worktree. Use `agentlint status --diagnostics --json`
+to see `file_creation` and the counts by project. Moves, edits and repeated
+writes to a counted path do not add to the total. Common test, documentation
+and migration paths are exempt by default.
 
 **Config options:**
 - `max_new_files` — Maximum new files before warning (default: `10`)
@@ -697,7 +712,10 @@ cursor.execute("SELECT * FROM users WHERE name = ?", (name,))
 ```
 
 Use your driver's parameter syntax. The rule inspects Python syntax, including
-multiline expressions and `.format_map()`. It skips test paths, `.sql` files,
+multiline expressions and `.format_map()`. For verbs also used in ordinary messages,
+it looks for SQL clauses, query assignments or database calls. For example,
+an interpolated table name followed by a SET clause still triggers a finding.
+It skips test paths, `.sql` files,
 comments and quoted examples. It does not trace user input or prove query
 safety. An incomplete edit falls back to text checks with a partial diagnostic.
 
@@ -901,6 +919,11 @@ AWK comparisons such as `awk 'NR > 1 {print $1}' report.tsv` are reads.
 Output from `print` or `printf` redirected to a file is checked separately
 from shell redirects. A diagnostic sent to stderr with `>&2` duplicates a
 descriptor. Any actual file target in the same command is still checked.
+
+Quoted patterns such as `grep -E 'a => b'` stay inside the search command
+even in a pipeline. A quoted Python heredoc such as `python3 -I - <<'PY'`
+uses the same Python analysis as `python3 -c`. A denial identifies an actual
+write, an operation that AgentLint could not classify, or a shell redirect.
 
 **Activation:** this ERROR rule belongs to the opt-in `security` pack. Add `security` to the packs you have chosen; for a project using only the core and security packs:
 

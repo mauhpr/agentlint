@@ -55,6 +55,67 @@ def test_executable_python_only(rule, source, lines):
 
 
 @pytest.mark.parametrize(
+    "source",
+    [
+        'raise ValueError(\n    "Update the preview with these changes.\\n"\n'
+        '    + "\\n".join(issues) + "\\nRead the guide."\n)',
+        'title = f"uPdAtE settings for {user}"',
+        'print("UPDATE profile: %s" % label)',
+        'dialog("Create a project for {}".format(owner))',
+        'dialog("Create a user for {}".format(team))',
+        'notice = "Update help: " + "-" * width',
+        'hint = "Delete the draft for " + team',
+        'notice = f"Select a file for {report}"',
+        'alert = f"Drop files here to upload {name}"',
+        'hint = "Insert your card into {}.".format(reader)',
+        'error = "Alter the display for {device}".format_map(values)',
+        'hint = f"Update {user} to set a password"',
+        'db.execute("UPDATE users SET name = ?", (name,))',
+    ],
+)
+def test_instructions_with_sql_verbs_are_not_statements(source):
+    assert evaluate("no-sql-injection", source) == ([], [])
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'return f"UPDATE {table} SET flag = 1"',
+        'result = f"update records\\nSet name = {name}"',
+        'text = "UPDATE " + relation + " SET flag = 1"',
+        'message = "UPDATE records SET " + changes',
+        'raise ValueError("UPDATE entries SET id = %s" % supplied)',
+        'result = "UPDATE {table} SET items = 2".format_map(values)',
+        'result = "UPDATE {} SET {}".format(table, field)',
+        'cursor.execute("UPDATE " + fragment)',
+        'session.execute(statement=f"UPDATE {fragment}")',
+        'client.executemany("DELETE " + expression, rows)',
+        'statement = "UPDATE inventory " + assignments',
+        'result = f"DELETE FROM {table}"',
+        'result = f"DROP TABLE {table}"',
+        'result = f"DROP USER {user}"',
+        'result = f"CREATE OR REPLACE VIEW {name} AS SELECT 1"',
+        'result = f"CREATE EXTENSION IF NOT EXISTS {name}"',
+        'result = f"CREATE UNIQUE INDEX {name} ON items(id)"',
+        'result = f"AlTeR TABLE {name} ADD COLUMN value INT"',
+        'result = f"INSERT INTO {table} VALUES (1)"',
+        'result = f"SELECT {column} FROM items"',
+        'result = f"SELECT {value}"',
+        'result = f"SELECT upper({value})"',
+        'result = f"SELECT DISTINCT {column}"',
+        'result = f"INSERT items SELECT {column} FROM origin"',
+        'obj.query: str = f"UPDATE {fragment}"',
+        'statement = f"SELECT {value}" + " WHERE ready"',
+        'return "UPDATE " + table + " SET id = %s" % user_id',
+        'return "UPDATE " + table + " SET id = {}".format(user_id)',
+        'query = f"UPDATE {table}" + fragment',
+    ],
+)
+def test_structured_queries_and_execution_calls_remain_blocked(source):
+    assert evaluate("no-sql-injection", source) == ([1], [])
+
+
+@pytest.mark.parametrize(
     "rule,source",
     [
         ("no-bare-except", "try: f()\nexcept:\n    unfinished("),

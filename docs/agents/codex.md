@@ -73,6 +73,12 @@ AgentLint validates its own Codex response before printing it. An invalid respon
 
 Codex sends patches in `tool_input.command`. AgentLint splits a patch into per-file checks for additions, updates, deletions and renames (both paths of a rename are checked) and reports findings across all files. Before execution it reads existing files and applies the hunks in memory; it never writes the patch. After execution, `PostToolUse` reads the real resulting files and compares them with the cached pre-edit content.
 
+A move retains checks on both paths. The size rule counts removed lines
+at the source and added lines at the destination. For a same-language move
+with the same extension, the guard rule compares the original and proposed
+contents. A real file deletion gets a separate cleanup warning when it
+removes error handling.
+
 A patch is denied if it:
 
 - touches a path outside the project, including through a symlink;

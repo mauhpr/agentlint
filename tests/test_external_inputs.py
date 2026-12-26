@@ -1,5 +1,6 @@
 """External checker inputs at the Git and subprocess boundaries."""
 
+import json
 import subprocess
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from agentlint.models import HookEvent, RuleContext
 from agentlint.packs.universal.cli_integration import CliIntegration
 from agentlint.template import checker_command
 from tests.test_ci import GitRepo
+from tests.test_reliable_evaluation import scan
 
 
 class TestExternalInputs(GitRepo):
@@ -254,3 +256,221 @@ def test_project_comparison_failure_is_explained(tmp_path, monkeypatch):
     for diff in ("old...new", "old..--stat"):
         scan = CIScan(str(tmp_path), diff, False)
         assert scan.checkout_matches(None, None) is None
+
+
+@pytest.mark.parametrize("comparison", ["--staged", "HEAD~1..HEAD", "HEAD~1...HEAD"])
+@pytest.mark.parametrize("checkout", ["ok", "bad"])
+def test_strict_input_mismatch_keeps_checkout_outcome(tmp_path, comparison, checkout):
+    repo = GitRepo()
+    repo._run_ci(
+        tmp_path,
+        files={"src/value": "original\n"},
+        config="""packs: [universal]
+rules:
+  cli-integration:
+    commands:
+      - name: catalog
+        scope: project
+        glob: "src/*"
+        command: grep -qx ok src/value
+        severity: error
+      - name: exact
+        command: cat {file.snapshot}
+        severity: error
+      - name: local
+        command: cat {file.path}
+""",
+    )
+    path = tmp_path / "src/value"
+    path.write_text("bad\n" if checkout == "ok" else "ok\n")
+    repo.git(tmp_path, "add", ".")
+    args = ["--staged"]
+    if comparison != "--staged":
+        repo.git(tmp_path, "commit", "-qm", "checked input")
+        args = ["--diff", comparison]
+    (tmp_path / "empty").mkdir()
+    (tmp_path / "cache").mkdir()
+    (tmp_path / "cache/.gitignore").write_text("*\n")
+    (tmp_path / "cache/built").write_text("derived")
+    clean = scan(tmp_path, *args, "--require-complete", exit_code=int(checkout == "ok"))
+    assert clean["status"] == ("failed" if checkout == "ok" else "passed")
+    path.write_text(checkout + "\n")
+    ordinary = scan(tmp_path, *args, exit_code=int(checkout == "bad"))
+    strict = scan(tmp_path, *args, "--require-complete", exit_code=1)
+    assert strict["status"] == "incomplete" and strict["files_incomplete"] == 1
+    assert strict["violations"] == ordinary["violations"]
+    project, exact, local = strict["external_checks"]
+    assert project["required"] and project["file_path"] is None
+    assert project["status"] == local["status"] == "incomplete"
+    assert project["input_status"] == local["input_status"] == "mismatch"
+    assert project["checkout_status"] == ordinary["external_checks"][0]["status"]
+    assert project["checkout_status"] == ("failed" if checkout == "bad" else "passed")
+    assert "{file.snapshot}" not in project["diagnostic"]
+    assert exact["input"] == strict["snapshot"] and exact["status"] == "passed"
+    assert ordinary["external_checks"][0]["input_status"] == "mismatch"
+
+
+@pytest.mark.parametrize("side_input", ["tracked", "untracked", "unknown"])
+def test_glob_selects_triggers_not_project_dependencies(tmp_path, monkeypatch, side_input):
+    repo = GitRepo()
+    repo._run_ci(
+        tmp_path,
+        files={"shared": "old"},
+        config="""packs: [universal]
+rules:
+  cli-integration:
+    commands:
+      - name: catalog
+        scope: project
+        glob: "src/*"
+        required: true
+        command: echo checked
+      - name: exact-path
+        command: cat {file.path}
+""",
+    )
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/new").write_text("same")
+    repo.git(tmp_path, "add", ".")
+    if side_input == "unknown":
+        from agentlint import ci_changes
+
+        real = ci_changes._git
+
+        def unavailable(root, *args):
+            if "--quiet" in args:
+                raise OSError("comparison unavailable")
+            return real(root, *args)
+
+        monkeypatch.setattr(ci_changes, "_git", unavailable)
+    else:
+        (tmp_path / ("shared" if side_input == "tracked" else "new-file")).write_text("other")
+    data = scan(tmp_path, "--staged", "--require-complete", exit_code=1)
+    project, local = data["external_checks"]
+    assert data["status"] == project["status"] == "incomplete"
+    assert data["files_incomplete"] == 0
+    assert project["input_status"] == ("unknown" if side_input == "unknown" else "mismatch")
+    assert local["status"] == "passed" and "diagnostic" not in local
+    text = CliRunner().invoke(
+        main, ["ci", "--project-dir", str(tmp_path), "--staged", "--require-complete"]
+    )
+    assert text.exit_code == 1 and "Verification incomplete" in text.output
+    assert "matching checkout" in text.output and "Clean" not in text.output
+
+
+@pytest.mark.parametrize("committed", [False, True])
+@pytest.mark.parametrize("action", ["out", "in", "within", "delete", "no-renames", "multi"])
+def test_project_commands_follow_both_git_paths_once(tmp_path, committed, action):
+    repo = GitRepo()
+    old = "outside name" if action == "in" else "catalog/old name"
+    new = "catalog/new name" if action in {"in", "within"} else "outside name"
+    common = {"scope": "project", "glob": "catalog/*", "severity": "error"}
+    commands = [
+        dict(
+            common,
+            name="inventory",
+            on=["Write", "Edit", "MultiEdit"],
+            command="echo seen >> .git/checks && test -e 'catalog/new name'",
+        ),
+        dict(common, name="deleted", on=["Delete"], command="echo removed"),
+        dict(common, name="renamed", on=["Rename"], command="echo moved"),
+        dict(common, name="file", on=["Write", "Rename", "Delete"], command="cat {file.snapshot}"),
+        dict(common, scope="file", name="file-default", on=["Delete", "Rename"], command="exit 1"),
+    ]
+    policy = {"packs": ["universal"], "rules": {"cli-integration": {"commands": commands}}}
+    repo._run_ci(
+        tmp_path, files={old: "first\n", "catalog/unrelated": "other\n"}, config=json.dumps(policy)
+    )
+    if action == "no-renames":
+        repo.git(tmp_path, "config", "diff.renames", "false")
+    if action == "delete":
+        repo.git(tmp_path, "rm", old)
+    else:
+        repo.git(tmp_path, "mv", old, new)
+    if action == "multi":
+        (tmp_path / "catalog/another").write_text("changed\n")
+        repo.git(tmp_path, "rm", "catalog/unrelated")
+        repo.git(tmp_path, "add", ".")
+    args = ["--staged"]
+    if committed:
+        repo.git(tmp_path, "commit", "-qm", "path change")
+        args = ["--diff", "HEAD~1...HEAD"]
+    valid = action in {"in", "within"}
+    data = scan(tmp_path, *args, "--require-complete", exit_code=0 if valid else 1)
+    assert data["status"] == ("passed" if valid else "failed")
+    assert (tmp_path / ".git/checks").read_text().splitlines() == ["seen"]
+    by_name = {r["name"]: r for r in data["external_checks"]}
+    assert len(by_name) == len(data["external_checks"])
+    assert by_name["inventory"]["file_path"] is None
+    assert by_name["inventory"]["status"] == data["status"]
+    assert ("deleted" in by_name) == (action in {"delete", "no-renames", "multi"})
+    assert ("renamed" in by_name) == (action not in {"delete", "no-renames"})
+    if "renamed" in by_name:
+        assert by_name["renamed"]["trigger"] == "Rename"
+        assert by_name["renamed"]["trigger_path"] == (new if action == "in" else old)
+    if "deleted" in by_name:
+        assert by_name["deleted"]["trigger"] == "Delete"
+    assert ("file" in by_name) == (valid or action == "multi")
+    assert "file-default" not in by_name
+    if action == "delete":
+        assert data["files_deleted"] == data["files_changed"] == 1
+        assert data["files_evaluated"] == 0
+    if not valid:
+        assert [v["rule_id"] for v in data["violations"]] == ["cli-integration/inventory"]
+
+
+def test_deleted_path_with_checkout_copy_cannot_verify_removal(tmp_path):
+    repo = GitRepo()
+    repo._run_ci(
+        tmp_path,
+        files={"catalog/item": "old"},
+        config="""packs: [universal]
+projects:
+  catalog/: {}
+rules:
+  cli-integration:
+    commands:
+      - name: deletion
+        scope: project
+        glob: "catalog/*"
+        on: [Delete]
+        command: test -f catalog/item
+        severity: error
+      - name: fixer
+        scope: project
+        mode: auto-fix
+        command: exit 1
+        severity: error
+""",
+    )
+    repo.git(tmp_path, "rm", "--cached", "catalog/item")
+    data = scan(tmp_path, "--staged", "--require-complete", exit_code=1)
+    [check] = data["external_checks"]
+    assert check["name"] == "deletion"
+    assert data["status"] == check["status"] == "incomplete"
+    assert check["input_status"] == "mismatch"
+    assert check["checkout_status"] == "passed"
+    [project] = data["project_verification"]
+    assert project["files"] == ["catalog/item"]
+    assert project["rules_evaluated"] == ["cli-integration"]
+
+
+def test_deleted_path_still_respects_rule_exclusions(tmp_path):
+    repo = GitRepo()
+    repo._run_ci(
+        tmp_path,
+        files={"cache/item": "bytes"},
+        config="""packs: [universal]
+rules:
+  cli-integration:
+    ignore_paths: ["cache/*"]
+    commands:
+      - name: skipped
+        scope: project
+        command: exit 1
+        severity: error
+""",
+    )
+    repo.git(tmp_path, "rm", "cache/item")
+    data = scan(tmp_path, "--staged", "--require-complete")
+    assert data["files_deleted"] == 1 and not data["external_checks"]

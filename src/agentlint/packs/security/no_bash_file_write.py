@@ -10,6 +10,7 @@ from pathlib import PurePosixPath
 
 from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
+from agentlint.utils.shell import Operation, split_operations
 from agentlint.utils.shell_writes import output_redirects, write_operands
 
 _BASH_TOOLS = {"Bash"}
@@ -82,7 +83,7 @@ def _python_finding(command: str) -> _PythonFinding | None:
     Unknown open modes and dynamic execution remain conservative. Unsupported
     shell syntax keeps the previous text-based detection.
     """
-    from agentlint.utils.shell import split_operations, unwrap_simple_command
+    from agentlint.utils.shell import unwrap_simple_command
 
     fallback = bool(_PYTHON_WRITE_TEXT.search(command))
     operations = split_operations(command)
@@ -334,27 +335,26 @@ def _python_source_finding(source: str, *, fallback: bool = True) -> _PythonFind
     return None
 
 
-def _literal_heredoc(command: str) -> tuple[str, str] | None:
-    """Recognize one quoted stdin heredoc with no trailing shell operations.
-
-    Only cat and Python stdin invocations qualify. Quoted delimiters prevent
-    shell expansion of the body; everything else keeps conservative matching.
-    """
+def _stdin_heredoc(command: str) -> tuple[Operation, str, bool] | None:
+    """Separate stdin from a single literal invocation and its output operands."""
     header, sep, rest = command.partition("\n")
-    if not sep:
+    if not sep or header.count("<<") != 1:
         return None
-    match = re.fullmatch(
-        r"\s*(cat|(?:[\w./-]*/)?python(?:[23](?:\.\d+)?)?\s+-)\s*"
-        r"<<\s*(['\"])([A-Za-z_][A-Za-z_0-9]*)\2\s*",
-        header,
-    )
+    match = re.search(r"""<<\s*(['"]?)([A-Za-z_]\w*)\1(?=$|\s|[<>])""", header)
     if not match:
         return None
-    lines = rest.splitlines()
-    delimiter = match[3]
+    invocation = header[: match.start()] + " " + header[match.end() :]
+    operations = split_operations(invocation)
+    if not operations or len(operations) != 1 or operations[0].source != invocation.strip():
+        return None
+    op = operations[0]
+    if op.binary != "cat" and not _PYTHON_BINARY.fullmatch(op.binary):
+        return None
+    lines = rest.removesuffix("\n").split("\n")
+    delimiter = match[2]
     if not lines or lines[-1] != delimiter or delimiter in lines[:-1]:
         return None
-    return ("cat" if match[1] == "cat" else "python"), "\n".join(lines[:-1])
+    return op, "\n".join(lines[:-1]), bool(match[1])
 
 
 # Default safe patterns — narrow idioms that are not security-relevant.
@@ -470,8 +470,6 @@ class NoBashFileWrite(Rule):
             return []
 
         # Keep flags, targets and exemptions within their shell operation.
-        from agentlint.utils.shell import split_operations
-
         operations = split_operations(command, for_writes=True)
         if operations and len(operations) > 1:
             for operation in operations:
@@ -482,26 +480,9 @@ class NoBashFileWrite(Rule):
                     return violations
             return []
 
-        heredoc = _literal_heredoc(command)
+        heredoc = _stdin_heredoc(command) if not operations else None
         if heredoc:
-            binary, source = heredoc
-            finding = (
-                _python_source_finding(source)
-                if binary == "python" and len(source) <= 64 * 1024
-                else None
-            )
-            if binary == "cat" or (len(source) <= 64 * 1024 and finding is None):
-                return []
-            return [
-                Violation(
-                    rule_id=self.id,
-                    message=self._python_message(finding) + " (Python stdin heredoc)",
-                    severity=self.severity,
-                    line=finding.line if finding else None,
-                    operation=finding.expression if finding else "oversized Python stdin heredoc",
-                    suggestion="Use apply_patch (Codex) or Write/Edit for file changes; keep stdin Python read-only.",
-                )
-            ]
+            operations = [heredoc[0]]
 
         # Strip quoted string arguments to avoid false positives on content
         # like: gh pr create --body "... cat > file ..."
@@ -527,7 +508,7 @@ class NoBashFileWrite(Rule):
         )
 
         # Check if the entire command is whitelisted.
-        if effective_patterns and _command_allowed(command, effective_patterns):
+        if not heredoc and effective_patterns and _command_allowed(command, effective_patterns):
             return []
 
         # The shell opens output files independently of the executable's behavior.
@@ -546,6 +527,9 @@ class NoBashFileWrite(Rule):
                         suggestion="Use apply_patch (Codex) or Write/Edit for maintained files; redirect scratch output to /tmp/.",
                     )
                 ]
+
+        if heredoc:
+            return self._check_stdin(*heredoc)
 
         # Cloud/infra subcommands (cp, mv) are not local shell file operations.
         if binary == "gcloud" and operations:
@@ -617,6 +601,8 @@ class NoBashFileWrite(Rule):
                 else bool(pattern.search(candidate))
             )
             if matched:
+                if label == "python stdin heredoc":
+                    return self._unknown_stdin("unsupported Python stdin invocation")
                 # Heredocs inside $(cat <<'EOF' ...) are command substitution
                 # (e.g. git commit -m, gh pr create --body), not file writes.
                 if label == "heredoc" and _HEREDOC_CMD_SUB.search(command):
@@ -664,6 +650,47 @@ class NoBashFileWrite(Rule):
                 break
 
         return violations
+
+    def _unknown_stdin(self, operation: str) -> list[Violation]:
+        return [
+            Violation(
+                rule_id=self.id,
+                message=f"Cannot classify {operation} safely",
+                operation=operation,
+                severity=self.severity,
+                suggestion=(
+                    "For literal input, quote its delimiter to prevent shell expansion."
+                    if operation.startswith("unquoted")
+                    else "Use one literal stdin invocation. Use apply_patch or Write/Edit for changes."
+                ),
+            )
+        ]
+
+    def _check_stdin(self, op: Operation, source: str, quoted: bool) -> list[Violation]:
+        if not quoted:
+            return self._unknown_stdin("unquoted heredoc with shell expansion")
+        if op.binary == "cat":
+            return [] if len(op.words) == 1 else self._unknown_stdin("cat stdin arguments")
+        args = op.words[1:]
+        if args[-1:] == ("-",):
+            args = args[:-1]
+        if any(arg not in _PYTHON_FLAGS for arg in args):
+            return self._unknown_stdin("unsupported Python stdin arguments")
+        finding = None
+        if len(source) <= 64 * 1024:
+            finding = _python_source_finding(source)
+            if not finding:
+                return []
+        return [
+            Violation(
+                rule_id=self.id,
+                message=self._python_message(finding) + " (Python stdin heredoc)",
+                severity=self.severity,
+                line=finding.line if finding else None,
+                operation=finding.expression if finding else "oversized Python stdin heredoc",
+                suggestion="Use apply_patch (Codex) or Write/Edit for changes. Keep stdin Python read-only.",
+            )
+        ]
 
     @staticmethod
     def _python_message(finding: _PythonFinding | None) -> str:

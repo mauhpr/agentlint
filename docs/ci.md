@@ -68,9 +68,20 @@ The `review_scope` report groups files, additions and removals by component.
 It separates authored files from tests, generated code, schemas, migrations,
 lockfiles, support files and mechanical changes such as pure renames.
 Project directories take precedence over common repository layouts.
-If several feature directories or matching source names span components,
-one informational suggestion names possible review boundaries. These are
-heuristics. Keep each outcome with the schema, clients and tests it requires.
+The JSON field `shared_areas` retains matching names. The `groups` field
+explains which source files suggest a common outcome, with `evidence` and
+`supporting_files` for each group. A group needs a shared feature directory,
+matching source names with a new implementation, or matching edits backed by
+test names in multiple components. New files such as `TrailStop` and
+`TrailStopMap` in the same components form one group. A name like
+`NativeStopMap` can join that group when only one feature shares the
+`StopMap` suffix. Other related names with the same final word can form
+one group. Screen and navigation edits, boards, fixtures and tests provide
+context.
+
+When multiple groups remain, one informational suggestion names possible
+review boundaries and shows example paths. These are heuristics. Keep each
+outcome with the schema, clients and tests it requires.
 This report adds no violations and never changes severity or pass criteria.
 
 ### New and existing findings
@@ -104,8 +115,8 @@ installed hook. For a project using Python 3.14 syntax, run both commands
 with Python 3.14. These examples use uv to select the interpreter explicitly.
 
 ```bash
-uvx --python 3.14 --from agentlint==2.16.0 agentlint ci --staged
-uvx --python 3.14 --from agentlint==2.16.0 agentlint ci --diff origin/main...HEAD
+uvx --python 3.14 --from agentlint==2.16.1 agentlint ci --staged --require-complete
+uvx --python 3.14 --from agentlint==2.16.1 agentlint ci --diff origin/main...HEAD --require-complete
 ```
 
 If a rule cannot parse a file, CI identifies the rule, path, snapshot, error
@@ -116,6 +127,15 @@ A skipped comparison cannot prove that a guard was removed.
 These diagnostics stay separate from violations. CI requires analysis for
 workspace-required rules. Use `--require-complete` to require it for all checks.
 
+For syntax errors, AgentLint looks up `[project].requires-python` in
+`pyproject.toml` or a numeric `.python-version`, starting in the file's
+directory and stopping at the project root. It uses the index for staged
+files and the appropriate Git tree and path for each side of a comparison.
+When available, `analysis_diagnostics[].python_project` includes `source`,
+`requires_python`, `interpreter_matches` and `retry_command`. A mismatch
+produces a suggested command to run from the project root. AgentLint never
+runs it automatically. If the interpreter matches, check the source syntax.
+
 ### External commands
 
 A command with `severity: error` requires completion by default. Other commands
@@ -125,9 +145,17 @@ controls timeouts, execution errors and unresolved placeholders. Completed
 commands with nonzero exit codes keep their configured finding severity.
 Each JSON entry reports `required`, `input`, `status` and any reason.
 
-Set `scope: project` to run a command once on the first matching text file in a
-CI invocation. A file placeholder such as `{file.path}` always runs per file.
-The default remains per file. Hooks keep their usual per-event behavior.
+Set `scope: project` to run a command once per CI invocation. Project checks
+match both paths of a Git rename and the former path of a deletion. The default
+`Write` trigger covers those path changes. To select only those events, use
+`"on": [Rename, Delete]`. If Git reports a move as a deletion and an addition,
+the triggers are `Delete` and `Write`. The first matching transition is recorded
+as `trigger` and `trigger_path` in its check result. Auto-fix commands require an
+explicit trigger to run on a removed path.
+
+A file placeholder such as `{file.path}` always runs per file, even with
+`scope: project`. Per-file commands only see surviving text files, using the
+new path for a rename. Hooks keep their usual per-event behavior.
 
 ```yaml
 rules:
@@ -167,9 +195,19 @@ CI prints the active engine and policy layers. JSON includes `engine_version`, `
 `policy_sources`, `snapshot`, `diff` and `external_checks`. Each check lists
 its name, file (or null for project scope), input and status. A checkout
 mismatch adds a diagnostic and disables `diff_only` filtering for that result.
-For a command without a file argument, CI checks for tracked changes across
-the project. An input mismatch alone leaves the exit code unchanged.
-Project-wide findings always skip line filtering.
+For commands without a file argument, CI compares the whole project, including
+untracked files visible to Git. A glob selects when to run a command. The
+command can still depend on files outside the glob. A check using a file path
+compares that file alone. Project-wide findings always skip line filtering.
+
+The default scan keeps the checkout result and adds `input_status: mismatch`
+or `input_status: unknown` when the comparison fails or cannot be made.
+With `--require-complete`, either condition makes the check and scan
+`incomplete` and exits 1, even for an optional check. The command still runs
+in the checkout. Its result appears under `checkout_status` and findings
+remain visible. Use a clean checkout of the intended tree to verify a
+project command. The comparison cannot account for ignored files, external
+dependencies or the environment.
 
 ### Rule coverage
 
@@ -193,7 +231,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - run: python -m pip install agentlint==2.16.0
+      - run: python -m pip install agentlint==2.16.1
       - run: python -m agentlint ci --diff origin/${{ github.base_ref }}...HEAD
 ```
 

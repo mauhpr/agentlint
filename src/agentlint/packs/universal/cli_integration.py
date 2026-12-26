@@ -67,11 +67,14 @@ def _check_input(context: RuleContext, name: str, file_path: str | None, keys: s
             if use_snapshot and scan.snapshot != "checkout":
                 report["input"] = f"{scan.snapshot}+checkout"
             if matches is not True:
+                report["input_status"] = "mismatch" if matches is False else "unknown"
                 detail = "differs from" if matches is False else "could not be compared with"
-                report["diagnostic"] = (
-                    f"Checkout {detail} the {scan.snapshot} snapshot. "
+                remedy = (
                     "Use {file.snapshot} for the scanned file or run in a matching checkout."
+                    if checkout_path
+                    else "Run the project check in a matching checkout."
                 )
+                report["diagnostic"] = f"Checkout {detail} the {scan.snapshot} snapshot. {remedy}"
     return report
 
 
@@ -198,30 +201,37 @@ class CliIntegration(Rule):
             if not name:
                 continue
 
-            # Filter by tool name (per-command overrides global)
-            on_tools = cmd_config.get("on", cmd_config.get(True, global_on))
-            if context.tool_name not in on_tools:
-                continue
-
             command_template = cmd_config.get("command", "")
             keys = _extract_placeholders(command_template)
             per_file = any(key.startswith("file.") for key in keys)
+            project = cmd_config.get("scope") == "project" and not per_file
+            on_tools = cmd_config.get("on", cmd_config.get(True, global_on))
+            mode = cmd_config.get("mode", "check")
+            transition = context.ci_scan is not None and context.tool_name in {"Rename", "Delete"}
+            if transition and not project:
+                continue
+            # Existing project checks use Write for path changes. Never
+            # implicitly run a fixer on an old or removed path.
+            if context.tool_name not in on_tools and not (
+                transition and mode == "check" and "Write" in on_tools
+            ):
+                continue
 
             # Filter by file glob
             glob_pattern = cmd_config.get("glob", _DEFAULT_GLOB)
             file_path = context.file_path
             if file_path:
-                rel = template_ctx.get("file.relative", "")
+                rel = (
+                    context.relative_file_path
+                    if transition
+                    else template_ctx.get("file.relative", "")
+                )
                 if not fnmatch(rel, glob_pattern) and not fnmatch(file_path, glob_pattern):
                     continue
             elif per_file:
                 continue
 
-            if (
-                context.ci_project_commands is not None
-                and cmd_config.get("scope") == "project"
-                and not per_file
-            ):
+            if context.ci_project_commands is not None and project:
                 key = (name, command_template)
                 if key in context.ci_project_commands:
                     continue
@@ -234,9 +244,10 @@ class CliIntegration(Rule):
             severity = _SEVERITY_MAP.get(severity_str, Severity.WARNING)
             diff_only = cmd_config.get("diff_only", global_diff_only)
             max_output = cmd_config.get("max_output", global_max_output)
-            mode = cmd_config.get("mode", "check")
 
             report = _check_input(context, name, file_path, keys)
+            if transition:
+                report.update(trigger=context.tool_name, trigger_path=context.relative_file_path)
             required = cmd_config.get("required", rule_config.get("required", severity.is_blocking))
             report["required"] = required
             snapshot_path = None
@@ -284,6 +295,12 @@ class CliIntegration(Rule):
                         )
                     )
                 continue
+
+            # Retain checker failures even when a different checkout cannot
+            # establish a result for the requested snapshot.
+            if context.ci_scan and context.ci_scan.require_complete and "input_status" in report:
+                report["checkout_status"] = report["status"]
+                report["status"] = "incomplete"
 
             if result.returncode == 0:
                 continue

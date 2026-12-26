@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import os
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from agentlint.ci_changes import Change, _git
@@ -80,14 +81,58 @@ def _category(path: Path, change: Change) -> str:
     return "authored"
 
 
-def _area(path: Path) -> str | None:
-    """Use explicit feature directories or matching source names as review clues."""
+def _feature(path: Path) -> str | None:
     for index, part in enumerate(path.parts[:-2]):
         if part in {"features", "feature", "modules"}:
             return path.parts[index + 1]
-    name = re.sub(r"(?:ViewModel|Controller|Screen|View|Routes|Service)$", "", path.stem)
-    name = name.lower().strip("_")
-    return name if name and name not in _GENERIC else None
+    return None
+
+
+def _words(name: str) -> tuple[str, ...]:
+    """Match feature words across CamelCase, snake_case and dashed names."""
+    split = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", name)
+    return tuple(re.findall(r"[a-z0-9]+", split.lower()))
+
+
+@dataclass
+class _Area:
+    term: str
+    explicit: bool
+    components: set[str] = field(default_factory=set)
+    files: list[str] = field(default_factory=list)
+    introduced: bool = False
+
+
+_SUPPORT = {"design", "docs", "boards", "fixtures", "assets", "test-data", "res", "resources"}
+_NAVIGATION = {"dashboard", "router", "navigator", "navigation", "activity", "coordinator", "tabs"}
+
+
+def _related_names(candidates: dict[str, _Area]) -> dict[str, str]:
+    """Keep a multiword feature and its implementations in the same components together."""
+    names = {name for name, area in candidates.items() if area.introduced and not area.explicit}
+    roots = {}
+    suffixes = defaultdict(set)
+    # Visit each prefix before any extensions. A shared product name alone
+    # cannot join two features like TeamChat and TeamBilling.
+    for name in sorted(names):
+        prefix = name.rpartition(" ")[0]
+        if " " not in prefix or prefix not in names:
+            continue
+        if candidates[prefix].components != candidates[name].components:
+            continue
+        root = roots.setdefault(prefix, prefix)
+        roots[name] = root
+        suffixes[name.partition(" ")[2]].add(root)
+
+    # TrailStopMap and NativeStopMap share "stop map". Keep ambiguous
+    # matches separate when a second feature also has that suffix.
+    for name in names - roots.keys():
+        matches = suffixes.get(name.partition(" ")[2], ())
+        if len(matches) == 1:
+            (root,) = matches
+            if candidates[root].components == candidates[name].components:
+                roots[name] = root
+    return roots
 
 
 class ReviewScope:
@@ -104,6 +149,9 @@ class ReviewScope:
         )
         self.components = defaultdict(dict)
         self.areas = defaultdict(set)
+        self.sources: dict[str, _Area] = {}
+        self.paths: dict[str, tuple[str, ...]] = {}
+        self.tests: dict[str, set[str]] = defaultdict(set)
 
     def add(self, change: Change) -> None:
         path = Path(os.path.relpath(change.path, self.root))
@@ -119,19 +167,108 @@ class ReviewScope:
         counts["files"] += 1
         counts["added"] += change.added
         counts["removed"] += change.removed
-        if category == "authored" and (area := _area(path)):
-            self.areas[area].add(component)
+        relative = path.as_posix()
+        self.paths[relative] = _words(path.stem)
+        if category == "tests":
+            for word in self.paths[relative]:
+                self.tests[word].add(component)
+        if category != "authored":
+            return
+        feature = _feature(path)
+        stem = re.sub(r"(?:ViewModel|Controller|Screen|View|Routes|Service)$", "", path.stem)
+        area = feature or stem.lower().strip("_")
+        if not area or (not feature and area in _GENERIC):
+            return
+        # Retain the original cross-component name matches for inspection.
+        # A matching filename alone is weak evidence for splitting a review.
+        self.areas[area].add(component)
+        words = _words(stem)
+        if not feature and (
+            not words
+            or words[-1] in _NAVIGATION
+            or _SUPPORT.intersection(path.parts[:-1])
+            or (change.before is not None and path.stem.endswith(("Screen", "Routes")))
+        ):
+            return
+        label = feature or " ".join(words)
+        source = self.sources.setdefault(label, _Area(feature or words[-1], bool(feature)))
+        source.components.add(component)
+        source.files.append(relative)
+        source.introduced |= change.before is None and not change.previous_path
+
+    def _groups(self) -> dict:
+        """Require independent evidence for each suggested review boundary."""
+        candidates = {
+            name: area
+            for name, area in self.sources.items()
+            if len(area.components) > 1
+            and (
+                area.explicit or area.introduced or len(self.tests[area.term] & area.components) > 1
+            )
+        }
+        related = _related_names(candidates)
+        terms = Counter(
+            area.term
+            for name, area in candidates.items()
+            if not area.explicit and name not in related
+        )
+        groups = {}
+        anchors = set()
+        by_word = defaultdict(set)
+        for name, area in sorted(candidates.items()):
+            if area.explicit:
+                key, evidence = name, "Shared feature directory"
+            elif name in related:
+                key = related[name]
+                evidence = f"Related source names anchored by '{key}' in the same components"
+            elif terms[area.term] > 1:
+                key, evidence = area.term, f"Source names share the final word '{area.term}'"
+            elif area.introduced:
+                key, evidence = name, "Matching source names with new implementation"
+            else:
+                key, evidence = area.term, "Matching source and test names across components"
+            group = groups.setdefault(
+                key, dict(evidence=evidence, components=[], files=[], supporting_files=[])
+            )
+            group["files"].extend(area.files)
+            group["components"] = sorted(set(group["components"]) | area.components)
+            anchors.update(area.files)
+            if area.introduced and not area.explicit:
+                for filename in area.files:
+                    for word in self.paths[filename]:
+                        if word not in _GENERIC:
+                            by_word[word].add(key)
+            by_word[key].add(key)
+
+        # Keep adjacent files with a single outcome. For a mixed change, attach
+        # only unambiguous matches and leave shared glue in component totals.
+        if not groups:
+            return {}
+        for path in sorted(self.paths.keys() - anchors):
+            feature = _feature(Path(path))
+            if len(groups) == 1:
+                matches = set(groups)
+            elif feature in groups:
+                matches = {feature}
+            else:
+                matches = {name for word in self.paths[path] for name in by_word.get(word, ())}
+            if len(matches) == 1:
+                groups[matches.pop()]["supporting_files"].append(path)
+        for group in groups.values():
+            group["files"].sort()
+        return dict(sorted(groups.items()))
 
     def report(self) -> dict:
         shared = {
             area: sorted(parts) for area, parts in sorted(self.areas.items()) if len(parts) > 1
         }
         advisory = None
-        if len(shared) > 1:
+        groups = self._groups()
+        if len(groups) > 1:
             advisory = dict(
                 severity="info",
                 message="Multiple areas changed across components. Consider separate reviews for "
-                + ", ".join(list(shared)[:4])
+                + ", ".join(list(groups)[:4])
                 + ". Keep each independently testable outcome with its schema, migrations, "
                 "generated clients and tests.",
             )
@@ -142,5 +279,6 @@ class ReviewScope:
             tip_sha=self.tip_sha,
             components=dict(sorted(self.components.items())),
             shared_areas=shared,
+            groups=groups,
             advisory=advisory,
         )
