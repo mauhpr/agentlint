@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 
-from agentlint.utils.shell import Operation, split_operations
+from agentlint.utils.shell import VARIABLE_REF, Operation, split_operations
 from agentlint.utils.shell_writes import write_operands
 
 _READS = {"cat", "head", "tail", "ls", "wc", "grep", "rg", "cut"}
@@ -88,6 +88,7 @@ def synthetic_sample(command: str, adapter: str, event: str, tool: str) -> dict:
         or adapter not in {"codex", "claude"}
         or not isinstance(command, str)
         or len(command) > 8192
+        or VARIABLE_REF.search(command)
     ):
         return unavailable
     operations = split_operations(command, for_writes=True)

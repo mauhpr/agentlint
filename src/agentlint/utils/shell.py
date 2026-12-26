@@ -257,6 +257,7 @@ from dataclasses import dataclass, field  # noqa: E402
 _CONTROL_OPS = ("&&", "||", ";", "|", "&")
 _REDIRECT_RE = re.compile(r"^(\d*)(>>|>&|>\||>|<&|<|&>>|&>)$")
 _BRACE_NAMES = re.compile(r"\{\w[\w.-]*(?:,\w[\w.-]*)+\}")
+VARIABLE_REF = re.compile(r"\$(?:[a-zA-Z_]\w*|\{[a-zA-Z_]\w*\})")
 
 
 @dataclass(frozen=True)
@@ -310,6 +311,13 @@ def _tokenize(command: str, *, for_writes: bool = False) -> list[tuple[str, bool
             word.append(names.group())
             i = names.end()
             continue
+        # Keep simple references opaque when locating writes. Never expand
+        # them or grant other callers a read exemption.
+        if for_writes and c == "$" and (ref := VARIABLE_REF.match(command, i)):
+            begin()
+            word.append(ref.group())
+            i = ref.end()
+            continue
         if c in "\x00\r`$(){}":
             return None
         if c == "'":
@@ -325,6 +333,10 @@ def _tokenize(command: str, *, for_writes: bool = False) -> list[tuple[str, bool
             buf: list[str] = []
             while j < n and command[j] != '"':
                 ch = command[j]
+                if for_writes and ch == "$" and (ref := VARIABLE_REF.match(command, j)):
+                    buf.append(ref.group())
+                    j = ref.end()
+                    continue
                 if ch in "$`":
                     return None
                 if ch == "\\" and j + 1 < n and command[j + 1] in '"\\$`\n':

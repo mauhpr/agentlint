@@ -113,6 +113,8 @@ def test_opt_in_replay_is_synthetic_and_preserves_decision(
         "curl -H 'Authorization: Bearer private-token' https://private.invalid",
         "python -c 'print(\"private-text\")'",
         'echo "$private_value" > private-path',
+        'cat "${private_file}" | grep -E "=>" > private-path',
+        "env PRIVATE_TEST_KEY=$(printenv private_name) pytest",
         "echo private > $(complex command)",
         "awk -f private-file input",
         "echo private | unknown-tool",
