@@ -1405,6 +1405,12 @@ def approve_revoke(grant_id):
 @click.option("--diff", default=None, help="Git revision or range (e.g., origin/main...HEAD)")
 @click.option("--staged", is_flag=True, help="Scan only the Git index against HEAD")
 @click.option("--show-existing", is_flag=True, help="Expand unchanged findings in text output")
+@click.option(
+    "--stack-parent",
+    multiple=True,
+    metavar="REF",
+    help="Include review scope and compare explicit intermediate PR tips, in base-to-tip order.",
+)
 @click.option("--rule-coverage", is_flag=True, help="Show completed quality checks by file suffix")
 @click.option(
     "--review-scope",
@@ -1422,6 +1428,7 @@ def ci(
     show_existing: bool,
     rule_coverage: bool,
     review_scope: bool,
+    stack_parent: tuple[str, ...],
     require_complete: bool,
     project_dir: str | None,
     output_format: str,
@@ -1431,10 +1438,10 @@ def ci(
 
     if staged and diff:
         raise click.UsageError("--staged and --diff are mutually exclusive")
+    review_scope = review_scope or bool(stack_parent)
     if review_scope and not re.fullmatch(r"[^-\s]\S*?\.\.\.[^-\s]\S*", diff or ""):
-        raise click.UsageError(
-            "--review-scope needs --diff TARGET...HEAD with an explicit PR target"
-        )
+        option = "--stack-parent" if stack_parent else "--review-scope"
+        raise click.UsageError(f"{option} needs --diff TARGET...HEAD with an explicit PR target")
     counts = dict(
         files_changed=0,
         files_evaluated=0,
@@ -1556,7 +1563,7 @@ def ci(
             from agentlint.review_scope import ReviewScope
 
             base, tip = diff.split("...", 1)
-            review = ReviewScope(project_dir, base, tip, config.projects)
+            review = ReviewScope(project_dir, base, tip, config.projects, stack_parent)
         comparison = f"{review.base_sha}...{review.tip_sha}" if review else diff
         for change in changes(project_dir, comparison, staged):
             if change.previous_path:
@@ -1637,7 +1644,7 @@ def ci(
     if rule_coverage:
         metadata["rule_coverage"] = dict(sorted(coverage.items()))
     if review:
-        metadata["review_scope"] = review.report()
+        metadata["review_scope"] = review.report(all_violations)
     if projects:
         from agentlint.evidence import find_receipts
 

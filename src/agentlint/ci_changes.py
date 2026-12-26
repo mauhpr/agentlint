@@ -230,6 +230,7 @@ def changes(
     staged: bool,
     *,
     read_before: bool = True,
+    stats_only: bool = False,
     directories: tuple[str, ...] = (),
 ):
     """Use raw blob IDs so merge bases, renames and index versions agree with Git."""
@@ -303,7 +304,7 @@ def changes(
             change.skipped = "binary"
         elif not mode.startswith("100") or status == "U":
             change.skipped = "unreadable"
-        else:
+        elif not stats_only:
             _read(root, change, old if read_before else None, new if snapshot else None)
         yield change
     for path in untracked:

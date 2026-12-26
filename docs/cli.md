@@ -230,6 +230,9 @@ Options:
   --diff TEXT           Git revision or range (e.g., origin/main...HEAD)
   --staged              Scan only the Git index against HEAD
   --show-existing       Expand unchanged findings in text output
+  --stack-parent REF    Include review scope and compare explicit intermediate PR tips,
+                        in base-to-tip order.
+  --rule-coverage       Show completed quality checks by file suffix
   --review-scope        Summarize a PR against its immediate target using --diff
                         TARGET...HEAD
   --require-complete    Fail CI on incomplete analysis or external checks

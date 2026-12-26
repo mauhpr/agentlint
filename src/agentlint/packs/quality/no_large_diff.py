@@ -108,6 +108,11 @@ class NoLargeDiff(Rule):
             removed = max(0, len(lines_before) - len(lines_after))
 
         violations: list[Violation] = []
+        stack_hint = (
+            " For a stack, review each PR against its immediate parent."
+            if context.diff_counts is not None
+            else ""
+        )
 
         if added > max_added:
             violations.append(
@@ -116,7 +121,11 @@ class NoLargeDiff(Rule):
                     message=f"{added} lines added {scope} ({limit_label} {max_added})",
                     severity=self.severity,
                     file_path=context.file_path,
-                    suggestion="Break into smaller, reviewable changes",
+                    suggestion=(
+                        "Review the per-file total." + stack_hint
+                        if stack_hint
+                        else "Break into smaller, reviewable changes."
+                    ),
                 )
             )
 
@@ -136,7 +145,7 @@ class NoLargeDiff(Rule):
                     suggestion=(
                         "Verify the file is no longer needed and recovery is available."
                         if deleting
-                        else "Review large deletions carefully before proceeding"
+                        else "Review large deletions carefully before proceeding." + stack_hint
                     ),
                 )
             )
