@@ -11,7 +11,12 @@ sprawl rather than routine test/doc additions. Configure via the rule's
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+from pathlib import Path
+
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
+from agentlint.project_tests import project_of
+from agentlint.session import workspace_dir
 
 _DEFAULT_MAX_NEW_FILES = 10
 
@@ -35,6 +40,31 @@ def _is_exempt(file_path: str, exempt_paths: list[str]) -> bool:
     return any(fragment and fragment in normalised for fragment in exempt_paths)
 
 
+def creation_summary(state: dict, root: str) -> dict | None:
+    """Expose aggregate session totals and only this worktree's paths."""
+    window = state.get("_creation_windows", {}).get(root)
+    if not window:
+        return None
+    return {
+        **window,
+        "worktree": root,
+        "worktree_count": sum(window["projects"].values()),
+        "session_count": len(state["files_created"]),
+        "started_at": state["_creation_start"],
+        "last_at": state["_creation_last"],
+    }
+
+
+def describe_creations(summary: dict) -> str:
+    recent = ", ".join(repr(p) for p in summary["recent_paths"])
+    return (
+        f"{summary['session_count']} new files this session (max {summary['limit']}) "
+        f"from {summary['started_at'] or 'an earlier session event'} to {summary['last_at']}. "
+        f"{summary['worktree_count']} in this worktree ({summary['worktree']!r}). "
+        f"Most recent here: {recent}."
+    )
+
+
 class NoFileCreationSprawl(Rule):
     id = "no-file-creation-sprawl"
     description = "Warns when too many new files are created in a session"
@@ -47,7 +77,7 @@ class NoFileCreationSprawl(Rule):
             return []
 
         # Only trigger for new files (no file_content_before means it didn't exist)
-        if context.file_content_before is not None:
+        if context.file_content_before is not None or context.file_move:
             return []
 
         file_path = context.file_path
@@ -67,21 +97,42 @@ class NoFileCreationSprawl(Rule):
         if _is_exempt(file_path, exempt_paths):
             return []
 
-        # Track in session state
-        created = context.session_state.setdefault("files_created", [])
-        if file_path not in created:
-            created.append(file_path)
+        state = context.session_state
+        created = state.setdefault("files_created", [])
+        path = Path(context.working_directory or context.project_dir, file_path).resolve()
+        if str(path) in created or file_path in created:
+            return []
 
-        count = len(created)
-        if count > max_new:
-            return [
-                Violation(
-                    rule_id=self.id,
-                    message=f"{count} new files created this session (max {max_new})",
-                    severity=self.severity,
-                    file_path=file_path,
-                    suggestion="Consider extending existing files instead of creating new ones",
-                )
-            ]
+        root = workspace_dir(context.project_dir, str(path.parent))
+        projects = context.config.get("_evidence", {}).get("_projects", [])
+        project = project_of(str(path), root, projects)
+        now = datetime.now(UTC).isoformat(timespec="seconds")
+        # Preserve an older session's total without inventing a start time.
+        state.setdefault("_creation_start", None if created else now)
+        state["_creation_last"] = now
+        created.append(str(path))
+        window = state.setdefault("_creation_windows", {}).setdefault(
+            root, {"projects": {}, "recent_paths": []}
+        )
+        window["limit"] = max_new
+        counts = window["projects"]
+        counts[project] = counts.get(project, 0) + 1
+        relative = path.relative_to(root).as_posix() if path.is_relative_to(root) else path.name
+        window["recent_paths"] = [*window["recent_paths"][-2:], relative]
 
-        return []
+        # A distributed session can cross the overall limit before any one
+        # worktree or package does. Report each crossing once.
+        if max_new + 1 not in (len(created), sum(counts.values()), counts[project]):
+            return []
+        summary = creation_summary(state, root)
+        assert summary is not None
+        label = project if project != "." else "worktree root"
+        return [
+            Violation(
+                rule_id=self.id,
+                message=f"{describe_creations(summary)} {counts[project]} in project {label}.",
+                severity=self.severity,
+                file_path=file_path,
+                suggestion="Review related files together. Inspect project counts with agentlint status --diagnostics.",
+            )
+        ]

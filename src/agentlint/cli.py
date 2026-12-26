@@ -2837,9 +2837,19 @@ def status(
         if item["state"] == "awaiting_approval" and item["approval_status"] == "observed_only"
     ]
     if diagnostics:
-        from agentlint.session import drift_diagnostics
+        from agentlint.packs.quality.no_file_creation_sprawl import (
+            creation_summary,
+            describe_creations,
+        )
+        from agentlint.session import drift_diagnostics, session_keys, workspace_dir
 
-        drift = drift_diagnostics(project_dir, session_id, platform)
+        drift_groups = drift_diagnostics(project_dir, session_id, platform)
+        root = workspace_dir(project_dir)
+        creations = [
+            summary_row
+            for key in sorted(session_keys(session_id, platform))
+            if (summary_row := creation_summary(load_session(key), root))
+        ]
     past_blocks = [item for item in activity["actions"] if item["state"] == "agentlint_blocked"]
     if as_json:
         payload = {
@@ -2920,7 +2930,8 @@ def status(
                 }
             )
         if diagnostics:
-            payload["drift"] = drift
+            payload["drift"] = drift_groups
+            payload["file_creation"] = creations
         if section:
             payload = {
                 key: value
@@ -3081,7 +3092,11 @@ def status(
     for problem in cloud["problems"]:
         click.echo(f"  ! {problem}")
     if diagnostics:
-        for group in drift:
+        for window in creations:
+            click.echo("  " + describe_creations(window))
+            for name, count in sorted(window["projects"].items()):
+                click.echo(f"    {name}  {count} files")
+        for group in drift_groups:
             click.echo(f"  Agent={group['agent_id'] or 'unknown'}, worktree={group['worktree']}")
             click.echo(
                 "  Test runs " + ", ".join(f"{v} {k}" for k, v in group["test_results"].items())
