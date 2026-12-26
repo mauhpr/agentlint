@@ -72,9 +72,12 @@ The JSON field `shared_areas` retains matching names. The `groups` field
 explains which source files suggest a common outcome, with `evidence` and
 `supporting_files` for each group. A group needs a shared feature directory,
 matching source names with a new implementation, or matching edits backed by
-test names in multiple components. Related names with the same final word
-can form one group. Existing screen and navigation changes, boards, fixtures
-and test files provide context.
+test names in multiple components. New files such as `TrailStop` and
+`TrailStopMap` in the same components form one group. A name like
+`NativeStopMap` can join that group when only one feature shares the
+`StopMap` suffix. Other related names with the same final word can form
+one group. Screen and navigation edits, boards, fixtures and tests provide
+context.
 
 When multiple groups remain, one informational suggestion names possible
 review boundaries and shows example paths. These are heuristics. Keep each

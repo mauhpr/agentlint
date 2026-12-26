@@ -189,6 +189,61 @@ def test_mixed_features_show_reasons_and_files_for_one_advisory(root):
     assert "ChatScreen.kt" in text.output and "FormsView.swift" in text.output
 
 
+@pytest.mark.parametrize(
+    ("names", "expected"),
+    [
+        (["TrailStop", "TrailStopMap"], {"trail stop"}),
+        (
+            ["TrailStop", "TrailStopMap", "NativeStopMap", "TrailStopRouting"],
+            {"trail stop"},
+        ),
+        (
+            ["TrailStop", "TrailStopMap", "NativeStopMap", "Chat", "Billing", "DemoMap"],
+            {"trail stop", "chat", "billing", "demo map"},
+        ),
+        (
+            ["TrailStop", "TrailStopMap", "BusStop", "BusStopMap", "NativeStopMap"],
+            {"trail stop", "bus stop", "native stop map"},
+        ),
+        (["Team", "TeamChat", "TeamForms"], {"team", "team chat", "team forms"}),
+    ],
+)
+def test_feature_names_need_a_specific_shared_root_and_unambiguous_extensions(
+    root, names, expected
+):
+    files = {
+        f"mobile/{platform}/{name}.{ext}": f"// {name}\n"
+        for platform, ext in (("android", "kt"), ("ios", "swift"))
+        for name in names
+    }
+    commit(root, files)
+    result = review(root)
+    groups = result["groups"]
+    assert set(groups) == expected
+    assert bool(result["advisory"]) == (len(expected) > 1)
+    assert sorted(path for group in groups.values() for path in group["files"]) == sorted(files)
+    if "trail stop" in groups:
+        assert "trail stop" in groups["trail stop"]["evidence"]
+        assert "mobile/ios/TrailStopMap.swift" in groups["trail stop"]["files"]
+
+
+def test_related_file_names_in_different_components_remain_distinct(root):
+    files = {
+        f"{directory}/{platform}/{name}.{ext}": f"// {name}\n"
+        for directory, names in (
+            ("mobile", ["TrailStop", "TrailStopMap"]),
+            ("apps", ["NativeStopMap", "TrailStopForms"]),
+        )
+        for platform, ext in (("android", "kt"), ("ios", "swift"))
+        for name in names
+    }
+    commit(root, files)
+    groups = review(root)["groups"]
+    assert set(groups) == {"trail stop", "native stop map", "trail stop forms"}
+    assert groups["trail stop"]["components"] == ["mobile/android", "mobile/ios"]
+    assert groups["native stop map"]["components"] == ["apps/android", "apps/ios"]
+
+
 def test_matching_edits_need_corroboration_for_a_split(root):
     paths = [
         f"mobile/{platform}/{name}.{ext}"

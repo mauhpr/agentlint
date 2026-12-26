@@ -107,6 +107,34 @@ _SUPPORT = {"design", "docs", "boards", "fixtures", "assets", "test-data", "res"
 _NAVIGATION = {"dashboard", "router", "navigator", "navigation", "activity", "coordinator", "tabs"}
 
 
+def _related_names(candidates: dict[str, _Area]) -> dict[str, str]:
+    """Keep a multiword feature and its implementations in the same components together."""
+    names = {name for name, area in candidates.items() if area.introduced and not area.explicit}
+    roots = {}
+    suffixes = defaultdict(set)
+    # Visit each prefix before any extensions. A shared product name alone
+    # cannot join two features like TeamChat and TeamBilling.
+    for name in sorted(names):
+        prefix = name.rpartition(" ")[0]
+        if " " not in prefix or prefix not in names:
+            continue
+        if candidates[prefix].components != candidates[name].components:
+            continue
+        root = roots.setdefault(prefix, prefix)
+        roots[name] = root
+        suffixes[name.partition(" ")[2]].add(root)
+
+    # TrailStopMap and NativeStopMap share "stop map". Keep ambiguous
+    # matches separate when a second feature also has that suffix.
+    for name in names - roots.keys():
+        matches = suffixes.get(name.partition(" ")[2], ())
+        if len(matches) == 1:
+            (root,) = matches
+            if candidates[root].components == candidates[name].components:
+                roots[name] = root
+    return roots
+
+
 class ReviewScope:
     def __init__(self, root: str, base: str, tip: str, projects: dict):
         self.root = root
@@ -178,13 +206,21 @@ class ReviewScope:
                 area.explicit or area.introduced or len(self.tests[area.term] & area.components) > 1
             )
         }
-        terms = Counter(area.term for area in candidates.values() if not area.explicit)
+        related = _related_names(candidates)
+        terms = Counter(
+            area.term
+            for name, area in candidates.items()
+            if not area.explicit and name not in related
+        )
         groups = {}
         anchors = set()
         by_word = defaultdict(set)
         for name, area in sorted(candidates.items()):
             if area.explicit:
                 key, evidence = name, "Shared feature directory"
+            elif name in related:
+                key = related[name]
+                evidence = f"Related source names anchored by '{key}' in the same components"
             elif terms[area.term] > 1:
                 key, evidence = area.term, f"Source names share the final word '{area.term}'"
             elif area.introduced:
