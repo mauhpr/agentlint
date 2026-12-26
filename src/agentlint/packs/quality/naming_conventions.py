@@ -12,6 +12,7 @@ import re
 from pathlib import PurePath
 
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
+from agentlint.packs.file_patterns import SCRIPT_EXTENSIONS
 
 _SNAKE_CASE_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 _CAMEL_CASE_RE = re.compile(r"^[a-z][a-zA-Z0-9]*$")
@@ -23,8 +24,6 @@ _EXT_TO_CONVENTION = {
     "rb": "snake_case",
     "rs": "snake_case",
     "go": "snake_case",
-    "ts": "camelCase",
-    "js": "camelCase",
     "tsx": "PascalCase",
     "jsx": "PascalCase",
 }
@@ -105,8 +104,8 @@ class NamingConventions(Rule):
         convention_name = None
         if ext in ("py",) and "python" in rule_config:
             convention_name = rule_config["python"]
-        elif ext in ("ts", "js") and "typescript" in rule_config:
-            convention_name = rule_config["typescript"]
+        elif p.suffix in SCRIPT_EXTENSIONS:
+            convention_name = rule_config.get("typescript", "camelCase")
         elif ext in ("tsx", "jsx") and "react_components" in rule_config:
             convention_name = rule_config["react_components"]
         else:

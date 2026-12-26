@@ -21,33 +21,13 @@ import time
 from pathlib import Path, PurePath
 
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
+from agentlint.packs.file_patterns import CODE_EXTENSIONS
 from agentlint.project_tests import project_of, scoped, suite_commands
 
 _WRITE_TOOLS = {"Write", "Edit"}
 _BASH_TOOLS = {"Bash"}
 
 _DEFAULT_THRESHOLD = 15
-
-_DEFAULT_CODE_EXTENSIONS = {
-    ".py",
-    ".ts",
-    ".tsx",
-    ".js",
-    ".jsx",
-    ".rs",
-    ".go",
-    ".rb",
-    ".java",
-    ".kt",
-    ".swift",
-    ".c",
-    ".cpp",
-    ".h",
-    ".cs",
-    ".ex",
-    ".vue",
-    ".svelte",
-}
 
 
 class DriftDetector(Rule):
@@ -125,7 +105,7 @@ class DriftDetector(Rule):
         state["_drift_worktree"] = worktree
         rule_config = context.config.get("drift-detector", {})
         threshold = rule_config.get("threshold", _DEFAULT_THRESHOLD)
-        extensions = set(rule_config.get("extensions", list(_DEFAULT_CODE_EXTENSIONS)))
+        extensions = rule_config.get("extensions", CODE_EXTENSIONS)
 
         # PRE_TOOL_USE: only fire on `git commit` (commit-boundary nudge).
         if context.event == HookEvent.PRE_TOOL_USE:

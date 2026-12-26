@@ -14,31 +14,10 @@ import os
 
 from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
-from agentlint.packs.file_patterns import exempt_test_file
+from agentlint.packs.file_patterns import CODE_EXTENSIONS, exempt_test_file
 
 _DEFAULT_MAX_ADDED = 200
 _DEFAULT_MAX_REMOVED = 100
-
-_DEFAULT_CODE_EXTENSIONS = {
-    ".py",
-    ".ts",
-    ".tsx",
-    ".js",
-    ".jsx",
-    ".rs",
-    ".go",
-    ".rb",
-    ".java",
-    ".kt",
-    ".swift",
-    ".c",
-    ".cpp",
-    ".h",
-    ".cs",
-    ".ex",
-    ".vue",
-    ".svelte",
-}
 
 # Default migration directory fragments. A migration is a single
 # conceptual unit even when it generates a 200+ line file; splitting
@@ -77,7 +56,7 @@ class NoLargeDiff(Rule):
 
         # Exempt non-code files — .md, .yml, .json, etc. are often large single-write documents
         if context.file_path:
-            extensions = set(rule_config.get("extensions", list(_DEFAULT_CODE_EXTENSIONS)))
+            extensions = rule_config.get("extensions", CODE_EXTENSIONS)
             ext = os.path.splitext(context.file_path)[1]
             if ext and ext not in extensions:
                 return []

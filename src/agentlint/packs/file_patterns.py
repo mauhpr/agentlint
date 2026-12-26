@@ -1,10 +1,32 @@
-"""Filename conventions shared by the size rules."""
+"""Source suffixes and filename exemptions shared by built-in rules."""
 
 from __future__ import annotations
 
 import posixpath
 from fnmatch import fnmatchcase
 from itertools import pairwise
+
+SCRIPT_EXTENSIONS = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts")
+JS_TS_EXTENSIONS = (*SCRIPT_EXTENSIONS, ".jsx", ".tsx")
+CODE_EXTENSIONS = frozenset(
+    {
+        *JS_TS_EXTENSIONS,
+        ".py",
+        ".rs",
+        ".go",
+        ".rb",
+        ".java",
+        ".kt",
+        ".swift",
+        ".c",
+        ".cpp",
+        ".h",
+        ".cs",
+        ".ex",
+        ".vue",
+        ".svelte",
+    }
+)
 
 _TEST_PATTERNS = (
     "test_*",

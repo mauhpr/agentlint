@@ -11,6 +11,7 @@ from pathlib import Path
 
 from agentlint.core.analysis import scoped_statements
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
+from agentlint.packs.file_patterns import JS_TS_EXTENSIONS
 from agentlint.packs.quality.guard_sites import GuardIndex, local_sites
 
 _FILE_TOOLS = {"Write", "Edit"}
@@ -262,7 +263,7 @@ def _verified_relocation(
 
 
 def _is_code_file(path: str) -> bool:
-    return any(path.endswith(ext) for ext in (".py", ".js", ".jsx", ".ts", ".tsx"))
+    return path.endswith((".py", *JS_TS_EXTENSIONS))
 
 
 def _ignored_test_output(context: RuleContext) -> bool:

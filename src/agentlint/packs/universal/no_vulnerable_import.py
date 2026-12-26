@@ -36,6 +36,7 @@ import re
 from typing import Any
 
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
+from agentlint.packs.file_patterns import JS_TS_EXTENSIONS
 
 _FILE_TOOLS = {"Edit", "Write"}
 
@@ -161,7 +162,7 @@ def _extract_imports(content: str, file_path: str | None) -> list[tuple[str, str
     out: list[tuple[str, str]] = []
     ext = (file_path or "").lower().rsplit(".", 1)[-1] if file_path else ""
 
-    is_js = ext in {"js", "jsx", "mjs", "cjs", "ts", "tsx"}
+    is_js = f".{ext}" in JS_TS_EXTENSIONS
     is_py = ext == "py"
 
     # If extension is unknown but content looks JS/TS-ish, still try JS.
