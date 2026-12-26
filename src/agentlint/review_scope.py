@@ -104,6 +104,7 @@ class _Area:
 
 
 _SUPPORT = {"design", "docs", "boards", "fixtures", "assets", "test-data", "res", "resources"}
+_IMAGE_SUFFIXES = {".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".avif"}
 _NAVIGATION = {"dashboard", "router", "navigator", "navigation", "activity", "coordinator", "tabs"}
 
 
@@ -182,6 +183,10 @@ class ReviewScope:
         # Retain the original cross-component name matches for inspection.
         # A matching filename alone is weak evidence for splitting a review.
         self.areas[area].add(component)
+        # A textual image can have the same stem as source on both clients.
+        # It can support that feature but cannot establish an implementation.
+        if path.suffix.lower() in _IMAGE_SUFFIXES:
+            return
         words = _words(stem)
         if not feature and (
             not words
@@ -215,6 +220,7 @@ class ReviewScope:
         groups = {}
         anchors = set()
         by_word = defaultdict(set)
+        by_phrase = defaultdict(set)
         for name, area in sorted(candidates.items()):
             if area.explicit:
                 key, evidence = name, "Shared feature directory"
@@ -233,25 +239,37 @@ class ReviewScope:
             group["files"].extend(area.files)
             group["components"] = sorted(set(group["components"]) | area.components)
             anchors.update(area.files)
-            if area.introduced and not area.explicit:
-                for filename in area.files:
-                    for word in self.paths[filename]:
-                        if word not in _GENERIC:
-                            by_word[word].add(key)
-            by_word[key].add(key)
+            if len(words := _words(key)) > 1:
+                by_phrase[words].add(key)
+                by_phrase[_words(name)].add(key)
+            else:
+                by_word[key].add(key)
+                if area.introduced and not area.explicit:
+                    for filename in area.files:
+                        for word in self.paths[filename]:
+                            if word not in _GENERIC:
+                                by_word[word].add(key)
 
-        # Keep adjacent files with a single outcome. For a mixed change, attach
-        # only unambiguous matches and leave shared glue in component totals.
+        # A single word from a compound name is weak evidence. Require a full
+        # phrase in the stem or a matching directory, even for a single group.
         if not groups:
             return {}
+        lengths = {len(phrase) for phrase in by_phrase}
         for path in sorted(self.paths.keys() - anchors):
-            feature = _feature(Path(path))
-            if len(groups) == 1:
-                matches = set(groups)
-            elif feature in groups:
+            filename = Path(path)
+            feature = _feature(filename)
+            if feature in groups:
                 matches = {feature}
+            elif len(groups) == 1 and not by_phrase:
+                matches = set(groups)
             else:
-                matches = {name for word in self.paths[path] for name in by_word.get(word, ())}
+                words = self.paths[path]
+                matches = {name for word in words for name in by_word.get(word, ())}
+                for length in lengths:
+                    for start in range(len(words) - length + 1):
+                        matches.update(by_phrase.get(words[start : start + length], ()))
+                for directory in filename.parts[:-1]:
+                    matches.update(by_phrase.get(_words(directory), ()))
             if len(matches) == 1:
                 groups[matches.pop()]["supporting_files"].append(path)
         for group in groups.values():
@@ -264,6 +282,9 @@ class ReviewScope:
         }
         advisory = None
         groups = self._groups()
+        grouped = {
+            path for group in groups.values() for path in group["files"] + group["supporting_files"]
+        }
         if len(groups) > 1:
             advisory = dict(
                 severity="info",
@@ -280,5 +301,8 @@ class ReviewScope:
             components=dict(sorted(self.components.items())),
             shared_areas=shared,
             groups=groups,
+            grouped_count=len(grouped),
+            total_count=len(self.paths),
+            ungrouped_files=sorted(self.paths.keys() - grouped),
             advisory=advisory,
         )

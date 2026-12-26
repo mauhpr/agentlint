@@ -1717,12 +1717,16 @@ def ci(
                     f"{key} {row['files']}" for key, row in sorted(categories.items())
                 )
                 click.echo(f"  {component} · {totals}")
+            click.echo(
+                f"  {summary['grouped_count']} of {summary['total_count']} paths grouped, "
+                f"{len(summary['ungrouped_files'])} ungrouped"
+            )
             if summary["advisory"]:
                 click.echo("  INFO  " + summary["advisory"]["message"])
                 for name, group in list(summary["groups"].items())[:4]:
                     files = group["files"]
                     click.echo(f"    {name} · {group['evidence']} · {files[0]!r}, {files[-1]!r}")
-                click.echo("    Use --format json for all files and supporting changes.")
+            click.echo("  Use --format json for groups, supporting paths and ungrouped_files.")
         if scan.external_checks:
             click.echo("External checks (working directory is the checkout)")
             for check in scan.external_checks:

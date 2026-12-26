@@ -123,6 +123,86 @@ def test_rename_is_mechanical_and_moved_file_still_scanned(root):
     report = review(root)
     assert report["advisory"] is None
     assert report["components"]["."]["mechanical"]["files"] == 1
+    assert report["ungrouped_files"] == ["service.py"]
+    assert report["grouped_count"] == 0 and report["total_count"] == 1
+
+
+@pytest.mark.parametrize("mixed", [True, False])
+def test_multiword_support_needs_a_whole_name_or_a_matching_directory(root, mixed):
+    features = ["TrailStop", "TrailStopMap", "NativeStopMap"]
+    if mixed:
+        features.append("Chat")
+    implementation = {
+        f"mobile/{platform}/{name}.{ext}": f"// {name}\n"
+        for name in features
+        for platform, ext in (("android", "kt"), ("ios", "swift"))
+    }
+    supporting = [
+        "docs/TrailStop/overview.md",
+        "docs/native-stop-map.test.mjs",
+        "mobile/ios/tests/TrailStopTest.swift",
+        "packages/media/trail-stop.svg",
+    ]
+    outside = [
+        "assets/first-trail.svg",
+        "docs/general.md",
+        "docs/native-assets.mjs",
+        "mobile/ios/Account.swift",
+    ]
+    if mixed:
+        outside += ["docs/chat-trail-stop.md", "assets/trail-stop/chat.svg"]
+    commit(root, {**implementation, **dict.fromkeys(supporting + outside, "// note\n")})
+    result = review(root)
+    assert bool(result["advisory"]) == mixed
+    assert result["groups"]["trail stop"]["supporting_files"] == sorted(supporting)
+    assert result["ungrouped_files"] == sorted(outside)
+    assert result["grouped_count"] == len(implementation) + len(supporting)
+    assert result["total_count"] == result["grouped_count"] + len(outside)
+    text = CliRunner().invoke(
+        main, ["ci", "--project-dir", str(root), "--diff", "trunk...HEAD", "--review-scope"]
+    )
+    assert text.exit_code == 0
+    assert f"{result['grouped_count']} of {result['total_count']} paths grouped" in text.output
+    assert "ungrouped_files" in text.output
+
+
+@pytest.mark.parametrize("renames", ["true", "false"])
+def test_review_partitions_the_git_change_including_skipped_paths(root, renames):
+    git(root, "config", "diff.renames", renames)
+    commit(root, {"gone.txt": "removed\n", "old name.py": "run()\n"})
+    git(root, "branch", "before")
+    git(root, "mv", "old name.py", "new name.py")
+    (root / "gone.txt").unlink()
+    (root / "image.bin").write_bytes(b"\x00\xff")
+    commit(
+        root,
+        {
+            "mobile/ios/Chat.swift": "// feature\n",
+            "mobile/android/Chat.kt": "// feature\n",
+            "docs/chat.md": "docs\n",
+            "notes\t1.md": "unassigned\n",
+            "mobile/ios/Forms.swift": "// forms\n",
+            "mobile/android/Forms.kt": "// forms\n",
+        },
+    )
+    result = review(root, "before")
+    reported = [
+        name
+        for group in result["groups"].values()
+        for name in group["files"] + group["supporting_files"]
+    ]
+    assert len(reported) == result["grouped_count"] == 5
+    expected = ["image.bin", "gone.txt", "new name.py", "notes\t1.md"]
+    if renames == "false":
+        expected.append("old name.py")
+    assert result["ungrouped_files"] == sorted(expected)
+    assert len(set(reported + expected)) == result["total_count"] == 5 + len(expected)
+
+
+def test_empty_range_has_an_empty_partition(root):
+    result = review(root)
+    assert result["ungrouped_files"] == []
+    assert result["total_count"] == result["grouped_count"] == 0
 
 
 def _mobile_change(*, mixed):
