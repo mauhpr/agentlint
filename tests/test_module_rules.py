@@ -84,6 +84,16 @@ def write(name, *, before=GUARD, after=BARE, config=None):
     )
 
 
+def test_extensionless_source_preserves_the_default_but_respects_an_explicit_list():
+    rule = NoLargeDiff()
+    case = write("build", before="", after=BODY)
+    assert rule.evaluate(case)
+    case.config[rule.id] = {"extensions": [".mjs"]}
+    assert not rule.evaluate(case)
+    case.config[rule.id] = {"extensions": [""]}
+    assert rule.evaluate(case)
+
+
 @pytest.mark.parametrize("suffix", MODULES)
 def test_policy_and_exemptions(suffix):
     filename = "batch." + suffix

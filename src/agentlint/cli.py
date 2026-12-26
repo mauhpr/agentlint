@@ -43,7 +43,7 @@ from agentlint.agents_md import (
     merge_with_existing,
     parse_agents_md,
 )
-from agentlint.ci_changes import CIScan, changes
+from agentlint.ci_changes import CIScan, changes, record_rule_coverage
 from agentlint.cli_queue import register_queue_commands
 from agentlint.config import load_config
 from agentlint.core.analysis import FileAnalysis
@@ -1405,6 +1405,7 @@ def approve_revoke(grant_id):
 @click.option("--diff", default=None, help="Git revision or range (e.g., origin/main...HEAD)")
 @click.option("--staged", is_flag=True, help="Scan only the Git index against HEAD")
 @click.option("--show-existing", is_flag=True, help="Expand unchanged findings in text output")
+@click.option("--rule-coverage", is_flag=True, help="Show completed quality checks by file suffix")
 @click.option(
     "--review-scope",
     is_flag=True,
@@ -1419,6 +1420,7 @@ def ci(
     diff: str | None,
     staged: bool,
     show_existing: bool,
+    rule_coverage: bool,
     review_scope: bool,
     require_complete: bool,
     project_dir: str | None,
@@ -1541,6 +1543,7 @@ def ci(
     total_evaluated = 0
     project_commands = set()
     previous_paths = {}
+    coverage = {}
     unfinished_statuses = {"timeout", "error", "skipped", "incomplete"}
     engine = Engine(config=config, rules=rules)
     # A removed path can select a project command without being a file to
@@ -1619,6 +1622,8 @@ def ci(
                 pre_findings = result.violations
                 total_evaluated += result.rules_evaluated
             diagnostics.extend(analysis.diagnostics)
+            if rule_coverage:
+                record_rule_coverage(coverage, file_path, analysis)
             if analysis.diagnostics or any(
                 row["file_path"] and row["status"] in unfinished_statuses
                 for row in scan.external_checks[first_check:]
@@ -1629,6 +1634,8 @@ def ci(
         raise click.ClickException(f"Cannot read Git comparison: {exc}") from exc
 
     guard_index.annotate(all_violations, project_dir)
+    if rule_coverage:
+        metadata["rule_coverage"] = dict(sorted(coverage.items()))
     if review:
         metadata["review_scope"] = review.report()
     if projects:
@@ -1694,6 +1701,14 @@ def ci(
             f"{counts['files_unreadable']} unreadable (+{counts['lines_added']} -{counts['lines_removed']})"
         )
         _print_project_verification(metadata)
+        if rule_coverage:
+            click.echo("Quality checks by suffix (completed / evaluated files)")
+            for suffix, row in metadata["rule_coverage"].items():
+                detail = ", ".join(
+                    f"{name} {count}/{row['files_evaluated']}"
+                    for name, count in row["checks"].items()
+                )
+                click.echo(f"  {suffix!r} · {detail}")
         if review:
             summary = metadata["review_scope"]
             click.echo(f"Review scope · {review.base}...{review.tip} · files by component")

@@ -354,6 +354,7 @@ class NoErrorHandlingRemoval(Rule):
         if not rule_config.get("enabled", True):
             return []
 
+        context.analysis.checked_rules.add(self.id)
         deleting = (
             not move
             and context.tool_input.get("patch_action") == "delete"

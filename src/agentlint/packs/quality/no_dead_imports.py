@@ -122,12 +122,13 @@ class NoDeadImports(Rule):
 
         # Check if this file should be ignored
         basename = os.path.basename(file_path)
-        if basename in ignore_files:
+        if basename in ignore_files or not file_path.endswith((".py", *JS_TS_EXTENSIONS)):
             return []
 
         unused = _find_unused(file_path, content, context.analysis)
         if unused is None:
             return []
+        context.analysis.checked_rules.add(self.id)
 
         # Grace period: defer first detection, fire on second consecutive
         if grace and context.ci_scan is None and context.session_state is not None:

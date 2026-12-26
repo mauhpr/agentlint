@@ -58,7 +58,7 @@ class NoLargeDiff(Rule):
         if context.file_path:
             extensions = rule_config.get("extensions", CODE_EXTENSIONS)
             ext = os.path.splitext(context.file_path)[1]
-            if ext and ext not in extensions:
+            if (ext or "extensions" in rule_config) and ext not in extensions:
                 return []
 
         # Exempt test files — comprehensive tests should not be penalized
@@ -82,6 +82,7 @@ class NoLargeDiff(Rule):
             if _is_migration_file(context.file_path, migration_paths):
                 return []
 
+        context.analysis.checked_rules.add(self.id)
         max_added = rule_config.get("max_lines_added", _DEFAULT_MAX_ADDED)
         max_removed = rule_config.get("max_lines_removed", _DEFAULT_MAX_REMOVED)
 

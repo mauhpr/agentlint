@@ -118,6 +118,7 @@ class NamingConventions(Rule):
         if not pattern:
             return []
 
+        context.analysis.checked_rules.add(self.id)
         if pattern.match(stem):
             return []
 

@@ -8,8 +8,29 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from agentlint.core.analysis import AnalysisDiagnostic
+from agentlint.core.analysis import AnalysisDiagnostic, FileAnalysis
 from agentlint.core.models import Rule, RuleContext, Violation
+
+
+def record_rule_coverage(report: dict, path: str, analysis: FileAnalysis) -> None:
+    """Count supported file checks once per evaluated path, never just rule dispatches."""
+    suffix = os.path.splitext(path)[1] or "(none)"
+    row = report.setdefault(
+        suffix,
+        {
+            "files_evaluated": 0,
+            "checks": {
+                "naming-conventions": 0,
+                "no-dead-imports": 0,
+                "no-error-handling-removal": 0,
+                "no-large-diff": 0,
+            },
+        },
+    )
+    row["files_evaluated"] += 1
+    incomplete = {d.rule_id for d in analysis.diagnostics}
+    for rule_id in row["checks"].keys() & (analysis.checked_rules - incomplete):
+        row["checks"][rule_id] += 1
 
 
 def _finding_keys(findings: list[Violation], content: str):
