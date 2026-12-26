@@ -141,11 +141,15 @@ class NamingConventions(Rule):
     def _suggest_name(self, stem: str, convention: str, ext: str) -> str:
         """Generate a suggested filename in the target convention."""
         # Split on common separators
-        words = re.split(r"[-_\s]+|(?<=[a-z])(?=[A-Z])", stem)
+        words = re.split(r"[^a-zA-Z0-9]+|(?<=[a-z])(?=[A-Z])", stem)
         words = [w.lower() for w in words if w]
+        if not words or words[0][0].isdigit():
+            words.insert(0, "example")
 
         if convention == "snake_case":
             return "_".join(words) + f".{ext}"
+        elif convention == "kebab-case":
+            return "-".join(words) + f".{ext}"
         elif convention == "camelCase":
             return words[0] + "".join(w.capitalize() for w in words[1:]) + f".{ext}"
         elif convention == "PascalCase":

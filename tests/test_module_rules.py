@@ -72,6 +72,30 @@ def test_module_finding_parity_for_the_index_and_a_committed_range(tmp_path):
     assert staged["violations"] == committed["violations"]
 
 
+def test_commonjs_uses_local_bindings_in_the_index_and_committed_tip(tmp_path):
+    repo = GitRepo()
+    repo._run_ci(tmp_path, config="packs: [quality]\n")
+    used = {
+        "read.cjs": "const {read: load} = require('./store'); module.exports = load\n",
+        "read.cts": "import store = require('./store'); export = store\n",
+    }
+    unused = {
+        "read.cjs": "const {read: load} = require('./store'); module.exports = 1\n",
+        "read.cts": "import store = require('./store'); export = 1\n",
+    }
+    stage(tmp_path, used)
+    assert not repo.scan(tmp_path, "--staged", "--require-complete")["violations"]
+    stage(tmp_path, unused)
+    staged = repo.scan(tmp_path, "--staged", "--require-complete")
+    repo.git(tmp_path, "commit", "-qm", "Unused CommonJS bindings")
+    stage(tmp_path, used)
+    committed = repo.scan(tmp_path, "--diff", "HEAD^...HEAD", "--require-complete")
+    assert staged["violations"] == committed["violations"]
+    assert len(committed["violations"]) == 2
+    assert {v["message"].split()[-1] for v in committed["violations"]} == {"load", "store"}
+    assert all(v["rule_id"] == "no-dead-imports" for v in committed["violations"])
+
+
 def write(name, *, before=GUARD, after=BARE, config=None):
     return RuleContext(
         event=HookEvent.POST_TOOL_USE,
@@ -150,6 +174,11 @@ def test_module_naming_policy(suffix):
     assert not rule.evaluate(write(filename, config={rule.id: {"typescript": "kebab-case"}}))
     assert not rule.evaluate(write("format-rate.test." + suffix))
     assert not rule.evaluate(write("migrations/" + filename))
+    config = {rule.id: {"typescript": "kebab-case"}}
+    [notice] = rule.evaluate(write("formatRate." + suffix, config=config))
+    assert filename in notice.suggestion
+    [notice] = rule.evaluate(write("---." + suffix))
+    assert "example." + suffix in notice.suggestion
 
 
 @pytest.mark.parametrize("ext", ["cjs", "cts", "js", "ts"])
