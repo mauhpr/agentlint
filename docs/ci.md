@@ -112,8 +112,8 @@ installed hook. For a project using Python 3.14 syntax, run both commands
 with Python 3.14. These examples use uv to select the interpreter explicitly.
 
 ```bash
-uvx --python 3.14 --from agentlint==2.16.0 agentlint ci --staged
-uvx --python 3.14 --from agentlint==2.16.0 agentlint ci --diff origin/main...HEAD
+uvx --python 3.14 --from agentlint==2.16.1 agentlint ci --staged --require-complete
+uvx --python 3.14 --from agentlint==2.16.1 agentlint ci --diff origin/main...HEAD --require-complete
 ```
 
 If a rule cannot parse a file, CI identifies the rule, path, snapshot, error
@@ -123,6 +123,15 @@ A `partial` check still ran a fallback, such as scanning an entire migration.
 A skipped comparison cannot prove that a guard was removed.
 These diagnostics stay separate from violations. CI requires analysis for
 workspace-required rules. Use `--require-complete` to require it for all checks.
+
+For syntax errors, AgentLint looks up `[project].requires-python` in
+`pyproject.toml` or a numeric `.python-version`, starting in the file's
+directory and stopping at the project root. It uses the index for staged
+files and the appropriate Git tree and path for each side of a comparison.
+When available, `analysis_diagnostics[].python_project` includes `source`,
+`requires_python`, `interpreter_matches` and `retry_command`. A mismatch
+produces a suggested command to run from the project root. AgentLint never
+runs it automatically. If the interpreter matches, check the source syntax.
 
 ### External commands
 
@@ -219,7 +228,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - run: python -m pip install agentlint==2.16.0
+      - run: python -m pip install agentlint==2.16.1
       - run: python -m agentlint ci --diff origin/${{ github.base_ref }}...HEAD
 ```
 

@@ -155,6 +155,21 @@ listing and dry runs are excluded. Display commands, background jobs, recovery
 such as `pytest || true` and pipelines without verified pipefail cannot prove
 success. A host reporting only completion leaves the result unknown.
 
+You can save the runner's exit code immediately, show the end of a log,
+and return that exact code from a shell script.
+
+```bash
+npm --prefix docs/design test > /private/tmp/design-test.log 2>&1
+rc=$?
+tail -n 20 /private/tmp/design-test.log
+exit "$rc"
+```
+
+The runner's arguments must still match the configured suite. Reassigning
+the variable, returning a different status or piping directly to an unchecked
+`tail` leaves the result unverified. Displayed log text alone cannot verify
+instrumentation.
+
 For `adb shell am instrument`, an explicit positive `OK (N tests)` runner
 summary or a structured result is required. Failure markers override exit zero.
 Connected Gradle runs also require a test summary or structured result.
