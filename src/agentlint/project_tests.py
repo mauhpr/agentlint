@@ -8,7 +8,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from agentlint.config import project_prefix
-from agentlint.runners import identify_runner
+from agentlint.runners import identify_runner, runner_operations
 from agentlint.session import operation_directory
 from agentlint.utils.shell import split_operations
 
@@ -78,14 +78,15 @@ def test_projects(context, command: str, root: str) -> tuple[str, ...]:
     if Path(root) != Path(context.project_dir).resolve():
         return ()
     workdir = Path(context.working_directory or context.project_dir).resolve()
-    if workdir == Path(root) and context.command.strip() == command:
+    suites = settings.get("suites", [])
+    operations = runner_operations(context.command or "", suites) or []
+    if workdir == Path(root) and len(operations) == 1 and operations[0].text == command:
         for suite in settings.get("suites", []):
             if command == suite["command"]:
                 return tuple(dict.fromkeys(name.rstrip("/") for name in suite["projects"]))
 
     # Infer the target of a native runner only from an unambiguous directory.
     # An explicit contract for that target always requires the exact invocation.
-    operations = split_operations(context.command or "") or []
     if (
         not operations
         or operations[-1].text != command

@@ -4,8 +4,64 @@ from __future__ import annotations
 
 import re
 import shlex
+from dataclasses import replace
 
-from agentlint.utils.shell import unwrap_simple_command
+from agentlint.utils.shell import VARIABLE_REF, Operation, split_operations, unwrap_simple_command
+
+# Only a literal, immediate capture followed by optional log display and
+# exit with that same variable preserves the runner's status. Other shell
+# programs stay on the ordinary, conservative parser.
+_END = r"(?:;[ \t]*\n?|\n)[ \t]*"
+_LOG_PATH = rf"""(?:[\w./-]+|'[\w ./-]+'|"(?:[\w ./-]+|{VARIABLE_REF.pattern})")"""
+_SAVED_EXIT = re.compile(
+    _END
+    + r'(?P<name>[a-z_]\w*|RC|STATUS|CODE|EXIT_CODE|TEST_STATUS)=(?:"\$\?"|\$\?)'
+    + _END
+    + r"(?:(?:/usr/bin/)?tail(?:[ \t]+-(?:n[ \t]*)?\d+)?[ \t]+"
+    + _LOG_PATH
+    + _END
+    + r')?exit[ \t]+(?P<quote>"?)\$(?:(?P=name)|\{(?P=name)\})(?P=quote)[ \t]*;?\Z'
+)
+_LOG_VARIABLE = re.compile(
+    r'[ \t]+(?:[12]?>>?|&>>?)[ \t]*"' + VARIABLE_REF.pattern + r'"(?:[ \t]+2>&1)?\Z'
+)
+
+
+def runner_operations(command: str, suites=()) -> list[Operation] | None:
+    """Use the same literal invocation for discovery, attribution and receipts."""
+    source = command.strip()
+    operations = split_operations(source)
+    if operations is None:
+        if saved := _SAVED_EXIT.search(source):
+            source = source[: saved.start()].rstrip()
+        # A quoted log path is data. No expansion in a command name, option
+        # or test selector is accepted as evidence.
+        source = _LOG_VARIABLE.sub("", source)
+        if not saved and source == command.strip():
+            return None
+        operations = split_operations(source)
+        if not operations or not source.endswith(operations[-1].source):
+            return None
+    if not operations or len(operations) != 1 or not suites:
+        return operations
+    op = operations[0]
+    # Bind the configured command to the tested argv, never to a filter,
+    # another command, a changed stdin, or the path of a log file.
+    if (
+        op.source == source
+        and op.redirects
+        and all(
+            re.fullmatch(r"(?:[12]?>>?|&>>?|2>&)", operator)
+            and (operator != "2>&" or target == "1")
+            for operator, target in op.redirects
+        )
+    ):
+        for suite in suites:
+            exact = suite["command"]
+            if source.startswith(exact) and tuple(shlex.split(exact)) == op.words:
+                return [replace(op, source=exact)]
+    return operations
+
 
 _RUN_WRAPPERS = {
     ("uv", "run"),

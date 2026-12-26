@@ -100,11 +100,18 @@ def native_key(platform: str, identity: str) -> str:
 
 def operation_directory(context, test_command: str | None = None) -> Path | None:
     """Resolve the literal cd and git -C chain leading to a test or commit."""
-    from agentlint.runners import runner_directory
+    from agentlint.runners import runner_directory, runner_operations
     from agentlint.utils.shell import split_operations, unwrap_simple_command
 
     directory = Path(context.working_directory or context.project_dir)
-    for op in split_operations(context.command or "") or []:
+    operations = (
+        runner_operations(
+            context.command or "", context.config.get("_evidence", {}).get("suites", [])
+        )
+        if test_command
+        else split_operations(context.command or "")
+    )
+    for op in operations or []:
         words = unwrap_simple_command(list(op.words)) or []
         if not words:
             continue
