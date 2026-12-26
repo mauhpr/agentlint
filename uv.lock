@@ -8,6 +8,7 @@ version = "2.16.1"
 source = { editable = "." }
 dependencies = [
     { name = "click" },
+    { name = "packaging" },
     { name = "pyyaml" },
     { name = "requests" },
 ]
@@ -29,6 +30,7 @@ requires-dist = [
     { name = "click", specifier = ">=8.0" },
     { name = "fastmcp", marker = "extra == 'dev'", specifier = ">=3.0" },
     { name = "fastmcp", marker = "extra == 'mcp'", specifier = ">=3.0" },
+    { name = "packaging", specifier = ">=23.2" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.24" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0" },

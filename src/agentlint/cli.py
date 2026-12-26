@@ -661,6 +661,10 @@ def _evaluate_tool_context(context, config, rules):
         session_state=session_state,
         required_rules=config.required_rules,
     )
+    if result.analysis_diagnostics:
+        from agentlint.python_guidance import python_guidance
+
+        result.analysis_diagnostics = python_guidance(result.analysis_diagnostics, project_dir)
     for issue in result.analysis_diagnostics:
         result.violations.append(
             Violation(
@@ -672,7 +676,11 @@ def _evaluate_tool_context(context, config, rules):
                 ),
                 file_path=issue.file_path,
                 line=issue.line,
-                suggestion="Check the source syntax and run AgentLint with the project's Python version.",
+                suggestion=(
+                    issue.python_project.describe()
+                    if issue.python_project
+                    else "Check the source syntax and run AgentLint with the project's Python version."
+                ),
             )
         )
 
@@ -1532,6 +1540,7 @@ def ci(
     all_violations: list = []
     total_evaluated = 0
     project_commands = set()
+    previous_paths = {}
     unfinished_statuses = {"timeout", "error", "skipped", "incomplete"}
     engine = Engine(config=config, rules=rules)
     # A removed path can select a project command without being a file to
@@ -1547,6 +1556,8 @@ def ci(
             review = ReviewScope(project_dir, base, tip, config.projects)
         comparison = f"{review.base_sha}...{review.tip_sha}" if review else diff
         for change in changes(project_dir, comparison, staged):
+            if change.previous_path:
+                previous_paths[change.path] = change.previous_path
             if review:
                 review.add(change)
             if projects:
@@ -1630,6 +1641,10 @@ def ci(
             max_age=config.evidence.get("max_age"),
         )
         metadata["project_verification"] = projects.report(config, receipts, scan)
+    if diagnostics:
+        from agentlint.python_guidance import python_guidance
+
+        diagnostics = python_guidance(diagnostics, project_dir, scan, previous_paths)
     scanned = counts["files_evaluated"]
     new = [v for v in all_violations if v.status == "new"]
     existing = [v for v in all_violations if v.status == "existing"]
@@ -1707,7 +1722,13 @@ def ci(
             click.echo(f"Incomplete analysis in {counts['files_incomplete']} file(s)")
             for issue in diagnostics:
                 click.echo(f"  {issue.describe()}")
-            click.echo("Check source syntax and use the project's Python version for AgentLint.")
+            for hint in dict.fromkeys(d.python_project for d in diagnostics):
+                if hint:
+                    click.echo("  " + hint.describe())
+                else:
+                    click.echo(
+                        "Check source syntax and use the project's Python version for AgentLint."
+                    )
         if incomplete:
             click.echo("Verification incomplete. Review unreadable files and check diagnostics.")
         if not all_violations and incomplete:

@@ -26,6 +26,20 @@ def scoped_statements(tree: ast.AST) -> Iterator[tuple[tuple[str, ...], ast.AST]
 
 
 @dataclass(frozen=True)
+class PythonProject:
+    source: str
+    requires_python: str
+    interpreter_matches: bool
+    retry_command: str | None
+
+    def describe(self) -> str:
+        requirement = f"{self.source} requires Python {self.requires_python}."
+        if self.interpreter_matches:
+            return requirement + " The running interpreter matches. Check source syntax."
+        return requirement + f" Retry from the project root with {self.retry_command}"
+
+
+@dataclass(frozen=True)
 class AnalysisDiagnostic:
     rule_id: str
     file_path: str
@@ -33,6 +47,7 @@ class AnalysisDiagnostic:
     status: str
     reason: str
     line: int | None = None
+    python_project: PythonProject | None = None
 
     def describe(self) -> str:
         location = f"{self.file_path}:{self.line}" if self.line else self.file_path
