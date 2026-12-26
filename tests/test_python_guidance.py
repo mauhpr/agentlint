@@ -176,7 +176,9 @@ def test_unusable_index_metadata_is_ignored(tmp_path):
         '[project]\nrequires-python="3.14; echo private_metadata"',
         '[project]\nrequires-python=">=3.14,<"',
         "project = 1",
-        "#" * 300_000 + "\n" + PYPROJECT,
+        # Pytest exports the case ID to child processes. Keep the oversized
+        # fixture out of the environment so Linux can still launch Git.
+        pytest.param("#" * 300_000 + "\n" + PYPROJECT, id="oversized-pyproject"),
     ],
 )
 def test_invalid_metadata_cannot_supply_commands_or_hide_syntax_errors(tmp_path, source):
