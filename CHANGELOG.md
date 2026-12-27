@@ -2,9 +2,13 @@
 
 ## Unreleased
 
-## v2.16.2 (2026-12-26) — Module checks and stacked pull requests
+## v2.16.2 (2026-12-26) — Handler checks, module coverage and stacked pull requests
 
 - JavaScript and TypeScript checks now cover `.mjs`, `.cjs`, `.mts` and `.cts`. Removed handlers and large changes get the same checks as their `.js` and `.ts` counterparts. Filename conventions, custom extension lists and test and migration exemptions still apply.
+- The handler check uses Tree-sitter and its JavaScript and TypeScript grammars to distinguish real handlers from comments, strings and JSX text. A handler in another function no longer hides a removal. Package installers now install the parser dependencies.
+- A Python call moved outside its `try` body can trigger a review even when the handler remains. The warning shows both locations for a call that is unchanged and unique within its scope.
+- An exact host tool return with unknown outcome stays in history without another click reminder. A process handle reports a running command. Ambiguous and pending requests retain the conditional guidance.
+- Literal ripgrep and grep search patterns can include commands such as `cp`. Actual copies and redirects are still checked against their own destinations.
 - The unused import check recognizes static ES imports and CommonJS bindings, including aliases. It checks references on the declaration line and skips comments, string examples and side-effect-only imports.
 - Use `agentlint ci --rule-coverage` to see how many files of each suffix completed the naming, unused import, handler and size checks.
 - `--review-scope` reports grouped and total path counts and lists `ungrouped_files` in JSON. A single shared word no longer assigns a supporting file to a multiword feature.

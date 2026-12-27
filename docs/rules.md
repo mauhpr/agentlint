@@ -574,10 +574,21 @@ original and proposed file. Each retained check counts once in its enclosing
 class or function. For example, deleting a guard in `first()` still warns when
 `second()` has an identical guard. A direct extraction can be verified when
 the same change includes the imported helper, matching arguments and guard.
-Renamed scopes or changed conditions can require manual verification. The
-JavaScript and TypeScript check looks for the loss of all local handling
-patterns, including `.catch()`. This applies to `.js`, `.jsx`, `.mjs`, `.cjs`,
-`.ts`, `.tsx`, `.mts` and `.cts`.
+Renamed scopes or changed conditions can require manual verification.
+
+An exception handler can stay in place while a call loses protection. If the
+same Python call occurs exactly once in its scope before and after an edit,
+the rule checks whether it moved out of the protected `try` body. A warning
+shows both call locations. Calls still inside another protected block, calls
+with changed arguments and repeated calls are excluded from this comparison.
+
+For `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts` and `.cts`, the rule
+uses Tree-sitter to compare `try/catch`, `try/finally`, promise `.catch()` and
+JSX `ErrorBoundary` sites by kind and enclosing function. Removing one handler
+can warn even when a different function retains an identical handler.
+Comments, strings and JSX text do not count as handling. Code inside template
+expressions does count. Anonymous callbacks can share the same enclosing
+scope, so the comparison cannot establish runtime equivalence.
 
 If handling may have moved, CI shows the original location and candidate
 calls or conditions in the changed code. An imported helper may lead to a
@@ -591,7 +602,10 @@ protections. The rule skips that prompt for ignored, untracked output under
 change. Edits to surviving code, tracked deletions and the separate
 large-deletion warning keep their checks.
 
-If either Python snapshot fails to parse, the rule reports incomplete analysis. If the original guard is known and the edited file cannot be parsed, the rule warns that the guard still needs verification. The line number on a removal refers to the original file.
+If a required snapshot fails to parse, the rule reports incomplete analysis.
+If the original guard is known and the edited file cannot be parsed, the rule
+warns that the guard still needs verification. The line number on a removal
+refers to the original file.
 
 ### `no-file-creation-sprawl`
 
@@ -928,6 +942,11 @@ Blocks file writes via Bash commands, enforcing use of the Write/Edit
 tools instead. Detects: `cat >`, `echo >`, `tee`, `sed -i`, `cp`, `mv`,
 `perl -pi`, `awk >`, `dd of=`, `python -c ... open(...).write()`, and
 heredocs.
+
+The shell parser separates literal search arguments from commands. A pattern
+such as `rg -n '^cp ' input.txt` supplies no copy destination. A subsequent
+`cp`, a pipeline into `tee` or a shell output redirect still gets its own
+destination check. Ripgrep options that run programs keep the conservative checks.
 
 AWK comparisons such as `awk 'NR > 1 {print $1}' report.tsv` are reads.
 Output from `print` or `printf` redirected to a file is checked separately
