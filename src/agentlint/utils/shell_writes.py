@@ -25,6 +25,15 @@ def write_operands(op: Operation) -> tuple[str, list[str]] | None:
     if not words:
         return None
     binary, args = words[0].rsplit("/", 1)[-1], words[1:]
+    if binary in {"rg", "grep", "egrep", "fgrep"}:
+        # Literal search terms are data, even when they look like a shell
+        # operation. Shell redirects are checked separately for every tool.
+        # Keep executable ripgrep options on the conservative fallback path.
+        if binary == "rg" and any(
+            arg.partition("=")[0] in {"--pre", "--hostname-bin"} for arg in args
+        ):
+            return None
+        return binary, []
     if binary == "sed":
         return _sed_outputs(args)
     if binary in {"awk", "gawk", "nawk", "mawk"}:

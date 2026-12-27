@@ -1,8 +1,12 @@
 """File write guards must keep flags and destinations local to each command."""
 
+import json
+
 import pytest
 
 from agentlint.utils.shell import split_operations
+from tests.test_awk_writes import evaluate
+from tests.test_reliable_evaluation import hook
 from tests.test_shell_semantics import _rule_ids
 
 
@@ -65,3 +69,67 @@ def test_opaque_syntax_stays_conservative_with_literal_targets():
 
 def test_in_place_edit_still_denied_for_regular_files():
     assert "no-bash-file-write" in _rule_ids("sed -i 's/a/b/' example.txt")
+
+
+@pytest.mark.parametrize("adapter", ["codex", "claude"])
+@pytest.mark.parametrize(
+    ("command", "deny"),
+    [
+        ("rg -n 'copy' input.txt", False),
+        ("rg -n '^cp ' input.txt", False),
+        ("rg -n 'before|^cp |after' input.txt", False),
+        (r"rg -n '^trap|^cp |^\s*(if|source|exec|command)|server|^#' input.txt", False),
+        ("cp source.txt destination.txt", True),
+    ],
+)
+def test_only_the_executable_can_supply_copy_operands(tmp_path, adapter, command, deny):
+    (tmp_path / "agentlint.yml").write_text("packs: [universal, security]\n")
+    result = hook(tmp_path, "Bash", {"command": command}, adapter=adapter)
+    assert result.exit_code == 0
+    decision = json.loads(result.output or "{}").get("hookSpecificOutput", {})
+    assert (decision.get("permissionDecision") == "deny") is deny
+    assert ("no-bash-file-write" in result.output) is deny
+
+
+@pytest.mark.parametrize(
+    "search",
+    [
+        "env LC_ALL=C /usr/bin/rg -n '^cp |tee report|^mv ' src/{one,two}",
+        "grep -E 'cp src dst|sed -i /text/|tee output' input.txt",
+        "rg -e 'cp a b' -e 'mv x y' README.md | head",
+        "command rg -F 'cat > example/.env' example/.env",
+        "rg -n 'cp file output' input.txt > /tmp/search.log",
+    ],
+)
+def test_literal_patterns_do_not_supply_write_destinations(search):
+    assert not _rule_ids(search) & {"no-env-commit", "no-bash-file-write"}
+
+
+@pytest.mark.parametrize(
+    ("command", "target"),
+    [
+        ("rg '^cp ' input.txt; cp -f -- source.txt 'out file.txt'", "out file.txt"),
+        ("rg '^cp ' input.txt && env LANG=C /bin/cp -t src a b", "src"),
+        ("rg 'cp a b' README.md > result.txt", "result.txt"),
+        ("rg 'cp a b' README.md | tee results.log", "results.log"),
+        ("rg 'cp a b' README.md\nmv /tmp/source target", "target"),
+        ("rg 'cp a b' README.md; cp src .env", ".env"),
+    ],
+)
+def test_search_data_does_not_exempt_real_writes(command, target):
+    [issue] = evaluate(command)
+    assert issue.file_path == target
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sh -c 'cp source destination'",
+        "rg --pre 'cp source destination' pattern docs",
+        "rg --hostname-bin='cp source destination' pattern docs",
+        'rg "$(cp source destination)" docs',
+        "rg 'cp source destination' docs | xargs cp file destination",
+    ],
+)
+def test_opaque_or_executable_inputs_keep_conservative_checks(command):
+    assert evaluate(command)
