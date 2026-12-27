@@ -187,7 +187,12 @@ Only a request the host still shows as pending needs attention. Check
 `observed_only` and `needs_click: null`. After 15 minutes without a change,
 the request becomes `stale`. A refresh alone cannot reopen it. A correlated
 tool result or continuation shows `resolved` and `needs_click: false`.
-Completion events correlate by tool call ID or a unique matching action.
+A streaming command can return a process handle while its state is `running`.
+When a `PostToolUse` event matches the exact tool ID without a conclusive
+outcome, the history shows `approval_status: returned` and `state: unknown`.
+Routine hooks stop repeating click guidance for that call. A tool return
+alone cannot prove that the process succeeded or that permission was granted.
+Ambiguous matches and explicit pending states keep the conditional guidance.
 The summary retains `observed_blockers` for compatibility. Its entries are
 observations, and `confirmed_pending` stays null without a live host signal.
 

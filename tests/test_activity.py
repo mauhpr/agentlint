@@ -139,15 +139,68 @@ def test_orphan_approval_with_missing_metadata_binds_to_known_completion(tmp_pat
     assert len(actions) == 1 and actions[0]["state"] == "completed"
 
 
-def test_unknown_tool_response_preserves_pending_evidence_on_resume(tmp_path, hook):
+def test_exact_tool_return_without_exit_keeps_history_without_repeating_clicks(tmp_path, hook):
     hook(tmp_path, "PermissionRequest")
     changed = hook(tmp_path, "PostToolUse", tool_response={"status": "unknown"})
-    assert "do not interrupt or resubmit" in changed.output
+    assert "click" not in changed.output and "awaiting_approval" not in changed.output
     item = status(tmp_path)["actions"][0]
     assert item["state"] == "unknown"
     assert item["approval_observed"] is True
+    assert item["approval_status"] == "returned"
+    assert item["needs_click"] is False and item["live_state_confirmed"] is False
+    assert "outcome unknown" in item["next_action"]
     resume = hook(tmp_path, "SessionStart", source="resume", tool_input={})
     assert "do not interrupt or resubmit" not in resume.output
+
+
+def test_streaming_command_is_not_a_completed_process(tmp_path, hook):
+    from agentlint.activity import pending_context
+
+    hook(tmp_path, "PermissionRequest")
+    hook(tmp_path, "SessionStart", source="resume", tool_input={})
+    update = hook(tmp_path, "PostToolUse", tool_response={"session_id": 811, "output": "private"})
+    [entry] = status(tmp_path)["actions"]
+    assert entry["state"] == "running" and entry["needs_click"] is False
+    assert "still running" in entry["next_action"]
+    assert "still running" in update.output and "click" not in update.output
+    assert "private" not in update.output and "811" not in json.dumps(entry.get("next_action"))
+    assert pending_context(str(tmp_path), "parent-session", platform=entry["platform"]) is None
+    hook(tmp_path, "PostToolUse", tool_response={"session_id": 811, "exit_code": 2})
+    [entry] = status(tmp_path)["actions"]
+    assert entry["state"] == "tool_failed"
+
+
+def test_only_exact_returns_stop_routine_reminders(tmp_path):
+    from agentlint.activity import observe, pending_context, snapshot
+
+    root = str(tmp_path)
+    data = {"session_id": "user", "tool_use_id": "one", "tool_name": "Bash"}
+    observe(data, event="PermissionRequest", project_dir=root)
+    assert "only if the host" in pending_context(root, "user")
+    observe(data, event="PostToolUse", project_dir=root)
+    assert pending_context(root, "user") is None
+    assert snapshot(root)["actions"][0]["approval_status"] == "returned"
+    observe(
+        {**data, "tool_response": {"status": "awaiting_approval"}},
+        event="PostToolUse",
+        project_dir=root,
+    )
+    assert "only if the host" in pending_context(root, "user")
+    observe(
+        {**data, "tool_use_id": None, "tool_name": "Edit"},
+        event="PermissionRequest",
+        project_dir=root,
+    )
+    observe(
+        {**data, "tool_use_id": "two", "tool_name": "Edit"}, event="PostToolUse", project_dir=root
+    )
+    notice = pending_context(root, "user")
+    assert "unique_action_match" in notice and "only if the host" in notice
+    observe(
+        {**data, "tool_use_id": "two", "tool_name": "Edit"}, event="PostToolUse", project_dir=root
+    )
+    assert snapshot(root)["actions"][0]["approval_status"] == "observed_only"
+    assert pending_context(root, "user") is None
 
 
 def test_status_is_readonly_without_observations(tmp_path, monkeypatch):
@@ -240,16 +293,17 @@ def test_approval_delivery_is_atomic_and_session_filter_works(tmp_path, monkeypa
     assert pending_context(str(tmp_path), "two")
 
 
-def test_native_check_and_observe_post_hooks_do_not_duplicate_context(tmp_path):
+@pytest.mark.parametrize(("state", "notified"), [("unknown", False), ("awaiting_approval", True)])
+def test_native_check_and_observe_post_hooks_do_not_duplicate_context(tmp_path, state, notified):
     _hook(tmp_path, "PermissionRequest", adapter="codex")
-    first = _hook(tmp_path, "PostToolUse", adapter="codex", tool_response={"status": "unknown"})
-    assert "Native host approval observations" in first.output
+    first = _hook(tmp_path, "PostToolUse", adapter="codex", tool_response={"status": state})
+    assert ("Native host approval observations" in first.output) is notified
     payload = {
         "session_id": "parent-session",
         "tool_use_id": "call-1",
         "tool_name": "Bash",
         "tool_input": {"command": "printf private-command-value"},
-        "tool_response": {"status": "unknown"},
+        "tool_response": {"status": state},
         "agent_id": "child-agent",
     }
     duplicate = CliRunner().invoke(

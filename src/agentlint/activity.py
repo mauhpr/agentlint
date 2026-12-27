@@ -161,6 +161,14 @@ def observe(
     elif status in {"running", "awaiting_approval", "unknown"}:
         state = status
     elif (
+        event == "PostToolUse"
+        and code is None
+        and status != "completed"
+        and response.get("session_id") is not None
+    ):
+        # A command can yield a process handle while the host call returns.
+        state = "running"
+    elif (
         code == 0
         or status == "completed"
         or platform in {"claude", "continue", "kimi", "grok"}
@@ -252,6 +260,10 @@ def observe(
         old = {}
         if previous:
             old = json.loads(previous[0])
+            # Repeating an inferred match with its new ID cannot establish
+            # that the original permission prompt carried that ID.
+            if event == "PostToolUse" and old.get("correlation") == "unique_action_match":
+                record["correlation"] = "unique_action_match"
             if not agent_event and old["state"] in _TERMINAL:
                 if invocation_hash or event != "PreToolUse":
                     # A late notification is evidence of observation, not a
@@ -309,6 +321,14 @@ def _approval_status(item: dict) -> str:
         return "none"
     if item["state"] in _TERMINAL or item["state"] == "running":
         return "resolved"
+    if (
+        item["state"] == "unknown"
+        and item.get("source_event") == "PostToolUse"
+        and item.get("correlation") == "tool_use_id"
+    ):
+        # Also handles retained records from earlier releases. A tool return
+        # ends the wait for that call, without proving approval or success.
+        return "returned"
     if time.time() - item.get("changed_at", item["observed_at"]) > 900:
         return "stale"
     return "observed_only"
@@ -317,6 +337,10 @@ def _approval_status(item: dict) -> str:
 def _next_action(item: dict) -> str:
     if item["state"] == "agentlint_blocked":
         return "Resolve AgentLint rules: " + ", ".join(item.get("blocked_rules", []))
+    if item["state"] == "running":
+        return "Tool call returned. Process still running at the last observation."
+    if item["approval_status"] == "returned":
+        return "Tool call returned. Process outcome unknown."
     if item["approval_status"] == "resolved":
         return "The tool moved past this request. No approval click needed."
     if item["approval_status"] == "stale":
@@ -376,7 +400,9 @@ def snapshot(
             item["approval_status"] = _approval_status(item)
             if item["approval_status"] == "stale":
                 item["stale"] = True
-            item["needs_click"] = False if item["approval_status"] == "resolved" else None
+            item["needs_click"] = (
+                False if item["approval_status"] in {"resolved", "returned"} else None
+            )
             item["actionable"] = False if item["state"] in _TERMINAL else item["needs_click"]
             item["correlation_confidence"] = {
                 "tool_use_id": "exact",
@@ -434,7 +460,11 @@ def pending_context(
                     continue
                 # Historical terminal events need no initial notification.
                 fresh = time.time() - item.get("changed_at", item["observed_at"]) <= 900
-                if fresh and (previous or item.get("approval_observed")):
+                if (
+                    fresh
+                    and (previous or item.get("approval_observed"))
+                    and _approval_status(item) != "returned"
+                ):
                     changed.append({**item, "observation_id": identity})
                 db.execute(
                     "INSERT OR REPLACE INTO notification_delivery VALUES (?, ?, ?, ?)",
@@ -449,11 +479,12 @@ def pending_context(
     lines = [f"Native host approval observations: {len(changed)} change(s) in this session."]
     for item in changed[:5]:
         age = max(0, time.time() - item["observed_at"])
-        label = (
-            "resolved, no approval click needed"
-            if _approval_status(item) == "resolved"
-            else "observed earlier, live state unconfirmed"
-        )
+        if item["state"] == "running":
+            label = "tool call returned, process still running at last observation"
+        elif _approval_status(item) == "resolved":
+            label = "resolved, no approval click needed"
+        else:
+            label = "observed earlier, live state unconfirmed"
         lines.append(
             f"#{item['observation_id']}: host={item['state']} ({label}), "
             f"agent={item.get('agent_id') or 'unknown'}, "
