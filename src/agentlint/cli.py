@@ -59,6 +59,7 @@ from agentlint.packs import (
     load_project_rules,
     load_rules,
 )
+from agentlint.packs.file_patterns import JS_TS_EXTENSIONS
 from agentlint.reporter import Reporter
 from agentlint.session import cleanup_session, load_session, save_session
 from agentlint.utils.git import get_changed_files
@@ -666,12 +667,14 @@ def _evaluate_tool_context(context, config, rules):
 
         result.analysis_diagnostics = python_guidance(result.analysis_diagnostics, project_dir)
     for issue in result.analysis_diagnostics:
+        is_module = issue.file_path.endswith(JS_TS_EXTENSIONS)
+        language = "JavaScript/TypeScript" if is_module else f"Python {python_version()}"
         result.violations.append(
             Violation(
                 rule_id="analysis-incomplete",
                 severity=Severity.INFO,
                 message=(
-                    f"Python {python_version()}  [{issue.rule_id}] "
+                    f"{language}  [{issue.rule_id}] "
                     f"{issue.status} ({issue.snapshot}, {issue.reason})"
                 ),
                 file_path=issue.file_path,
@@ -679,6 +682,8 @@ def _evaluate_tool_context(context, config, rules):
                 suggestion=(
                     issue.python_project.describe()
                     if issue.python_project
+                    else "Check the module syntax and file suffix."
+                    if is_module
                     else "Check the source syntax and run AgentLint with the project's Python version."
                 ),
             )

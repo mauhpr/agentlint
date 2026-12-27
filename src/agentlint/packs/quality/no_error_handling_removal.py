@@ -16,21 +16,9 @@ from agentlint.packs.quality.guard_sites import GuardIndex, exposed_calls, local
 
 _FILE_TOOLS = {"Write", "Edit"}
 
-# JS/TS error handling patterns
-_JS_TRY_RE = re.compile(r"\btry\s*\{", re.MULTILINE)
-_JS_CATCH_RE = re.compile(r"\.catch\s*\(", re.MULTILINE)
-_JS_ERROR_BOUNDARY_RE = re.compile(r"<ErrorBoundary\b", re.MULTILINE)
-
 _TEST_PATTERNS = re.compile(
     r"(?:^|/)(?:tests?|specs?)(?:_|/)|_test\.|\.test\.|\.spec\.", re.IGNORECASE
 )
-
-
-def _js_guard(content: str) -> re.Match | None:
-    for pattern in (_JS_TRY_RE, _JS_CATCH_RE, _JS_ERROR_BOUNDARY_RE):
-        if match := pattern.search(content):
-            return match
-    return None
 
 
 @dataclass(frozen=True)
@@ -399,12 +387,25 @@ class NoErrorHandlingRemoval(Rule):
             }
             exposed = exposed_calls(old, new, retained)
         else:
-            match = _js_guard(old_content)
-            if match is None or _js_guard(new_content):
+            from agentlint.packs.quality.js_guards import removed_handlers
+
+            locations = removed_handlers(
+                file_path, old_content, new_content, context.analysis, self.id
+            )
+            if locations is None:
+                return [
+                    Violation(
+                        rule_id=self.id,
+                        message="Could not verify that existing error handling survived this edit",
+                        severity=self.severity,
+                        file_path=file_path,
+                        suggestion="Check the module syntax and verify the original handler is preserved.",
+                    )
+                ]
+            if not locations:
                 return []
-            locations = [(old_content.count("\n", 0, match.start()) + 1, "handler", "")]
             if deleting:
-                return _deleted_file(context, self, locations[0][0], 1)
+                return _deleted_file(context, self, locations[0][0], len(locations))
         previous = old_content.splitlines()
         findings = [
             Violation(
