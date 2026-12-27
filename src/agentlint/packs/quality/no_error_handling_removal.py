@@ -12,7 +12,7 @@ from pathlib import Path
 from agentlint.core.analysis import scoped_statements
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.file_patterns import JS_TS_EXTENSIONS
-from agentlint.packs.quality.guard_sites import GuardIndex, local_sites
+from agentlint.packs.quality.guard_sites import GuardIndex, exposed_calls, local_sites
 
 _FILE_TOOLS = {"Write", "Edit"}
 
@@ -361,6 +361,7 @@ class NoErrorHandlingRemoval(Rule):
             and context.related_files.get(file_path) == ""
         )
         review = {}
+        exposed = []
         if file_path.endswith(".py"):
             old = context.analysis.python_tree(old_content, self.id, file_path, snapshot="before")
             new = context.analysis.python_tree(new_content, self.id, file_path)
@@ -380,13 +381,23 @@ class NoErrorHandlingRemoval(Rule):
                     )
                 ]
             relocated: dict[ast.Call, ast.stmt] = {}
+            missing = _missing_guards(guards, _python_guards(new))
             locations = [
                 (guard.line, guard.kind, ".".join(guard.scope))
-                for guard in _missing_guards(guards, _python_guards(new))
+                for guard in missing
                 if not context.related_files
                 or not _verified_relocation(context, old, new, guard, relocated)
             ]
             review = local_sites(file_path, old_content, new_content, new, locations)
+            removed = {guard.statement for guard in missing}
+            retained = {
+                guard.statement: guard.scope
+                for guard in guards
+                if guard.kind == "handler"
+                and guard.condition != "finally"
+                and guard.statement not in removed
+            }
+            exposed = exposed_calls(old, new, retained)
         else:
             match = _js_guard(old_content)
             if match is None or _js_guard(new_content):
@@ -422,4 +433,29 @@ class NoErrorHandlingRemoval(Rule):
                 if path != file_path:
                     index.add(path, context.analysis, None, text)
             index.annotate(findings, context.project_dir)
+        for before, after, symbol in exposed:
+            path = context.relative_file_path or file_path
+            findings.append(
+                Violation(
+                    rule_id=self.id,
+                    message=f"Call to {symbol} moved outside its try block",
+                    severity=self.severity,
+                    file_path=file_path,
+                    line=before,
+                    review_sites=[
+                        dict(
+                            file_path=file_path,
+                            line=line,
+                            kind="call",
+                            symbol=symbol,
+                            snapshot=snapshot,
+                        )
+                        for snapshot, line in (("before", before), ("after", after))
+                    ],
+                    suggestion=(
+                        f"Compare {path}:{before} before with {path}:{after} after. "
+                        "Check whether the caller should handle exceptions from this call."
+                    ),
+                )
+            )
         return findings
