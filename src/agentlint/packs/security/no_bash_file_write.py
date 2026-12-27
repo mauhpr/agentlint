@@ -10,7 +10,12 @@ from pathlib import PurePosixPath
 
 from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
-from agentlint.utils.shell import Operation, split_operations
+from agentlint.utils.shell import (
+    Operation,
+    UnsupportedSubstitution,
+    parse_operations,
+    split_operations,
+)
 from agentlint.utils.shell_writes import output_redirects, write_operands
 
 _BASH_TOOLS = {"Bash"}
@@ -470,7 +475,8 @@ class NoBashFileWrite(Rule):
             return []
 
         # Keep flags, targets and exemptions within their shell operation.
-        operations = split_operations(command, for_writes=True)
+        parsed = parse_operations(command, for_writes=True)
+        operations = None if isinstance(parsed, UnsupportedSubstitution) else parsed
         if operations and len(operations) > 1:
             for operation in operations:
                 violations = self.evaluate(
@@ -510,6 +516,27 @@ class NoBashFileWrite(Rule):
         # Check if the entire command is whitelisted.
         if not heredoc and effective_patterns and _command_allowed(command, effective_patterns):
             return []
+
+        # An opaque comparison or Python operation cannot borrow trust from a
+        # preceding CLI. Do not infer or print targets from its unparsed body.
+        if isinstance(parsed, UnsupportedSubstitution) and (
+            parsed.in_shell_test or _PYTHON_WRITE_TEXT.search(command)
+        ):
+            line = command.count("\n", 0, parsed.offset) + 1
+            column = parsed.offset - command.rfind("\n", 0, parsed.offset)
+            return [
+                Violation(
+                    rule_id=self.id,
+                    severity=self.severity,
+                    message=(
+                        "Cannot classify shell command substitution safely "
+                        f"at line {line}, column {column}"
+                    ),
+                    line=line,
+                    operation="shell command substitution",
+                    suggestion="Run the lookup separately and compare literal values.",
+                )
+            ]
 
         # The shell opens output files independently of the executable's behavior.
         # Neither read-only Python nor a trusted CLI exempts those writes.

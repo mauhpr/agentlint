@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v2.16.3 (2026-12-26) — Shell comparisons and Python file checks
+
+- A literal Python read and a `test "$(git rev-parse HEAD)" = expected` comparison can share one hook call in either order. Each operation keeps its own file checks, including Python writes and shell redirects.
+- The Bash file-write rule reports the line and column of an unsupported command substitution in a shell test or a Python file check. It keeps the substitution body out of the diagnostic and asks for review. A preceding trusted CLI cannot exempt that ambiguous check.
+
 ## v2.16.2 (2026-12-26) — Handler checks, module coverage and stacked pull requests
 
 - JavaScript and TypeScript checks now cover `.mjs`, `.cjs`, `.mts` and `.cts`. Removed handlers and large changes get the same checks as their `.js` and `.ts` counterparts. Filename conventions, custom extension lists and test and migration exemptions still apply.

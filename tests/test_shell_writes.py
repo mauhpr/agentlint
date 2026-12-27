@@ -9,6 +9,138 @@ from tests.test_awk_writes import evaluate
 from tests.test_reliable_evaluation import hook
 from tests.test_shell_semantics import _rule_ids
 
+_READ = """python3.14 -I -c 'from pathlib import Path; print(Path("guide.md").read_bytes())'"""
+_WRITE = """python3.14 -I -c 'from pathlib import Path; Path("guide.md").write_text("x")'"""
+_REVISION = 'test "$(git rev-parse HEAD)" = "fixture"'
+
+
+@pytest.mark.parametrize("adapter", ["codex", "claude"])
+@pytest.mark.parametrize(
+    ("command", "reason"),
+    [
+        (_READ, None),
+        (_REVISION, None),
+        (_READ + "\n" + _REVISION, None),
+        (_REVISION + "\n" + _READ, None),
+        (_WRITE, "Confirmed Python file write"),
+        (_WRITE + "\n" + _REVISION, "Confirmed Python file write"),
+        (_REVISION + "\n" + _WRITE, "Confirmed Python file write"),
+        (_READ + '\ntest "$(helper private-marker)" = expected', "command substitution"),
+    ],
+)
+def test_revision_check_and_python_keep_separate_decisions(tmp_path, adapter, command, reason):
+    (tmp_path / "agentlint.yml").write_text("packs: [universal, security]\n")
+    result = hook(tmp_path, "Bash", {"command": command}, adapter=adapter)
+    assert result.exit_code == 0, result.output
+    decision = json.loads(result.output or "{}").get("hookSpecificOutput", {})
+    assert (decision.get("permissionDecision") == "deny") is bool(reason)
+    if reason:
+        message = decision["permissionDecisionReason"]
+        assert "no-bash-file-write" in message and reason in message
+        assert "private-marker" not in result.output
+    assert not (tmp_path / "guide.md").exists()
+
+
+@pytest.mark.parametrize("separator", ["\n", "; ", " && ", " || "])
+@pytest.mark.parametrize(
+    "check",
+    [
+        _REVISION,
+        'test "$expected" != "$( git\trev-parse  HEAD )"',
+        '[ "$(git rev-parse HEAD)" = "$expected" ]',
+    ],
+)
+def test_quoted_head_lookup_preserves_boundaries_for_write_checks_only(separator, check):
+    from agentlint.evidence import test_result_is_reliable
+
+    command = check + separator + _READ
+    assert not evaluate(command)
+    assert split_operations(command) is None
+    first, second = split_operations(command, for_writes=True)
+    assert (first.source, first.separator, second.source) == (check, separator.strip(" "), _READ)
+    assert not test_result_is_reliable(check + " && pytest")
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        'test "$(git rev-parse HEAD; helper private-marker)" = value',
+        'test "$(git rev-parse HEAD > private-marker)" = value',
+        'test "$(git rev-parse HEAD | helper private-marker)" = value',
+        'test "$(git rev-parse $ref)" = value',
+        'test "$(git rev-parse $(helper))" = value',
+        'test "$(git -C private-marker rev-parse HEAD)" = value',
+        'test "$(git rev-parse HEAD)"suffix = value',
+        'test "prefix$(git rev-parse HEAD)" = value',
+        'test "$(git rev-parse HEAD)" = "$(helper)"',
+        'test "$(git rev-parse HEAD" = value',
+        "test $(git rev-parse HEAD) = value",
+        'test "`helper private-marker`" = value',
+        "test `helper private-marker` = value",
+        'echo "$(git rev-parse HEAD)"',
+        '"$(git rev-parse HEAD)"',
+        'test "$expected" = value > "$(git rev-parse HEAD)"',
+    ],
+)
+def test_ambiguous_lookup_identifies_the_active_substitution_only(operation):
+    command = _READ + " # $(ignored)\n  " + operation
+    assert split_operations(command, for_writes=True) is None
+    [finding] = evaluate(command)
+    assert finding.operation == "shell command substitution"
+    assert finding.line == 2
+    assert "line 2, column" in finding.message
+    assert "private-marker" not in str(finding.to_dict())
+
+
+def test_quoted_text_and_comments_are_not_live_substitutions():
+    command = _READ + r"""; echo '$(helper)' "\$(helper)" # $(helper)"""
+    assert not evaluate(command)
+    [issue] = evaluate(command + '\ntest "$(helper)" = value')
+    assert "line 2, column 7" in issue.message
+    assert "helper" not in issue.message
+
+
+def test_arithmetic_is_not_reported_as_a_command_substitution():
+    comparison = 'test "$((1 + 1))" = 2'
+    assert split_operations(comparison, for_writes=True) is None
+    assert not evaluate(comparison)
+    assert evaluate(_WRITE + "\n" + comparison)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'test "$(helper private-marker)" = expected',
+        '[ "$(helper private-marker)" != expected ]',
+        'test "$(git rev-parse HEAD > private-marker)" = expected',
+        _READ + '\ntest "$(cp input private-marker)" = expected',
+        "gcloud run services list; " + _WRITE + '\ntest "$(helper private-marker)" = expected',
+        "gcloud run services list; " + _WRITE + '\necho "$(helper private-marker)"',
+    ],
+)
+def test_unsupported_lookup_does_not_borrow_trust_or_infer_a_destination(command):
+    [issue] = evaluate(command)
+    assert issue.operation == "shell command substitution"
+    assert issue.file_path is None and "private-marker" not in str(issue.to_dict())
+
+
+@pytest.mark.parametrize(
+    ("suffix", "target"),
+    [
+        (" > output.txt", "output.txt"),
+        (" 2> config/.env", "config/.env"),
+        (" && cp source destination", "destination"),
+        ("\ntee /tmp/log maintained.txt", "maintained.txt"),
+        ("; printf data >> report.txt", "report.txt"),
+    ],
+)
+def test_revision_comparison_keeps_write_destinations(suffix, target):
+    command = _READ + " >/tmp/check\n" + _REVISION + suffix
+    [issue] = evaluate(command)
+    assert issue.file_path == target
+    if target.endswith(".env"):
+        assert "no-env-commit" in _rule_ids(command)
+
 
 @pytest.mark.parametrize(
     "command",

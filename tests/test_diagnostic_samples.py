@@ -41,6 +41,22 @@ def shell(adapter, command):
 
 
 @pytest.mark.parametrize("adapter", ["codex", "claude"])
+def test_substitution_diagnostic_uses_position_and_omits_arguments(tmp_path, adapter):
+    read = """python3 -c 'print(open("private-guide").read())'"""
+    check_head = 'test "$(git rev-parse HEAD)" = expected'
+    assert check(tmp_path, adapter, shell(adapter, read + "\n" + check_head)) == {}
+
+    path = tmp_path / "diagnostic.json"
+    payload = shell(adapter, read + '\ntest "$(helper private-argument)" = expected')
+    fields = check(tmp_path, adapter, payload, "--diagnostic-bundle", str(path), "--replay-sample")
+    assert fields["permissionDecision"] == "deny"
+    reason = fields["permissionDecisionReason"]
+    assert "command substitution" in reason and "line 2, column 7" in reason
+    assert "private-" not in reason + path.read_text()
+    assert json.loads(path.read_text())["replay_sample"]["status"] == "unavailable"
+
+
+@pytest.mark.parametrize("adapter", ["codex", "claude"])
 def test_denial_and_bundle_share_source_and_decision_id(tmp_path, adapter):
     command = "printf '%s' 'private-customer-text' > output.txt"
     payload = shell(adapter, command)
