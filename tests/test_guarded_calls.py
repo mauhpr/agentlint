@@ -111,7 +111,16 @@ def test_try_star_and_explicitly_unprotected_clauses():
 
 
 def test_leave_uncertain_or_still_guarded_changes_alone():
+    [issue] = edits(
+        ORIGINAL.replace("reader.", "self.api.reader."),
+        SHIFTED.replace("reader.", "self.api.reader."),
+    )
+    assert "self.api.reader.amount" in issue.message
     assert not edits(ORIGINAL, SHIFTED.replace("reader.amount()", "reader.amount(1)"))
+    assert not edits(
+        ORIGINAL.replace("reader.amount()", "lookups['amount']()"),
+        SHIFTED.replace("reader.amount()", "lookups['amount']()"),
+    )
     assert not edits(ORIGINAL + "\nreader.amount()\n", ORIGINAL)
     assert not edits(ORIGINAL.replace("entry = reader.entry()", "reader.amount()"), SHIFTED)
     assert not edits(ORIGINAL, SHIFTED.replace("entry = None", "entry = reader.amount()"))

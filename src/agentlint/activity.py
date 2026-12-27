@@ -162,6 +162,7 @@ def observe(
         state = status
     elif (
         event == "PostToolUse"
+        and raw.get("tool_name") in {"Bash", "exec_command"}
         and code is None
         and status != "completed"
         and response.get("session_id") is not None

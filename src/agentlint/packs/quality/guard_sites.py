@@ -21,10 +21,13 @@ def _site(path: str, line: int, kind: str, symbol: str) -> dict:
 
 
 def _call_name(call: ast.Call) -> str:
-    if isinstance(call.func, ast.Name):
-        return call.func.id
-    if isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
-        return f"{call.func.value.id}.{call.func.attr}"
+    target = call.func
+    attributes = []
+    while isinstance(target, ast.Attribute):
+        attributes.append(target.attr)
+        target = target.value
+    if isinstance(target, ast.Name):
+        return ".".join((target.id, *reversed(attributes)))
     return ""
 
 

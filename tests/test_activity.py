@@ -170,6 +170,19 @@ def test_streaming_command_is_not_a_completed_process(tmp_path, hook):
     assert entry["state"] == "tool_failed"
 
 
+def test_non_command_session_metadata_does_not_prove_a_running_process(tmp_path):
+    _hook(tmp_path, "PermissionRequest", adapter="codex", tool_name="Edit")
+    _hook(
+        tmp_path,
+        "PostToolUse",
+        adapter="codex",
+        tool_name="Edit",
+        tool_response={"session_id": "other"},
+    )
+    [item] = status(tmp_path)["actions"]
+    assert item["approval_status"] == "returned" and item["state"] == "unknown"
+
+
 def test_only_exact_returns_stop_routine_reminders(tmp_path):
     from agentlint.activity import observe, pending_context, snapshot
 
