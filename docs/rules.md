@@ -1004,6 +1004,22 @@ writes. Literal string/bytes `.replace()` transforms a value; pathlib `.replace(
 remains a mutation. Untyped receivers remain conservatively blocked with an
 inconclusive diagnostic. Imported helpers are not executed or certified as pure.
 
+For file checks, `test` and `[` can use `"$(git rev-parse HEAD)"` as a complete
+quoted operand. AgentLint recognizes this literal lookup without running Git.
+Either order of these operations works in one shell request.
+
+```bash
+python3 -I -c 'from pathlib import Path; print(len(Path("guide.md").read_bytes()))'
+test "$(git rev-parse HEAD)" = "$expected"
+```
+
+Additional Git arguments, nested commands and unquoted substitutions stay
+outside this exception. When a substitution prevents inspection of a shell
+test or Python file operation, the denial points to its line and column and
+omits the body. Run the lookup separately and compare literal values.
+Shell redirects and Python writes still receive their own checks. Recognizing
+the lookup for file checks grants no test-run evidence.
+
 Writes targeting **ephemeral/scratch paths** (`/tmp/`, `/var/folders/`, `/private/var/folders/`,
 `/private/tmp/`) are exempt by default — these are not
 project source files. Cloud CLI binaries (`bq`, `aws`, `kubectl`, ...)

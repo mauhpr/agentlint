@@ -258,6 +258,16 @@ _CONTROL_OPS = ("&&", "||", ";", "|", "&")
 _REDIRECT_RE = re.compile(r"^(\d*)(>>|>&|>\||>|<&|<|&>>|&>)$")
 _BRACE_NAMES = re.compile(r"\{\w[\w.-]*(?:,\w[\w.-]*)+\}")
 VARIABLE_REF = re.compile(r"\$(?:[a-zA-Z_]\w*|\{[a-zA-Z_]\w*\})")
+# One complete, quoted word. No flags, additional commands or nested expansions.
+_HEAD_WORD = re.compile(r'"\$\([ \t]*git[ \t]+rev-parse[ \t]+HEAD[ \t]*\)"(?=$|[ \t\n;&|<>])')
+
+
+@dataclass(frozen=True)
+class UnsupportedSubstitution:
+    """The position and context of an expansion, without its sensitive contents."""
+
+    offset: int
+    in_shell_test: bool
 
 
 @dataclass(frozen=True)
@@ -282,7 +292,7 @@ class Operation:
 
 
 def _tokenize(command: str, *, for_writes: bool = False) -> list[tuple[str, bool, int, int]] | None:
-    """Split into (token, is_operator, start, end); None for unsupported syntax."""
+    """Split into (token, is_operator, start, end); stop at unsupported syntax."""
     tokens: list[tuple[str, bool, int, int]] = []
     word: list[str] = []
     in_word = False
@@ -301,6 +311,20 @@ def _tokenize(command: str, *, for_writes: bool = False) -> list[tuple[str, bool
             word_start = i
             in_word = True
 
+    def unsupported(offset: int) -> list[tuple[str, bool, int, int]] | None:
+        # Only file checks need the location of command substitutions. Stop
+        # before the body, leaving the complete preceding tokens for context.
+        if not for_writes or command.startswith("$((", offset):
+            return None
+        if command[offset] == "`":
+            marker = "`"
+        elif command.startswith("$(", offset):
+            marker = "$("
+        else:
+            return None
+        tokens.append((marker, True, offset, offset + len(marker)))
+        return tokens
+
     while i < n:
         c = command[i]
         # File guards need command boundaries even if a later path contains
@@ -318,8 +342,15 @@ def _tokenize(command: str, *, for_writes: bool = False) -> list[tuple[str, bool
             word.append(ref.group())
             i = ref.end()
             continue
+        if for_writes and c == '"' and not in_word and (head := _HEAD_WORD.match(command, i)):
+            # Preserve the spelling and source span. The operation parser checks
+            # that this is a test operand, never a program or a redirect target.
+            begin()
+            word.append(head.group()[1:-1])
+            i = head.end()
+            continue
         if c in "\x00\r`$(){}":
-            return None
+            return unsupported(i)
         if c == "'":
             end = command.find("'", i + 1)
             if end < 0:
@@ -338,7 +369,7 @@ def _tokenize(command: str, *, for_writes: bool = False) -> list[tuple[str, bool
                     j = ref.end()
                     continue
                 if ch in "$`":
-                    return None
+                    return unsupported(j)
                 if ch == "\\" and j + 1 < n and command[j + 1] in '"\\$`\n':
                     buf.append(command[j + 1])
                     j += 2
@@ -564,6 +595,14 @@ def split_operations(command: str, *, for_writes: bool = False) -> list[Operatio
     Returns None when the command contains syntax that is not fully modelled;
     callers must then keep matching against the raw command text.
     """
+    result = parse_operations(command, for_writes=for_writes)
+    return None if isinstance(result, UnsupportedSubstitution) else result
+
+
+def parse_operations(
+    command: str, *, for_writes: bool = False
+) -> list[Operation] | UnsupportedSubstitution | None:
+    """Like split_operations, retaining the location of an unsupported substitution."""
     tokens = _tokenize(command, for_writes=for_writes)
     if tokens is None:
         return None
@@ -590,6 +629,10 @@ def split_operations(command: str, *, for_writes: bool = False) -> list[Operatio
         return True
 
     for token, is_op, start, end in tokens:
+        if (is_op and token in {"$(", "`"}) or command.startswith('"$(', start):
+            in_test = bool(words) and words[0] in {"test", "["}
+            if is_op or expect_target or not in_test:
+                return UnsupportedSubstitution(start if is_op else start + 1, in_test)
         if expect_target is not None:
             if is_op:
                 return None
