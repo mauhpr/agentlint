@@ -214,23 +214,24 @@ def observe(
         if not agent_event and (
             not invocation or (not previous and event in {"PostToolUse", "PostToolUseFailure"})
         ):
-            unbound = " AND invocation IS NULL" if invocation else ""
-            match = "workspace=? AND session=? AND kind='action' AND action=?"
-            match_args = [workspace, session, action]
-            if actor is not None:
-                match += " AND (actor IS NULL OR actor=?)"
-                match_args.append(actor)
-            if turn is not None:
-                match += " AND (turn IS NULL OR turn=?)"
-                match_args.append(turn)
-            terminal = ",".join("?" for _ in _TERMINAL)
-            candidates = db.execute(
-                "SELECT key, payload, invocation FROM observations WHERE "
-                + match
-                + f" AND state NOT IN ({terminal})"
-                + unbound,
-                (*match_args, *sorted(_TERMINAL)),
-            ).fetchall()
+            # Two unresolved matches already establish ambiguity. Never bind
+            # a new invocation ID to a different identified call.
+            candidates = []
+            seen_terminal = False
+            for row in db.execute(
+                """SELECT key, payload, invocation, state FROM observations
+                   WHERE workspace=?1 AND session=?2 AND kind='action' AND action=?3
+                   AND (?4 IS NULL OR actor IS NULL OR actor=?4)
+                   AND (?5 IS NULL OR turn IS NULL OR turn=?5)
+                   AND (?6 IS NULL OR invocation IS NULL)""",
+                (workspace, session, action, actor, turn, invocation_hash),
+            ):
+                if row[3] in _TERMINAL:
+                    seen_terminal = True
+                else:
+                    candidates.append(row[:3])
+                    if len(candidates) == 2:
+                        break
             if len(candidates) == 1:
                 matched_key, old_payload, old_invocation = candidates[0]
                 previous_key = matched_key
@@ -247,15 +248,7 @@ def observe(
             elif len(candidates) > 1:
                 record["correlation"] = "ambiguous"
                 record["state"] = state = "unknown"
-            elif (
-                event == "PermissionRequest"
-                and db.execute(
-                    "SELECT 1 FROM observations WHERE "
-                    + match
-                    + f" AND state IN ({terminal}) LIMIT 1",
-                    (*match_args, *sorted(_TERMINAL)),
-                ).fetchone()
-            ):
+            elif event == "PermissionRequest" and seen_terminal:
                 record["correlation"] = "unidentified_request"
                 record["state"] = state = "unknown"
         old = {}

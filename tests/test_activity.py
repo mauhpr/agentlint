@@ -243,6 +243,25 @@ def test_approval_without_pre_hook_binds_to_later_exact_completion(tmp_path, hoo
     assert status(tmp_path)["actions"][0]["state"] == "completed"
 
 
+@pytest.mark.parametrize("different", [{"agent_id": "other"}, {"turn_id": "other"}])
+def test_idless_prompt_only_matches_a_compatible_actor_and_turn(tmp_path, hook, different):
+    hook(tmp_path, "PreToolUse", tool_use_id="target")
+    hook(tmp_path, "PreToolUse", tool_use_id="unrelated", **different)
+    hook(tmp_path, "PermissionRequest", tool_use_id=None)
+    actions = {item["state"]: item for item in status(tmp_path)["actions"]}
+    assert actions["awaiting_approval"]["correlation"] == "unique_action_match"
+    assert actions["unknown"]["tool_use_id"] == "unrelated"
+    hook(tmp_path, "PostToolUse", tool_use_id="target", tool_response={"exit_code": 0})
+    assert {item["state"] for item in status(tmp_path)["actions"]} == {"completed", "unknown"}
+
+
+def test_idless_prompt_can_match_missing_actor_and_turn(tmp_path, hook):
+    hook(tmp_path, "PreToolUse", agent_id=None, turn_id=None)
+    hook(tmp_path, "PermissionRequest", tool_use_id=None)
+    [item] = status(tmp_path)["actions"]
+    assert item["state"] == "awaiting_approval" and item["correlation"] == "unique_action_match"
+
+
 def test_ambiguous_parallel_actions_do_not_guess_which_child_is_waiting(tmp_path, hook):
     hook(tmp_path, "PreToolUse", tool_use_id="call-a")
     hook(tmp_path, "PreToolUse", tool_use_id="call-b")
