@@ -5,8 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
+from agentlint.packs.file_patterns import JS_TS_EXTENSIONS
 
-_SOURCE_EXTENSIONS = {".py", ".ts", ".tsx", ".js", ".jsx"}
+_SOURCE_EXTENSIONS = {".py", *JS_TS_EXTENSIONS}
 
 # File name patterns to skip (migrations, configs, etc.).
 _SKIP_PATTERNS = ("migration", "alembic", "config", "settings", "conftest")

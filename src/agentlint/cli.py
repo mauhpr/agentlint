@@ -43,7 +43,7 @@ from agentlint.agents_md import (
     merge_with_existing,
     parse_agents_md,
 )
-from agentlint.ci_changes import CIScan, changes
+from agentlint.ci_changes import CIScan, changes, record_rule_coverage
 from agentlint.cli_queue import register_queue_commands
 from agentlint.config import load_config
 from agentlint.core.analysis import FileAnalysis
@@ -59,6 +59,7 @@ from agentlint.packs import (
     load_project_rules,
     load_rules,
 )
+from agentlint.packs.file_patterns import JS_TS_EXTENSIONS
 from agentlint.reporter import Reporter
 from agentlint.session import cleanup_session, load_session, save_session
 from agentlint.utils.git import get_changed_files
@@ -666,12 +667,14 @@ def _evaluate_tool_context(context, config, rules):
 
         result.analysis_diagnostics = python_guidance(result.analysis_diagnostics, project_dir)
     for issue in result.analysis_diagnostics:
+        is_module = issue.file_path.endswith(JS_TS_EXTENSIONS)
+        language = "JavaScript/TypeScript" if is_module else f"Python {python_version()}"
         result.violations.append(
             Violation(
                 rule_id="analysis-incomplete",
                 severity=Severity.INFO,
                 message=(
-                    f"Python {python_version()}  [{issue.rule_id}] "
+                    f"{language}  [{issue.rule_id}] "
                     f"{issue.status} ({issue.snapshot}, {issue.reason})"
                 ),
                 file_path=issue.file_path,
@@ -679,6 +682,8 @@ def _evaluate_tool_context(context, config, rules):
                 suggestion=(
                     issue.python_project.describe()
                     if issue.python_project
+                    else "Check the module syntax and file suffix."
+                    if is_module
                     else "Check the source syntax and run AgentLint with the project's Python version."
                 ),
             )
@@ -1406,6 +1411,13 @@ def approve_revoke(grant_id):
 @click.option("--staged", is_flag=True, help="Scan only the Git index against HEAD")
 @click.option("--show-existing", is_flag=True, help="Expand unchanged findings in text output")
 @click.option(
+    "--stack-parent",
+    multiple=True,
+    metavar="REF",
+    help="Include review scope and compare explicit intermediate PR tips, in base-to-tip order.",
+)
+@click.option("--rule-coverage", is_flag=True, help="Show completed quality checks by file suffix")
+@click.option(
     "--review-scope",
     is_flag=True,
     help="Summarize a PR against its immediate target using --diff TARGET...HEAD",
@@ -1419,7 +1431,9 @@ def ci(
     diff: str | None,
     staged: bool,
     show_existing: bool,
+    rule_coverage: bool,
     review_scope: bool,
+    stack_parent: tuple[str, ...],
     require_complete: bool,
     project_dir: str | None,
     output_format: str,
@@ -1429,10 +1443,10 @@ def ci(
 
     if staged and diff:
         raise click.UsageError("--staged and --diff are mutually exclusive")
+    review_scope = review_scope or bool(stack_parent)
     if review_scope and not re.fullmatch(r"[^-\s]\S*?\.\.\.[^-\s]\S*", diff or ""):
-        raise click.UsageError(
-            "--review-scope needs --diff TARGET...HEAD with an explicit PR target"
-        )
+        option = "--stack-parent" if stack_parent else "--review-scope"
+        raise click.UsageError(f"{option} needs --diff TARGET...HEAD with an explicit PR target")
     counts = dict(
         files_changed=0,
         files_evaluated=0,
@@ -1541,6 +1555,7 @@ def ci(
     total_evaluated = 0
     project_commands = set()
     previous_paths = {}
+    coverage = {}
     unfinished_statuses = {"timeout", "error", "skipped", "incomplete"}
     engine = Engine(config=config, rules=rules)
     # A removed path can select a project command without being a file to
@@ -1553,7 +1568,7 @@ def ci(
             from agentlint.review_scope import ReviewScope
 
             base, tip = diff.split("...", 1)
-            review = ReviewScope(project_dir, base, tip, config.projects)
+            review = ReviewScope(project_dir, base, tip, config.projects, stack_parent)
         comparison = f"{review.base_sha}...{review.tip_sha}" if review else diff
         for change in changes(project_dir, comparison, staged):
             if change.previous_path:
@@ -1619,6 +1634,8 @@ def ci(
                 pre_findings = result.violations
                 total_evaluated += result.rules_evaluated
             diagnostics.extend(analysis.diagnostics)
+            if rule_coverage:
+                record_rule_coverage(coverage, file_path, analysis)
             if analysis.diagnostics or any(
                 row["file_path"] and row["status"] in unfinished_statuses
                 for row in scan.external_checks[first_check:]
@@ -1629,8 +1646,10 @@ def ci(
         raise click.ClickException(f"Cannot read Git comparison: {exc}") from exc
 
     guard_index.annotate(all_violations, project_dir)
+    if rule_coverage:
+        metadata["rule_coverage"] = dict(sorted(coverage.items()))
     if review:
-        metadata["review_scope"] = review.report()
+        metadata["review_scope"] = review.report(all_violations)
     if projects:
         from agentlint.evidence import find_receipts
 
@@ -1694,6 +1713,14 @@ def ci(
             f"{counts['files_unreadable']} unreadable (+{counts['lines_added']} -{counts['lines_removed']})"
         )
         _print_project_verification(metadata)
+        if rule_coverage:
+            click.echo("Quality checks by suffix (completed / evaluated files)")
+            for suffix, row in metadata["rule_coverage"].items():
+                detail = ", ".join(
+                    f"{name} {count}/{row['files_evaluated']}"
+                    for name, count in row["checks"].items()
+                )
+                click.echo(f"  {suffix!r} · {detail}")
         if review:
             summary = metadata["review_scope"]
             click.echo(f"Review scope · {review.base}...{review.tip} · files by component")
@@ -1702,12 +1729,16 @@ def ci(
                     f"{key} {row['files']}" for key, row in sorted(categories.items())
                 )
                 click.echo(f"  {component} · {totals}")
+            click.echo(
+                f"  {summary['grouped_count']} of {summary['total_count']} paths grouped, "
+                f"{len(summary['ungrouped_files'])} ungrouped"
+            )
             if summary["advisory"]:
                 click.echo("  INFO  " + summary["advisory"]["message"])
                 for name, group in list(summary["groups"].items())[:4]:
                     files = group["files"]
                     click.echo(f"    {name} · {group['evidence']} · {files[0]!r}, {files[-1]!r}")
-                click.echo("    Use --format json for all files and supporting changes.")
+            click.echo("  Use --format json for groups, supporting paths and ungrouped_files.")
         if scan.external_checks:
             click.echo("External checks (working directory is the checkout)")
             for check in scan.external_checks:

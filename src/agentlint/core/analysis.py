@@ -61,6 +61,8 @@ class FileAnalysis:
     snapshot: str = "after"
     diagnostics: list[AnalysisDiagnostic] = field(default_factory=list)
     _trees: dict[str, ast.Module | tuple[str, int | None]] = field(default_factory=dict, repr=False)
+    # Count a rule only after its language, input and exemption checks.
+    checked_rules: set[str] = field(default_factory=set, repr=False)
 
     def parsed_tree(self, source: str) -> ast.Module | None:
         """Only expose a tree successfully inspected by a selected rule."""

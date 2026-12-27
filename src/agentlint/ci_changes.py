@@ -8,8 +8,29 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from agentlint.core.analysis import AnalysisDiagnostic
+from agentlint.core.analysis import AnalysisDiagnostic, FileAnalysis
 from agentlint.core.models import Rule, RuleContext, Violation
+
+
+def record_rule_coverage(report: dict, path: str, analysis: FileAnalysis) -> None:
+    """Count supported file checks once per evaluated path, never just rule dispatches."""
+    suffix = os.path.splitext(path)[1] or "(none)"
+    row = report.setdefault(
+        suffix,
+        {
+            "files_evaluated": 0,
+            "checks": {
+                "naming-conventions": 0,
+                "no-dead-imports": 0,
+                "no-error-handling-removal": 0,
+                "no-large-diff": 0,
+            },
+        },
+    )
+    row["files_evaluated"] += 1
+    incomplete = {d.rule_id for d in analysis.diagnostics}
+    for rule_id in row["checks"].keys() & (analysis.checked_rules - incomplete):
+        row["checks"][rule_id] += 1
 
 
 def _finding_keys(findings: list[Violation], content: str):
@@ -209,6 +230,7 @@ def changes(
     staged: bool,
     *,
     read_before: bool = True,
+    stats_only: bool = False,
     directories: tuple[str, ...] = (),
 ):
     """Use raw blob IDs so merge bases, renames and index versions agree with Git."""
@@ -282,7 +304,7 @@ def changes(
             change.skipped = "binary"
         elif not mode.startswith("100") or status == "U":
             change.skipped = "unreadable"
-        else:
+        elif not stats_only:
             _read(root, change, old if read_before else None, new if snapshot else None)
         yield change
     for path in untracked:

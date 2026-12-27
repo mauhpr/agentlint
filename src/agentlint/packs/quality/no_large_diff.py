@@ -14,31 +14,10 @@ import os
 
 from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
-from agentlint.packs.file_patterns import exempt_test_file
+from agentlint.packs.file_patterns import CODE_EXTENSIONS, exempt_test_file
 
 _DEFAULT_MAX_ADDED = 200
 _DEFAULT_MAX_REMOVED = 100
-
-_DEFAULT_CODE_EXTENSIONS = {
-    ".py",
-    ".ts",
-    ".tsx",
-    ".js",
-    ".jsx",
-    ".rs",
-    ".go",
-    ".rb",
-    ".java",
-    ".kt",
-    ".swift",
-    ".c",
-    ".cpp",
-    ".h",
-    ".cs",
-    ".ex",
-    ".vue",
-    ".svelte",
-}
 
 # Default migration directory fragments. A migration is a single
 # conceptual unit even when it generates a 200+ line file; splitting
@@ -77,9 +56,9 @@ class NoLargeDiff(Rule):
 
         # Exempt non-code files — .md, .yml, .json, etc. are often large single-write documents
         if context.file_path:
-            extensions = set(rule_config.get("extensions", list(_DEFAULT_CODE_EXTENSIONS)))
+            extensions = rule_config.get("extensions", CODE_EXTENSIONS)
             ext = os.path.splitext(context.file_path)[1]
-            if ext and ext not in extensions:
+            if (ext or "extensions" in rule_config) and ext not in extensions:
                 return []
 
         # Exempt test files — comprehensive tests should not be penalized
@@ -103,6 +82,7 @@ class NoLargeDiff(Rule):
             if _is_migration_file(context.file_path, migration_paths):
                 return []
 
+        context.analysis.checked_rules.add(self.id)
         max_added = rule_config.get("max_lines_added", _DEFAULT_MAX_ADDED)
         max_removed = rule_config.get("max_lines_removed", _DEFAULT_MAX_REMOVED)
 
@@ -128,6 +108,11 @@ class NoLargeDiff(Rule):
             removed = max(0, len(lines_before) - len(lines_after))
 
         violations: list[Violation] = []
+        stack_hint = (
+            " For a stack, review each PR against its immediate parent."
+            if context.diff_counts is not None
+            else ""
+        )
 
         if added > max_added:
             violations.append(
@@ -136,7 +121,11 @@ class NoLargeDiff(Rule):
                     message=f"{added} lines added {scope} ({limit_label} {max_added})",
                     severity=self.severity,
                     file_path=context.file_path,
-                    suggestion="Break into smaller, reviewable changes",
+                    suggestion=(
+                        "Review the per-file total." + stack_hint
+                        if stack_hint
+                        else "Break into smaller, reviewable changes."
+                    ),
                 )
             )
 
@@ -156,7 +145,7 @@ class NoLargeDiff(Rule):
                     suggestion=(
                         "Verify the file is no longer needed and recovery is available."
                         if deleting
-                        else "Review large deletions carefully before proceeding"
+                        else "Review large deletions carefully before proceeding." + stack_hint
                     ),
                 )
             )

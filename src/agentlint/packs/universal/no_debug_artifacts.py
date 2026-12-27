@@ -6,8 +6,8 @@ import re
 from pathlib import Path
 
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
+from agentlint.packs.file_patterns import JS_TS_EXTENSIONS
 
-_JS_EXTENSIONS = {".js", ".ts", ".tsx"}
 _PY_EXTENSIONS = {".py"}
 
 _CONSOLE_LOG_RE = re.compile(r"\bconsole\.log\(")
@@ -65,7 +65,7 @@ class NoDebugArtifacts(Rule):
 
             artifacts: list[str] = []
 
-            if suffix in _JS_EXTENSIONS:
+            if suffix in JS_TS_EXTENSIONS:
                 if _CONSOLE_LOG_RE.search(content):
                     artifacts.append("console.log()")
                 if _DEBUGGER_RE.search(content):

@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from itertools import pairwise
 from pathlib import Path
 
-from agentlint.ci_changes import Change, _git
+from agentlint.ci_changes import Change, _git, changes
 from agentlint.config import project_prefix
+from agentlint.core.models import Violation
 from agentlint.packs.file_patterns import exempt_test_file
 
 _LOCKS = {
@@ -104,6 +107,7 @@ class _Area:
 
 
 _SUPPORT = {"design", "docs", "boards", "fixtures", "assets", "test-data", "res", "resources"}
+_IMAGE_SUFFIXES = {".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".avif"}
 _NAVIGATION = {"dashboard", "router", "navigator", "navigation", "activity", "coordinator", "tabs"}
 
 
@@ -135,18 +139,94 @@ def _related_names(candidates: dict[str, _Area]) -> dict[str, str]:
     return roots
 
 
+def _commit(root: str, ref: str) -> str:
+    return (
+        _git(root, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}").decode().strip()
+    )
+
+
+def _stack_ranges(
+    root: str, base: str, tip: str, parents: tuple[str, ...]
+) -> list[tuple[str, str]]:
+    """Use only caller-supplied boundaries. The target can have advanced since the first PR."""
+    if not parents:
+        return []
+    try:
+        tips = [_commit(root, ref) for ref in parents] + [tip]
+        start = _git(root, "merge-base", base, tips[0]).decode().strip()
+        for left, right in pairwise(tips):
+            _git(root, "merge-base", "--is-ancestor", left, right)
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(
+            "--stack-parent needs available commits in ancestor order ending at the tip"
+        ) from exc
+    if len(set([start, *tips])) != len(tips) + 1:
+        raise ValueError(
+            "--stack-parent needs distinct intermediate commits between target and tip"
+        )
+    return list(pairwise([start, *tips]))
+
+
+def _stack_sizes(root: str, ranges: list[tuple[str, str]], findings: list[Violation]) -> dict:
+    """Read Git counts only. Never rerun rules or external checks for a slice."""
+    large = [v for v in findings if v.rule_id == "no-large-diff" and v.file_path]
+    if not large:
+        return {}
+    # Work backwards so each Git rename maps to the path in the final report.
+    paths = {v.file_path: v.file_path for v in large}
+    sizes = {path: {} for path in paths}
+    unavailable = set()
+    try:
+        for base, tip in reversed(ranges):
+            delta = {c.path: c for c in changes(root, f"{base}..{tip}", False, stats_only=True)}
+            for final, path in paths.items():
+                if not (change := delta.get(path)):
+                    continue
+                if change.skipped in {"binary", "unreadable"}:
+                    unavailable.add(final)
+                    continue
+                if change.previous_path:
+                    paths[final] = os.path.join(root, change.previous_path)
+                for direction, lines in (("added", change.added), ("removed", change.removed)):
+                    if lines > sizes[final].get(direction, {}).get("lines", 0):
+                        sizes[final][direction] = dict(lines=lines, base_sha=base, tip_sha=tip)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        # Advisory context must never hide the original aggregate findings.
+        unavailable.update(paths)
+
+    report = {}
+    for finding in large:
+        path = finding.file_path
+        relative = Path(os.path.relpath(path, root)).as_posix()
+        if path in unavailable or not sizes[path]:
+            report[relative] = {"status": "unavailable"}
+            detail = "Individual range counts unavailable."
+        else:
+            report[relative] = sizes[path]
+            counts = []
+            for direction, label in (("added", "addition"), ("removed", "removal")):
+                if stat := sizes[path].get(direction):
+                    count = stat["lines"]
+                    counts.append(
+                        f"{count} {label}{'s' if count != 1 else ''} "
+                        f"({stat['base_sha'][:8]}...{stat['tip_sha'][:8]})"
+                    )
+            detail = "Largest per-range counts include " + " and ".join(counts) + "."
+        finding.suggestion = f"{finding.suggestion} {detail}"
+    return dict(sorted(report.items()))
+
+
 class ReviewScope:
-    def __init__(self, root: str, base: str, tip: str, projects: dict):
+    def __init__(
+        self, root: str, base: str, tip: str, projects: dict, parents: tuple[str, ...] = ()
+    ):
         self.root = root
         self.base = base
         self.tip = tip
         self.projects = projects
-        self.base_sha, self.tip_sha = (
-            _git(root, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}")
-            .decode()
-            .strip()
-            for ref in (base, tip)
-        )
+        self.base_sha = _commit(root, base)
+        self.tip_sha = _commit(root, tip)
+        self.ranges = _stack_ranges(root, self.base_sha, self.tip_sha, parents)
         self.components = defaultdict(dict)
         self.areas = defaultdict(set)
         self.sources: dict[str, _Area] = {}
@@ -182,6 +262,10 @@ class ReviewScope:
         # Retain the original cross-component name matches for inspection.
         # A matching filename alone is weak evidence for splitting a review.
         self.areas[area].add(component)
+        # A textual image can have the same stem as source on both clients.
+        # It can support that feature but cannot establish an implementation.
+        if path.suffix.lower() in _IMAGE_SUFFIXES:
+            return
         words = _words(stem)
         if not feature and (
             not words
@@ -215,6 +299,7 @@ class ReviewScope:
         groups = {}
         anchors = set()
         by_word = defaultdict(set)
+        by_phrase = defaultdict(set)
         for name, area in sorted(candidates.items()):
             if area.explicit:
                 key, evidence = name, "Shared feature directory"
@@ -233,37 +318,52 @@ class ReviewScope:
             group["files"].extend(area.files)
             group["components"] = sorted(set(group["components"]) | area.components)
             anchors.update(area.files)
-            if area.introduced and not area.explicit:
-                for filename in area.files:
-                    for word in self.paths[filename]:
-                        if word not in _GENERIC:
-                            by_word[word].add(key)
-            by_word[key].add(key)
+            if len(words := _words(key)) > 1:
+                by_phrase[words].add(key)
+                by_phrase[_words(name)].add(key)
+            else:
+                by_word[key].add(key)
+                if area.introduced and not area.explicit:
+                    for filename in area.files:
+                        for word in self.paths[filename]:
+                            if word not in _GENERIC:
+                                by_word[word].add(key)
 
-        # Keep adjacent files with a single outcome. For a mixed change, attach
-        # only unambiguous matches and leave shared glue in component totals.
+        # A single word from a compound name is weak evidence. Require a full
+        # phrase in the stem or a matching directory, even for a single group.
         if not groups:
             return {}
+        lengths = {len(phrase) for phrase in by_phrase}
         for path in sorted(self.paths.keys() - anchors):
-            feature = _feature(Path(path))
-            if len(groups) == 1:
-                matches = set(groups)
-            elif feature in groups:
+            filename = Path(path)
+            feature = _feature(filename)
+            if feature in groups:
                 matches = {feature}
+            elif len(groups) == 1 and not by_phrase:
+                matches = set(groups)
             else:
-                matches = {name for word in self.paths[path] for name in by_word.get(word, ())}
+                words = self.paths[path]
+                matches = {name for word in words for name in by_word.get(word, ())}
+                for length in lengths:
+                    for start in range(len(words) - length + 1):
+                        matches.update(by_phrase.get(words[start : start + length], ()))
+                for directory in filename.parts[:-1]:
+                    matches.update(by_phrase.get(_words(directory), ()))
             if len(matches) == 1:
                 groups[matches.pop()]["supporting_files"].append(path)
         for group in groups.values():
             group["files"].sort()
         return dict(sorted(groups.items()))
 
-    def report(self) -> dict:
+    def report(self, findings: list[Violation]) -> dict:
         shared = {
             area: sorted(parts) for area, parts in sorted(self.areas.items()) if len(parts) > 1
         }
         advisory = None
         groups = self._groups()
+        grouped = {
+            path for group in groups.values() for path in group["files"] + group["supporting_files"]
+        }
         if len(groups) > 1:
             advisory = dict(
                 severity="info",
@@ -272,7 +372,7 @@ class ReviewScope:
                 + ". Keep each independently testable outcome with its schema, migrations, "
                 "generated clients and tests.",
             )
-        return dict(
+        result = dict(
             base=self.base,
             base_sha=self.base_sha,
             tip=self.tip,
@@ -280,5 +380,14 @@ class ReviewScope:
             components=dict(sorted(self.components.items())),
             shared_areas=shared,
             groups=groups,
+            grouped_count=len(grouped),
+            total_count=len(self.paths),
+            ungrouped_files=sorted(self.paths.keys() - grouped),
             advisory=advisory,
         )
+        if self.ranges:
+            result["stack"] = {
+                "parents": [tip for _, tip in self.ranges[:-1]],
+                "files": _stack_sizes(self.root, self.ranges, findings),
+            }
+        return result

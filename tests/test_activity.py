@@ -139,15 +139,81 @@ def test_orphan_approval_with_missing_metadata_binds_to_known_completion(tmp_pat
     assert len(actions) == 1 and actions[0]["state"] == "completed"
 
 
-def test_unknown_tool_response_preserves_pending_evidence_on_resume(tmp_path, hook):
+def test_exact_tool_return_without_exit_keeps_history_without_repeating_clicks(tmp_path, hook):
     hook(tmp_path, "PermissionRequest")
     changed = hook(tmp_path, "PostToolUse", tool_response={"status": "unknown"})
-    assert "do not interrupt or resubmit" in changed.output
+    assert "click" not in changed.output and "awaiting_approval" not in changed.output
     item = status(tmp_path)["actions"][0]
     assert item["state"] == "unknown"
     assert item["approval_observed"] is True
+    assert item["approval_status"] == "returned"
+    assert item["needs_click"] is False and item["live_state_confirmed"] is False
+    assert "outcome unknown" in item["next_action"]
     resume = hook(tmp_path, "SessionStart", source="resume", tool_input={})
     assert "do not interrupt or resubmit" not in resume.output
+
+
+def test_streaming_command_is_not_a_completed_process(tmp_path, hook):
+    from agentlint.activity import pending_context
+
+    hook(tmp_path, "PermissionRequest")
+    hook(tmp_path, "SessionStart", source="resume", tool_input={})
+    update = hook(tmp_path, "PostToolUse", tool_response={"session_id": 811, "output": "private"})
+    [entry] = status(tmp_path)["actions"]
+    assert entry["state"] == "running" and entry["needs_click"] is False
+    assert "still running" in entry["next_action"]
+    assert "still running" in update.output and "click" not in update.output
+    assert "private" not in update.output and "811" not in json.dumps(entry.get("next_action"))
+    assert pending_context(str(tmp_path), "parent-session", platform=entry["platform"]) is None
+    hook(tmp_path, "PostToolUse", tool_response={"session_id": 811, "exit_code": 2})
+    [entry] = status(tmp_path)["actions"]
+    assert entry["state"] == "tool_failed"
+
+
+def test_non_command_session_metadata_does_not_prove_a_running_process(tmp_path):
+    _hook(tmp_path, "PermissionRequest", adapter="codex", tool_name="Edit")
+    _hook(
+        tmp_path,
+        "PostToolUse",
+        adapter="codex",
+        tool_name="Edit",
+        tool_response={"session_id": "other"},
+    )
+    [item] = status(tmp_path)["actions"]
+    assert item["approval_status"] == "returned" and item["state"] == "unknown"
+
+
+def test_only_exact_returns_stop_routine_reminders(tmp_path):
+    from agentlint.activity import observe, pending_context, snapshot
+
+    root = str(tmp_path)
+    data = {"session_id": "user", "tool_use_id": "one", "tool_name": "Bash"}
+    observe(data, event="PermissionRequest", project_dir=root)
+    assert "only if the host" in pending_context(root, "user")
+    observe(data, event="PostToolUse", project_dir=root)
+    assert pending_context(root, "user") is None
+    assert snapshot(root)["actions"][0]["approval_status"] == "returned"
+    observe(
+        {**data, "tool_response": {"status": "awaiting_approval"}},
+        event="PostToolUse",
+        project_dir=root,
+    )
+    assert "only if the host" in pending_context(root, "user")
+    observe(
+        {**data, "tool_use_id": None, "tool_name": "Edit"},
+        event="PermissionRequest",
+        project_dir=root,
+    )
+    observe(
+        {**data, "tool_use_id": "two", "tool_name": "Edit"}, event="PostToolUse", project_dir=root
+    )
+    notice = pending_context(root, "user")
+    assert "unique_action_match" in notice and "only if the host" in notice
+    observe(
+        {**data, "tool_use_id": "two", "tool_name": "Edit"}, event="PostToolUse", project_dir=root
+    )
+    assert snapshot(root)["actions"][0]["approval_status"] == "observed_only"
+    assert pending_context(root, "user") is None
 
 
 def test_status_is_readonly_without_observations(tmp_path, monkeypatch):
@@ -175,6 +241,25 @@ def test_approval_without_pre_hook_binds_to_later_exact_completion(tmp_path, hoo
     hook(tmp_path, "PostToolUse", tool_response={"exit_code": 0})
     assert len(status(tmp_path)["actions"]) == 1
     assert status(tmp_path)["actions"][0]["state"] == "completed"
+
+
+@pytest.mark.parametrize("different", [{"agent_id": "other"}, {"turn_id": "other"}])
+def test_idless_prompt_only_matches_a_compatible_actor_and_turn(tmp_path, hook, different):
+    hook(tmp_path, "PreToolUse", tool_use_id="target")
+    hook(tmp_path, "PreToolUse", tool_use_id="unrelated", **different)
+    hook(tmp_path, "PermissionRequest", tool_use_id=None)
+    actions = {item["state"]: item for item in status(tmp_path)["actions"]}
+    assert actions["awaiting_approval"]["correlation"] == "unique_action_match"
+    assert actions["unknown"]["tool_use_id"] == "unrelated"
+    hook(tmp_path, "PostToolUse", tool_use_id="target", tool_response={"exit_code": 0})
+    assert {item["state"] for item in status(tmp_path)["actions"]} == {"completed", "unknown"}
+
+
+def test_idless_prompt_can_match_missing_actor_and_turn(tmp_path, hook):
+    hook(tmp_path, "PreToolUse", agent_id=None, turn_id=None)
+    hook(tmp_path, "PermissionRequest", tool_use_id=None)
+    [item] = status(tmp_path)["actions"]
+    assert item["state"] == "awaiting_approval" and item["correlation"] == "unique_action_match"
 
 
 def test_ambiguous_parallel_actions_do_not_guess_which_child_is_waiting(tmp_path, hook):
@@ -240,16 +325,17 @@ def test_approval_delivery_is_atomic_and_session_filter_works(tmp_path, monkeypa
     assert pending_context(str(tmp_path), "two")
 
 
-def test_native_check_and_observe_post_hooks_do_not_duplicate_context(tmp_path):
+@pytest.mark.parametrize(("state", "notified"), [("unknown", False), ("awaiting_approval", True)])
+def test_native_check_and_observe_post_hooks_do_not_duplicate_context(tmp_path, state, notified):
     _hook(tmp_path, "PermissionRequest", adapter="codex")
-    first = _hook(tmp_path, "PostToolUse", adapter="codex", tool_response={"status": "unknown"})
-    assert "Native host approval observations" in first.output
+    first = _hook(tmp_path, "PostToolUse", adapter="codex", tool_response={"status": state})
+    assert ("Native host approval observations" in first.output) is notified
     payload = {
         "session_id": "parent-session",
         "tool_use_id": "call-1",
         "tool_name": "Bash",
         "tool_input": {"command": "printf private-command-value"},
-        "tool_response": {"status": "unknown"},
+        "tool_response": {"status": state},
         "agent_id": "child-agent",
     }
     duplicate = CliRunner().invoke(

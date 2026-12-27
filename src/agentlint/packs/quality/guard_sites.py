@@ -21,11 +21,58 @@ def _site(path: str, line: int, kind: str, symbol: str) -> dict:
 
 
 def _call_name(call: ast.Call) -> str:
-    if isinstance(call.func, ast.Name):
-        return call.func.id
-    if isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
-        return f"{call.func.value.id}.{call.func.attr}"
+    target = call.func
+    attributes = []
+    while isinstance(target, ast.Attribute):
+        attributes.append(target.attr)
+        target = target.value
+    if isinstance(target, ast.Name):
+        return ".".join((target.id, *reversed(attributes)))
     return ""
+
+
+def _unique_calls(tree: ast.Module, scopes: set[tuple[str, ...]]) -> dict:
+    """Index each unambiguous call with its enclosing exception handler, if any."""
+    calls = {}
+    pending = [(tree, (), None)]
+    while pending:
+        node, scope, protected = pending.pop()
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            pending.extend((stmt, (*scope, node.name), None) for stmt in node.body)
+            continue
+        if isinstance(node, ast.Lambda | ast.GeneratorExp):
+            # Deferred expressions can execute outside their enclosing try.
+            continue
+        if isinstance(node, ast.Try | ast.TryStar) and node.handlers:
+            pending.extend((stmt, scope, node) for stmt in node.body)
+            # These clauses can still be covered by an outer try.
+            pending.extend(
+                (stmt, scope, protected) for stmt in (*node.handlers, *node.orelse, *node.finalbody)
+            )
+            continue
+        if isinstance(node, ast.Call) and scope in scopes and _call_name(node):
+            key = (scope, ast.dump(node))
+            calls[key] = None if key in calls else (node, protected)
+        pending.extend((child, scope, protected) for child in ast.iter_child_nodes(node))
+    return calls
+
+
+def exposed_calls(old: ast.Module, new: ast.Module, retained: dict) -> list[tuple[int, int, str]]:
+    """Find unchanged calls that left a retained try and lost all local protection."""
+    if not retained:
+        return []
+    scopes = set(retained.values())
+    previous = _unique_calls(old, scopes)
+    current = _unique_calls(new, scopes)
+    moves = {}
+    for key, before in previous.items():
+        if not before or before[1] not in retained:
+            continue
+        after = current.get(key)
+        if after and after[1] is None:
+            # Nested calls on the same line need only one review prompt.
+            moves.setdefault((before[0].lineno, after[0].lineno), _call_name(before[0]))
+    return [(source, target, name) for (source, target), name in sorted(moves.items())]
 
 
 def local_sites(
@@ -139,6 +186,9 @@ class GuardIndex:
                 continue
             sites = issue.review_sites
             source = sites[0]
+            if source["kind"] == "call":
+                # An exact before/after pair already identifies the moved call.
+                continue
             for (module, name), calls in self.replacements.items():
                 if source["symbol"] == name and self._matches(source["file_path"], module):
                     sites.extend(calls[:2])

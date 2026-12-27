@@ -3,21 +3,33 @@
 from __future__ import annotations
 
 import ast
+import os
 import re
 
 from agentlint.core.analysis import FileAnalysis
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
+from agentlint.packs.file_patterns import JS_TS_EXTENSIONS
 
 _FILE_TOOLS = {"Write", "Edit"}
 
-# JS/TS imports: import { X, Y } from '...', import X from '...'
+# Match literal module declarations only. Skipping strings and comments in
+# the same pass prevents examples in a template or comment becoming imports.
+_NAME = r"[a-zA-Z_$][\w$]*"
+_BRACES = r"\{[^{};]*\}"
+_NAMED = rf"(?:{_BRACES}|\*\s+as\s+{_NAME})"
+_STRING = r"""(?:'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*")"""
 _JS_IMPORT_RE = re.compile(
-    r"""^\s*import\s+(?:\{([^}]+)\}|(\w+))\s+from\s+['"]""",
+    r"//[^\n]*|/\*[\s\S]*?\*/|(?P<template>`(?:\\.|[^`\\])*`)|"
+    + _STRING
+    + r"|(?:^|(?<=;))[ \t]*(?:"
+    + rf"import\b\s*(?:type\s+)?(?:(?P<default>{_NAME})(?:\s*,\s*(?P<mixed>{_NAMED}))?"
+    + rf"|(?P<named>{_NAMED}))\s*from\s*{_STRING}"
+    + rf"|(?:const|let|var|import)\s+(?P<common>{_NAME}|{_BRACES})\s*=\s*require\s*\(\s*{_STRING}\s*\))",
     re.MULTILINE,
 )
 
 # Files where unused imports are expected (re-exports)
-_IGNORE_BASENAMES = {"__init__.py", "index.ts", "index.js", "index.tsx", "index.jsx"}
+_IGNORE_BASENAMES = {"__init__.py", *("index" + ext for ext in JS_TS_EXTENSIONS)}
 
 
 def _python_import_names(tree: ast.AST) -> list[str]:
@@ -34,39 +46,34 @@ def _python_import_names(tree: ast.AST) -> list[str]:
     return names
 
 
-def _extract_js_names(content: str) -> list[str]:
-    """Extract imported names from JS/TS import statements."""
+def _unused_js_names(content: str) -> list[str]:
+    """Count references outside declarations, including code on the same line."""
     names: list[str] = []
-    for match in _JS_IMPORT_RE.finditer(content):
-        braces = match.group(1)
-        default = match.group(2)
-        if braces:
-            for item in braces.split(","):
-                item = item.strip()
-                if not item:
-                    continue
-                if " as " in item:
-                    names.append(item.split(" as ")[-1].strip())
+
+    def collect(match: re.Match) -> str:
+        if match["template"] and "${" in match["template"]:
+            return match["template"]  # May contain real references.
+        if match["default"]:
+            names.append(match["default"])
+        if bindings := match["named"] or match["mixed"] or match["common"]:
+            for item in bindings.strip("{}").split(","):
+                if match["common"]:
+                    name = item.rpartition(":")[-1]
                 else:
-                    names.append(item.strip())
-        if default:
-            names.append(default)
-    return names
+                    name = re.split(r"\s+as\s+", item.strip())[-1].removeprefix("type ")
+                if re.fullmatch(_NAME, name.strip()):
+                    names.append(name.strip())
+        return " "
 
-
-def _is_python_file(path: str) -> bool:
-    return path.endswith(".py")
-
-
-def _is_js_ts_file(path: str) -> bool:
-    return any(path.endswith(ext) for ext in (".js", ".jsx", ".ts", ".tsx"))
+    used = set(re.findall(r"[\w$]+", _JS_IMPORT_RE.sub(collect, content)))
+    return [name for name in names if not name.startswith("_") and name not in used]
 
 
 def _find_unused(
     file_path: str, content: str, analysis: FileAnalysis | None = None
 ) -> list[str] | None:
     """Return unused names, or None if the file could not be analyzed."""
-    if _is_python_file(file_path):
+    if file_path.endswith(".py"):
         tree = (analysis or FileAnalysis()).python_tree(content, NoDeadImports.id, file_path)
         if tree is None:
             return None
@@ -80,27 +87,9 @@ def _find_unused(
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 used.update(re.findall(r"\b[A-Za-z_]\w*\b", node.value))
         return [name for name in names if not name.startswith("_") and name not in used]
-    elif _is_js_ts_file(file_path):
-        names = _extract_js_names(content)
-    else:
-        return []
-
-    # Strip import lines to get the "body" for reference checking
-    body_lines = []
-    for line in content.splitlines():
-        stripped = line.strip()
-        if stripped.startswith(("import ", "from ")) and "import" in stripped:
-            continue
-        body_lines.append(line)
-    body = "\n".join(body_lines)
-
-    unused = []
-    for name in names:
-        if not name or name.startswith("_"):
-            continue
-        if not re.search(rf"\b{re.escape(name)}\b", body):
-            unused.append(name)
-    return unused
+    if file_path.endswith(JS_TS_EXTENSIONS):
+        return _unused_js_names(content)
+    return []
 
 
 class NoDeadImports(Rule):
@@ -132,15 +121,14 @@ class NoDeadImports(Rule):
         grace = rule_config.get("grace_period", True)
 
         # Check if this file should be ignored
-        import os
-
         basename = os.path.basename(file_path)
-        if basename in ignore_files:
+        if basename in ignore_files or not file_path.endswith((".py", *JS_TS_EXTENSIONS)):
             return []
 
         unused = _find_unused(file_path, content, context.analysis)
         if unused is None:
             return []
+        context.analysis.checked_rules.add(self.id)
 
         # Grace period: defer first detection, fire on second consecutive
         if grace and context.ci_scan is None and context.session_state is not None:
