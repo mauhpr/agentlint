@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v2.17.1 (2026-12-28) — More precise hook decisions and review evidence
+
+- The secret guard recognizes complete Node crypto initializers and narrow field reads from environment files. Pasted values, literal fallbacks and additional assignments still get checked.
+- The file-write guard distinguishes string operations on known pathlib attributes from path mutations. Quoted Git status predicates and grouped AWK comparisons are recognized. Copies and stream redirects retain separate destinations, with guidance for binary assets.
+- A single named label can wrap one control in HTML, templates or JSX. Empty labels, mismatched IDs and multiple controls still prompt review.
+- A unique Python function move can link the old guard to its new line. Possible relocations still warn. For large files, `ci --review-scope` shows the PR totals and the tip commit's first-parent changes.
+- Evidence reports identify the receipt stores consulted without printing directory paths. `impact` lists paths without a configured suite. The hooks recognize a single logged test group and explain why a shared result cannot verify multiple suites.
+
 ## v2.17.0 (2026-12-28) — Change impact and verification evidence
 
 - Use `agentlint impact` to preview local edits, the index or a committed pull request. Declare path-specific suites and named human reviews in `evidence.requirements`. The report identifies missing proof and suggests a local check when the checkout matches.

@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import ast
 import re
-from dataclasses import dataclass, replace
+from collections import Counter
+from dataclasses import dataclass
 from fnmatch import fnmatch
 from pathlib import PurePosixPath
 
 from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.utils.shell import (
+    VARIABLE_REF,
     Operation,
     UnsupportedSubstitution,
     parse_operations,
@@ -42,6 +44,18 @@ _WRITE_METHODS = {
 }
 _OPAQUE_CALLS = {"eval", "exec", "compile", "getattr", "__import__", "globals", "locals", "vars"}
 _OPAQUE_ACCESS = {"__builtins__", "__dict__"}
+_PATH_CLASSES = {"pathlib.Path", "pathlib.PosixPath", "pathlib.WindowsPath"}
+_TEXT_METHODS = {
+    "removeprefix",
+    "removesuffix",
+    "strip",
+    "lstrip",
+    "rstrip",
+    "lower",
+    "upper",
+    "casefold",
+    "replace",
+}
 _ARCHIVE_READ_MODES = {
     "gzip.open": {"r", "rb", "rt", "br", "tr"},
     "tarfile.open": {"r"}
@@ -148,11 +162,25 @@ def _python_source_finding(source: str, *, fallback: bool = True) -> _PythonFind
     aliases: dict[str, str] = {}
     import_bindings: dict[str, int] = {}
     archive_imports = {}
+    path_imports = {}
+    assignments = {}
     for stmt in tree.body:
         if isinstance(stmt, ast.Import):
             for alias in stmt.names:
                 if alias.name in {"gzip", "tarfile"}:
                     archive_imports[alias.asname or alias.name] = stmt
+                elif alias.name == "pathlib":
+                    path_imports[alias.asname or alias.name] = stmt
+        elif isinstance(stmt, ast.ImportFrom) and not stmt.level and stmt.module == "pathlib":
+            for alias in stmt.names:
+                if "pathlib." + alias.name in _PATH_CLASSES:
+                    path_imports[alias.asname or alias.name] = stmt
+        elif (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        ):
+            assignments[stmt.targets[0].id] = stmt
         elif (
             isinstance(stmt, ast.ImportFrom)
             and not stmt.level
@@ -182,11 +210,11 @@ def _python_source_finding(source: str, *, fallback: bool = True) -> _PythonFind
         return ".".join([base, *reversed(attributes)])
 
     called_functions = {id(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
-    rebound = {
+    rebound = Counter(
         node.id
         for node in ast.walk(tree)
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store | ast.Del)
-    }
+    )
     rebound.update(node.arg for node in ast.walk(tree) if isinstance(node, ast.arg))
     rebound.update(
         node.name
@@ -198,16 +226,17 @@ def _python_source_finding(source: str, *, fallback: bool = True) -> _PythonFind
         for node in ast.walk(tree)
         if isinstance(node, ast.ExceptHandler | ast.MatchAs | ast.MatchStar) and node.name
     )
-    archive_hazard = archive_imports and (
-        "*" in import_bindings
-        or any(
-            isinstance(node, ast.Call)
-            and name_of(node.func) in {"setattr", "delattr"}
-            or isinstance(node, ast.Attribute)
-            and isinstance(node.ctx, ast.Store | ast.Del)
-            and name_of(node) in _ARCHIVE_READ_MODES
-            for node in ast.walk(tree)
-        )
+    rebound.update(
+        node.rest for node in ast.walk(tree) if isinstance(node, ast.MatchMapping) and node.rest
+    )
+    changed_attrs = {
+        name_of(node)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store | ast.Del)
+    }
+    dynamic_bindings = "*" in import_bindings or any(
+        isinstance(node, ast.Call) and name_of(node.func) in {"setattr", "delattr"}
+        for node in ast.walk(tree)
     )
     uses_tarfile = any(name in {"tarfile", "tarfile.open"} for name in aliases.values())
 
@@ -309,21 +338,50 @@ def _python_source_finding(source: str, *, fallback: bool = True) -> _PythonFind
     def finding(node: ast.AST, kind: str = "unknown") -> _PythonFinding:
         return _PythonFinding(kind, expression(node), node.lineno, node.col_offset + 1)
 
-    def string_replace(node: ast.AST) -> bool:
+    def known_path(value: ast.expr) -> bool:
+        """Only a preceding, unshadowed pathlib constructor proves the receiver."""
+        if not path_imports or dynamic_bindings or changed_attrs:
+            return False
+        if isinstance(value, ast.Name):
+            stmt = assignments.get(value.id)
+            if (
+                stmt is None
+                or rebound[value.id] != 1
+                or value.id in import_bindings
+                or (stmt.lineno, stmt.col_offset) >= (value.lineno, value.col_offset)
+            ):
+                return False
+            value = stmt.value
+        if not isinstance(value, ast.Call) or name_of(value.func) not in _PATH_CLASSES:
+            return False
+        root = value.func.value if isinstance(value.func, ast.Attribute) else value.func
         return (
-            isinstance(node, ast.Attribute)
-            and node.attr == "replace"
-            and isinstance(node.value, ast.Constant)
-            and isinstance(node.value.value, (str, bytes))
+            isinstance(root, ast.Name)
+            and root.id not in rebound
+            and import_bindings.get(root.id) == 1
+            and (binding := path_imports.get(root.id)) is not None
+            and (binding.lineno, binding.col_offset) < (value.lineno, value.col_offset)
+        )
+
+    def string_replace(node: ast.AST) -> bool:
+        if not isinstance(node, ast.Attribute) or node.attr != "replace":
+            return False
+        value = node.value
+        # Inspect the receiver only. ast.walk still checks calls inside every argument.
+        while isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute):
+            if value.func.attr not in _TEXT_METHODS:
+                return False
+            value = value.func.value
+        if isinstance(value, ast.Constant):
+            return isinstance(value.value, (str, bytes))
+        return (
+            isinstance(value, ast.Attribute)
+            and value.attr in {"stem", "name", "suffix"}
+            and known_path(value.value)
         )
 
     def mutation_kind(node: ast.AST) -> str:
-        if (
-            isinstance(node, ast.Attribute)
-            and isinstance(node.value, ast.Call)
-            and name_of(node.value.func)
-            in {"pathlib.Path", "pathlib.PosixPath", "pathlib.WindowsPath"}
-        ):
+        if isinstance(node, ast.Attribute) and known_path(node.value):
             return "write"
         return "unknown"
 
@@ -406,7 +464,8 @@ def _python_source_finding(source: str, *, fallback: bool = True) -> _PythonFind
                 or import_bindings.get(root.id) != 1
                 or not (binding := archive_imports.get(root.id))
                 or (binding.lineno, binding.col_offset) >= (node.lineno, node.col_offset)
-                or archive_hazard
+                or dynamic_bindings
+                or changed_attrs.intersection(_ARCHIVE_READ_MODES)
                 or not _archive_read(node, name)
             ):
                 return finding(node)
@@ -556,7 +615,7 @@ def _path_allowed(
     """
     from agentlint.utils.paths import is_safe_path
 
-    if is_safe_path(path, extra_prefixes=safe_path_prefixes):
+    if not VARIABLE_REF.search(path) and is_safe_path(path, extra_prefixes=safe_path_prefixes):
         return True
     return any(fnmatch(path, pattern) for pattern in allow_paths)
 
@@ -564,6 +623,28 @@ def _path_allowed(
 def _command_allowed(command: str, allow_patterns: list[str]) -> bool:
     """Return True if command matches any allow_patterns regex."""
     return any(re.search(pattern, command) for pattern in allow_patterns)
+
+
+def _write_guidance(path: str) -> str:
+    if PurePosixPath(path).suffix.lower() in {
+        ".pdf",
+        ".png",
+        ".webp",
+        ".jpg",
+        ".jpeg",
+        ".avif",
+        ".gif",
+        ".ico",
+        ".pptx",
+        ".zip",
+    }:
+        return (
+            "Use the project's reviewed generator for binary assets, or ask the maintainer "
+            "to import and review the artifact. Use /tmp/ for scratch output."
+        )
+    return (
+        "Use apply_patch (Codex) or Write/Edit for maintained files. Use /tmp/ for scratch output."
+    )
 
 
 class NoBashFileWrite(Rule):
@@ -585,19 +666,36 @@ class NoBashFileWrite(Rule):
 
         # Keep flags, targets and exemptions within their shell operation.
         parsed = parse_operations(command, for_writes=True)
-        operations = None if isinstance(parsed, UnsupportedSubstitution) else parsed
-        if operations and len(operations) > 1:
-            for operation in operations:
-                violations = self.evaluate(
-                    replace(context, tool_input={**context.tool_input, "command": operation.source})
-                )
+        if isinstance(parsed, list) and parsed:
+            for operation in parsed:
+                violations = self._check_command(context, operation.source, operation)
                 if violations:
                     return violations
             return []
+        return self._check_command(context, command, parsed or None)
 
-        heredoc = _stdin_heredoc(command) if not operations else None
+    def _destination(self, label: str, path: str | None) -> Violation:
+        unresolved = path is None or VARIABLE_REF.search(path) is not None
+        return Violation(
+            rule_id=self.id,
+            message=f"Bash file write detected via {label}"
+            + (" (unresolved destination)" if unresolved else ""),
+            severity=self.severity,
+            file_path=None if unresolved else path,
+            operation=label,
+            suggestion=_write_guidance(path or ""),
+        )
+
+    def _check_command(
+        self,
+        context: RuleContext,
+        command: str,
+        parsed: Operation | UnsupportedSubstitution | None,
+    ) -> list[Violation]:
+        operation = parsed if isinstance(parsed, Operation) else None
+        heredoc = _stdin_heredoc(command) if not operation else None
         if heredoc:
-            operations = [heredoc[0]]
+            operation = heredoc[0]
 
         # Strip quoted string arguments to avoid false positives on content
         # like: gh pr create --body "... cat > file ..."
@@ -649,29 +747,20 @@ class NoBashFileWrite(Rule):
 
         # The shell opens output files independently of the executable's behavior.
         # Neither read-only Python nor a trusted CLI exempts those writes.
-        if operations:
-            for target in output_redirects(operations[0]):
+        if operation:
+            for target in output_redirects(operation):
                 if target == "/dev/null" or _path_allowed(target, allow_paths, safe_path_prefixes):
                     continue
-                return [
-                    Violation(
-                        rule_id=self.id,
-                        message="Bash file write detected via shell output redirect",
-                        severity=self.severity,
-                        file_path=target,
-                        operation="shell output redirect",
-                        suggestion="Use apply_patch (Codex) or Write/Edit for maintained files; redirect scratch output to /tmp/.",
-                    )
-                ]
+                return [self._destination("shell output redirect", target)]
 
         if heredoc:
             return self._check_stdin(*heredoc)
 
         # Cloud/infra subcommands (cp, mv) are not local shell file operations.
-        if binary == "gcloud" and operations:
+        if binary == "gcloud" and operation:
             from agentlint.utils.shell import storage_copy_endpoints, unwrap_simple_command
 
-            words = unwrap_simple_command(list(operations[0].words)) or []
+            words = unwrap_simple_command(list(operation.words)) or []
             try:
                 endpoints = storage_copy_endpoints(words)
             except ValueError:
@@ -701,22 +790,13 @@ class NoBashFileWrite(Rule):
         if binary in KNOWN_CLI_TOOLS or binary in safe_binaries:
             return []
 
-        operands = write_operands(operations[0]) if operations else None
+        operands = write_operands(operation) if operation else None
         if operands is not None:
             label, paths = operands
             for path in paths:
                 if path == "/dev/null" or _path_allowed(path, allow_paths, safe_path_prefixes):
                     continue
-                return [
-                    Violation(
-                        rule_id=self.id,
-                        message=f"Bash file write detected via {label}",
-                        severity=self.severity,
-                        file_path=path,
-                        operation=label,
-                        suggestion="Use apply_patch (Codex) or Write/Edit for maintained files. Use /tmp/ for scratch output.",
-                    )
-                ]
+                return [self._destination(label, path)]
             return []
 
         violations: list[Violation] = []
@@ -724,7 +804,7 @@ class NoBashFileWrite(Rule):
         for pattern, label in _WRITE_PATTERNS:
             candidate = stripped
             if label == "redirect (>/>>)":
-                if operations and binary in {"cat", "echo", "printf"}:
+                if operation and binary in {"cat", "echo", "printf"}:
                     # output_redirects already checked the shell operands.
                     # A quoted argument or a duplicate descriptor is not a path.
                     continue
@@ -737,6 +817,10 @@ class NoBashFileWrite(Rule):
                 else bool(pattern.search(candidate))
             )
             if matched:
+                if label in {"cp", "mv"}:
+                    # The parser could not determine this operation's arguments.
+                    # A redirect elsewhere cannot identify or exempt its target.
+                    return [self._destination(label, None)]
                 if label == "python stdin heredoc":
                     return self._unknown_stdin("unsupported Python stdin invocation")
                 # Heredocs inside $(cat <<'EOF' ...) are command substitution
@@ -764,7 +848,14 @@ class NoBashFileWrite(Rule):
                 ):
                     continue
 
-                file_path = target_paths[0] if target_paths else None
+                file_path = next(
+                    (
+                        p
+                        for p in target_paths
+                        if not _path_allowed(p, allow_paths, safe_path_prefixes)
+                    ),
+                    None,
+                )
                 violations.append(
                     Violation(
                         rule_id=self.id,

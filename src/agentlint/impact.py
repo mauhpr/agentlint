@@ -15,6 +15,7 @@ from agentlint.forecast import attach_forecast
 from agentlint.history import check_summary, job_history
 from agentlint.project_tests import triggers
 from agentlint.proof import Proof
+from agentlint.receipt_stores import describe_sources, evidence_sources
 from agentlint.review_scope import ReviewScope
 from agentlint.session import drift_diagnostics
 from agentlint.verification import ProjectChanges
@@ -185,6 +186,7 @@ def impact(
     missing = [row["name"] for row in requirements if not row["verified"]]
     components = sorted(selected.files)
     projects = []
+    unmapped = []
     needed = {
         c["command"]
         for row in requirements
@@ -198,6 +200,8 @@ def impact(
             status = "verified"
         elif options:
             needed.add(options[0]["command"])
+        else:
+            unmapped.extend(selected.files[project])
         projects.append(dict(project=project, status=status, options=options))
     summary = dict(
         base=base,
@@ -205,6 +209,8 @@ def impact(
         checkout_matches=aligned,
         snapshot="commit" if diff else "staged" if staged else "checkout",
         components=components,
+        evidence_sources=evidence_sources(settings.get("receipts_dirs")),
+        unmapped_paths=sorted(set(unmapped)),
         paths=paths,
         projects=projects,
         requirements=requirements,
@@ -289,7 +295,8 @@ def _readiness(report: dict) -> list[str]:
 def render(report: dict) -> str:
     """Render an advisory review note. Never infer readiness from missing checks."""
     lines = [
-        f"Impact · {report['snapshot']} · {report['base'][:9]}...{report['tip'][:9]} · {len(report['paths'])} paths"
+        f"Impact · {report['snapshot']} · {report['base'][:9]}...{report['tip'][:9]} · {len(report['paths'])} paths",
+        describe_sources(report["evidence_sources"]),
     ]
     if not report["paths"]:
         lines.append("No changes in this snapshot. For a committed PR use --diff BASE...TIP.")
@@ -297,6 +304,13 @@ def render(report: dict) -> str:
         lines.append(f"  {row['project']!r} · {row['status']}")
         if row["status"] == "unverified":
             lines.append("    " + row["options"][0]["explanation"])
+    if paths := report["unmapped_paths"]:
+        lines.append(
+            f"No configured suite for {len(paths)} changed paths · {', '.join(map(repr, paths[:3]))}"
+        )
+        lines.append(
+            "  Map the directories in projects and declare exact commands in evidence.suites."
+        )
     if report["requirements"]:
         lines.append("Required evidence")
         for row in report["requirements"]:

@@ -258,6 +258,7 @@ class ReviewScope:
         self.areas = defaultdict(set)
         self.sources: dict[str, _Area] = {}
         self.paths: dict[str, tuple[str, ...]] = {}
+        self.totals: dict[str, dict[str, int]] = {}
         self.tests: dict[str, set[str]] = defaultdict(set)
 
     def add(self, change: Change) -> None:
@@ -276,6 +277,7 @@ class ReviewScope:
         counts["removed"] += change.removed
         relative = path.as_posix()
         self.paths[relative] = _words(path.stem)
+        self.totals[relative] = dict(added=change.added, removed=change.removed)
         if category == "tests":
             for word in self.paths[relative]:
                 self.tests[word].add(component)
@@ -382,6 +384,29 @@ class ReviewScope:
             group["files"].sort()
         return dict(sorted(groups.items()))
 
+    def _parent_delta(self, paths: set[str]) -> dict:
+        """Compare the selected tip to its first parent without re-evaluating policy."""
+        try:
+            parent = _commit(self.root, self.tip_sha + "^1")
+            delta = {
+                os.path.relpath(c.path, self.root): c
+                for c in changes(self.root, f"{parent}..{self.tip_sha}", False, stats_only=True)
+            }
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return dict(status="unavailable", tip_sha=self.tip_sha)
+        files = {}
+        for path in sorted(paths):
+            change = delta.get(path)
+            counts = dict(added=0, removed=0)
+            if change:
+                counts = (
+                    None
+                    if change.skipped in {"binary", "unreadable"}
+                    else dict(added=change.added, removed=change.removed)
+                )
+            files[path] = dict(range=self.totals[path], commit=counts)
+        return dict(status="complete", base_sha=parent, tip_sha=self.tip_sha, files=files)
+
     def report(self, findings: list[Violation]) -> dict:
         shared = {
             area: sorted(parts) for area, parts in sorted(self.areas.items()) if len(parts) > 1
@@ -414,4 +439,11 @@ class ReviewScope:
         )
         if self.ranges:
             result["stack"] = _stack_report(self.root, self.ranges, findings)
+        large = {
+            os.path.relpath(v.file_path, self.root)
+            for v in findings
+            if v.rule_id == "no-large-diff" and v.file_path
+        }
+        if paths := large & self.totals.keys():
+            result["immediate_parent"] = self._parent_delta(paths)
         return result

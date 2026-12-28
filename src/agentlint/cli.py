@@ -1181,6 +1181,10 @@ def _print_test_reasons(reasons: dict) -> None:
 
 def _print_project_verification(metadata: dict) -> None:
     """Keep advisory test coverage separate from policy decisions."""
+    if sources := metadata.get("evidence_sources"):
+        from agentlint.receipt_stores import describe_sources
+
+        click.echo(describe_sources(sources))
     if error := metadata.get("project_verification_error"):
         click.echo(f"Project test evidence unavailable. {error}")
     if metadata.get("project_verification"):
@@ -1331,6 +1335,7 @@ def evidence(
 ):
     """Show verification evidence (test runs, reviews, verified deploys) for this repo."""
     from agentlint.evidence import LEVEL_LABELS, describe, find_receipts, git_head
+    from agentlint.receipt_stores import evidence_sources
     from agentlint.session import drift_diagnostics, session_keys
     from agentlint.verification import ProjectChanges
 
@@ -1348,6 +1353,7 @@ def evidence(
     )
     groups = drift_diagnostics(project_dir, session_id, None)
     metadata = _provenance(config)
+    metadata["evidence_sources"] = evidence_sources(config.evidence.get("receipts_dirs"))
     if explain:
         metadata["suites"] = []
     if config.projects or config.evidence.get("suites"):
@@ -1415,7 +1421,12 @@ def evidence(
                 "No exact suites configured. Capture history is unknown. Define evidence.suites."
             )
         for suite in metadata["suites"]:
-            click.echo(f"  {suite['status']} · {suite['command']} · {suite['explanation']}")
+            store = f" · {suite['receipt_source']}" if suite["receipt_source"] else ""
+            click.echo(f"  {suite['status']} · {suite['command']} · {suite['explanation']}{store}")
+        if any(s["status"] != "verified" for s in metadata["suites"]):
+            click.echo(
+                "Check the receipt store and worktree. In a trusted checkout, use agentlint verify -- COMMAND for an exact suite."
+            )
     for kind, label in LEVEL_LABELS.items():
         latest = next((r for r in receipts if r["kind"] == kind), None)
         click.echo(f"  {label:<20} {describe(latest) if latest else 'none'}")
@@ -1882,7 +1893,9 @@ def ci(
         metadata["review_scope"] = review.report(all_violations)
     if projects:
         from agentlint.evidence import find_receipts
+        from agentlint.receipt_stores import evidence_sources
 
+        metadata["evidence_sources"] = evidence_sources(config.evidence.get("receipts_dirs"))
         receipts = find_receipts(
             project_dir,
             kind="test-run",
@@ -1973,6 +1986,20 @@ def ci(
                     files = group["files"]
                     click.echo(f"    {name} · {group['evidence']} · {files[0]!r}, {files[-1]!r}")
             click.echo("  Use --format json for groups, supporting paths and ungrouped_files.")
+            if parent := summary.get("immediate_parent"):
+                if parent["status"] == "unavailable":
+                    click.echo("Large files · first parent comparison unavailable")
+                else:
+                    click.echo(
+                        f"Large files · {review.base}...{review.tip} · tip vs first parent "
+                        f"{parent['base_sha'][:8]}..{parent['tip_sha'][:8]}"
+                    )
+                    for name, counts in parent["files"].items():
+                        total, last = counts["range"], counts["commit"]
+                        change = f"+{last['added']} -{last['removed']}" if last else "unavailable"
+                        click.echo(
+                            f"  {name!r} · range +{total['added']} -{total['removed']} · commit {change}"
+                        )
             if stack := summary.get("stack"):
                 click.echo(f"Stack review · {len(stack['ranges'])} supplied ranges in order")
                 for index, row in enumerate(stack["ranges"], start=1):

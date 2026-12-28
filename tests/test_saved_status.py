@@ -117,3 +117,59 @@ def test_displayed_results_cannot_certify_instrumentation():
     assert (
         assess(MOBILE + SAVED, {"exit_code": 0, "stdout": "** TEST FAILED **"}).result == "failed"
     )
+
+
+@pytest.mark.parametrize(
+    "group",
+    [
+        "(npm test)",
+        "( npm test ) >/tmp/test.log 2>&1",
+        '{ npm test; } > "$log" 2>&1',
+        "{\n npm test\n} >> 'test log'",
+        "(npm test)" + SAVED,
+    ],
+)
+def test_whole_group_preserves_one_runner_and_its_exit(group):
+    assert find_test_command(group) == "npm test"
+    assert reliable(group)
+    assert assess(group, {"exit_code": 0}).result == "passed"
+    assert assess(group, {"exit_code": 1}).result == "failed"
+    assert assess(group, {"session_id": "running"}).result == "unknown"
+
+
+@pytest.mark.parametrize(
+    "group",
+    [
+        "(pytest || true) > log",
+        "(pytest; echo done)",
+        "(echo pytest)",
+        "(pytest | tail) > log",
+        "(pytest &) > log",
+        "(pytest) || true",
+        "{ pytest; } < input",
+        "{ pytest; } > $(lookup)",
+        "{ pytest; } 2>&3",
+        "(pytest) > log; true",
+        "(exit 0; pytest) > log",
+        "(command exit 0 && npm test)",
+        "{ exec true; pytest; } > log",
+        "(builtin exit 0; pytest)",
+        "(set -n; pytest)",
+        "(set -o noexec; pytest)",
+        "(pytest) $(extra)",
+        "(pytest --collect-only)",
+        "((pytest))",
+        "(pytest) | cat",
+        "(pytest && npm test) > log",
+        "(pytest; npm test)",
+        "(pytest && npm test)" + SAVED,
+        "(printf data | pytest)",
+        "{ pytest } > log",
+        "(pytest) > $log",
+        "(adb shell am instrument -w app/Runner) > log",
+    ],
+)
+def test_masking_substitution_and_multi_runner_groups_never_prove_success(group):
+    assert not reliable(group)
+    result = assess(group, {"exit_code": 0})
+    assert not result or result.result != "passed"

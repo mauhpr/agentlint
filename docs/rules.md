@@ -407,6 +407,13 @@ such as `$(printenv NAME)` is a runtime value. AgentLint inspects the text
 without resolving it. Literal fallbacks, appended credentials and nested
 assignments still get checked. Findings omit the credential value.
 
+In literal Node `-e` or `--eval` programs the guard recognizes a complete
+variable initializer such as `require('node:crypto').randomBytes(24).toString('hex')`
+or `require('crypto').randomUUID()`. A separate assignment in the same program
+gets its own check. Simple environment-file lookups can select a field with
+`grep '^FIELD=' .env | cut -d= -f2-` or `sed -n 's/^FIELD=//p' .env`.
+Prefer the tool's environment-file option where available.
+
 The rule scans proposed `Write`/`Edit` content and reported shell commands for recognizable patterns. It is not a complete credential inventory, a runtime data-flow analysis, or proof that a file is safe to publish. Use a dedicated secret scanner in CI too.
 
 Detects patterns:
@@ -614,6 +621,9 @@ calls or conditions in the changed code. A unique Python rename or direct
 helper call can link to a check in the same file. An imported helper may
 lead to a validation site in another inspected Python file. An identical
 Kotlin or Swift clause in a new scope can also appear as a possible move.
+If an entire Python function moves between changed modules, a unique match
+of its parsed definition can link each old check to its new line. The
+report marks a possible relocation and keeps the warning for review.
 These sites appear in `review_sites` with the snapshot and line. Treat them as
 review prompts. Check the arguments, failure paths and caller behavior before
 concluding that a replacement is equivalent.
@@ -823,7 +833,11 @@ Accessibility, mobile and styling checks. Activates automatically when `package.
 
 ### `a11y-form-labels`
 
-Ensures form inputs have associated `<label>` elements or `aria-label` attributes (WCAG 1.3.1).
+Checks inputs, selects and text areas for a nonempty label or ARIA name.
+For HTML and JSX, a named `<label>` can wrap one control or reference its
+ID with `for` or `htmlFor`. This also works inside a template. Empty labels,
+unrelated IDs and multiple controls inside one label still need review.
+Check dynamic text and the rendered accessible name in a browser.
 
 ### `a11y-heading-hierarchy`
 
@@ -974,6 +988,10 @@ AWK comparisons such as `awk 'NR > 1 {print $1}' report.tsv` are reads.
 Output from `print` or `printf` redirected to a file is checked separately
 from shell redirects. A diagnostic sent to stderr with `>&2` duplicates a
 descriptor. Any actual file target in the same command is still checked.
+Inside simple brace groups and subshells, a copy destination stays separate
+from the group's log. An unresolved destination still blocks the copy.
+For a maintained binary such as a PDF or WebP, use the project's reviewed
+generator or ask a maintainer to import the asset.
 
 Quoted patterns such as `grep -E 'a => b'` stay inside the search command
 even in a pipeline. A quoted Python heredoc such as `python3 -I - <<'PY'`
@@ -1031,12 +1049,15 @@ Supported shell command lists are inspected one operation at a time: a later
 `rg -i` cannot become an earlier `sed -i`, and a scratch target cannot exempt a
 different operation. Literal Python payloads remain inspectable with redirects.
 JSON inspection, hashing and ordinary helper calls do not count as visible
-writes. Literal string/bytes `.replace()` transforms a value; pathlib `.replace()`
-remains a mutation. Untyped receivers remain conservatively blocked with an
-inconclusive diagnostic. Imported helpers are not executed or certified as pure.
+writes. Literal strings, bytes and the `stem`, `name` and `suffix` of a
+known pathlib path support text transformations such as
+`path.stem.removeprefix("part").replace("-", ".")`. Calling
+`path.replace(...)` still mutates the file. Ambiguous receivers still
+prompt review. The check never executes imported helpers.
 
-For file checks, `test` and `[` can use `"$(git rev-parse HEAD)"` as a complete
-quoted operand. AgentLint recognizes this literal lookup without running Git.
+For file checks, `test` and `[` can use `"$(git rev-parse HEAD)"` or
+`"$(git status --porcelain)"` as a complete quoted operand. AgentLint
+recognizes these literal lookups without running Git.
 Either order of these operations works in one shell request.
 
 ```bash

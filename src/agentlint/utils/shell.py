@@ -258,8 +258,11 @@ _CONTROL_OPS = ("&&", "||", ";", "|", "&")
 _REDIRECT_RE = re.compile(r"^(\d*)(>>|>&|>\||>|<&|<|&>>|&>)$")
 _BRACE_NAMES = re.compile(r"\{\w[\w.-]*(?:,\w[\w.-]*)+\}")
 VARIABLE_REF = re.compile(r"\$(?:[a-zA-Z_]\w*|\{[a-zA-Z_]\w*\})")
-# One complete, quoted word. No flags, additional commands or nested expansions.
-_HEAD_WORD = re.compile(r'"\$\([ \t]*git[ \t]+rev-parse[ \t]+HEAD[ \t]*\)"(?=$|[ \t\n;&|<>])')
+# One complete, quoted Git lookup. No additional options or nested expansions.
+_GIT_TEST_WORD = re.compile(
+    r'"\$\([ \t]*git[ \t]+(?:rev-parse[ \t]+HEAD|status[ \t]+--porcelain)'
+    r'[ \t]*\)"(?=$|[ \t\n;&|<>)])'
+)
 
 
 @dataclass(frozen=True)
@@ -281,6 +284,7 @@ class Operation:
     # keep their original meaning for pattern-based rules.
     source: str = ""
     separator: str = ""  # Shell operator after this command, not part of its arguments.
+    offset: int = field(default=0, compare=False)  # Character offset of source in the input.
 
     @property
     def binary(self) -> str:
@@ -342,12 +346,23 @@ def _tokenize(command: str, *, for_writes: bool = False) -> list[tuple[str, bool
             word.append(ref.group())
             i = ref.end()
             continue
-        if for_writes and c == '"' and not in_word and (head := _HEAD_WORD.match(command, i)):
+        if for_writes and c == '"' and not in_word and (lookup := _GIT_TEST_WORD.match(command, i)):
             # Preserve the spelling and source span. The operation parser checks
             # that this is a test operand, never a program or a redirect target.
             begin()
-            word.append(head.group()[1:-1])
-            i = head.end()
+            word.append(lookup.group()[1:-1])
+            i = lookup.end()
+            continue
+        if for_writes and c in "(){}":
+            # Group operators are distinct from brace lists, arithmetic,
+            # function definitions and process substitutions.
+            if c == "(" and (in_word or command.startswith(("((", "()"), i)):
+                return None
+            if c in "{}" and (in_word or (i + 1 < n and command[i + 1] not in " \t\n;&|<>)")):
+                return None
+            flush()
+            tokens.append((c, True, i, i + 1))
+            i += 1
             continue
         if c in "\x00\r`$(){}":
             return unsupported(i)
@@ -612,11 +627,13 @@ def parse_operations(
     expect_target: str | None = None
     piped = False
     span: list[int] = []
+    groups: list[tuple[str, int, bool]] = []
+    closed_group = False
 
     def close(separator: str) -> bool:
-        if not words:
+        if not words and not (for_writes and redirects):
             # Blank lines are fine; an operator with no command before it is not.
-            return not redirects and separator == "\n"
+            return not redirects and (separator == "\n" or closed_group)
         operations.append(
             Operation(
                 tuple(words),
@@ -624,6 +641,7 @@ def parse_operations(
                 _classify(list(words), list(redirects)),
                 command[span[0] : span[1]],
                 separator,
+                offset=span[0],
             )
         )
         return True
@@ -640,13 +658,33 @@ def parse_operations(
             expect_target = None
             span[1] = end
             continue
+        # For file guards only, flatten simple groups into their individual
+        # commands. The group's own stream redirects form a separate operation.
+        if is_op and token in {"(", "{"}:
+            if words or redirects or closed_group:
+                return None
+            stdin_is_code = piped or bool(groups and groups[-1][2])
+            groups.append((")" if token == "(" else "}", len(operations), stdin_is_code))
+            continue
+        if is_op and token in {")", "}"}:
+            if not groups or (token == "}" and (words or redirects)):
+                return None
+            expected, initial, _ = groups.pop()
+            if token != expected or not close("\n") or len(operations) == initial:
+                return None
+            words, redirects, span = [], [], []
+            closed_group = True
+            continue
         if is_op and (token in _CONTROL_OPS or token == "\n"):
             if not close(token):
                 return None
             words, redirects, span = [], [], []
+            closed_group = False
             piped = token == "|"
             continue
-        if piped and not words:
+        if closed_group and not is_op:
+            return None
+        if not words and (piped or (groups and groups[-1][2])):
             if token.rsplit("/", 1)[-1] in _EXEC_SINKS:
                 return None
             piped = False
@@ -659,7 +697,7 @@ def parse_operations(
             expect_target = token
             continue
         words.append(token)
-    if expect_target is not None or not close("\n"):
+    if groups or expect_target is not None or not close("\n"):
         return None
     if piped:
         return None

@@ -123,6 +123,14 @@ review boundaries and shows example paths. These are heuristics. Keep each
 outcome with the schema, clients and tests it requires.
 This report adds no violations and never changes severity or pass criteria.
 
+For files flagged by `no-large-diff`, compare the full PR range with the
+last commit. For example, `range +240 -5 · commit +4 -0` means the tip
+commit added four lines and deleted none. JSON
+`review_scope.immediate_parent` names the first parent and the selected
+tip. Each file has separate `range` and `commit` counts. A zero delta means
+the file was unchanged in that commit. A missing parent or non-text delta
+is shown as unavailable. This comparison uses only Git statistics.
+
 #### Compare an assembled stack
 
 Supply the intermediate PR tips in order from the target toward HEAD. For

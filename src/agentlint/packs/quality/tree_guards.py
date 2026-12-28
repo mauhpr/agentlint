@@ -5,14 +5,14 @@ from __future__ import annotations
 import re
 from collections import Counter
 from dataclasses import dataclass
-from functools import cache
 from pathlib import Path
 
-from tree_sitter import Language, Node, Parser
+from tree_sitter import Node, Parser
 
 from agentlint.core.analysis import AnalysisDiagnostic, FileAnalysis
 from agentlint.packs.file_patterns import NATIVE_HANDLERS
 from agentlint.packs.quality.guard_sites import EmptyClause, match_sites
+from agentlint.utils.syntax import language
 
 _OWNERS = {
     "class",
@@ -35,25 +35,6 @@ _BINDINGS = {
     "field_definition": "property",
     "public_field_definition": "name",
 }
-
-
-@cache
-def _language(suffix: str) -> Language:
-    if suffix == ".kt":
-        import tree_sitter_kotlin as kotlin
-
-        return Language(kotlin.language())
-    if suffix == ".swift":
-        import tree_sitter_swift as swift
-
-        return Language(swift.language())
-    if suffix in {".ts", ".mts", ".cts", ".tsx"}:
-        import tree_sitter_typescript as ts
-
-        return Language(ts.language_tsx() if suffix == ".tsx" else ts.language_typescript())
-    import tree_sitter_javascript as js
-
-    return Language(js.language())
 
 
 def _owner(node: Node) -> str:
@@ -244,7 +225,7 @@ def removed_handlers(
             return [], [], {}
     elif not any(marker in before for marker in ("try", "catch", "ErrorBoundary")):
         return [], [], {}
-    parser = Parser(_language(suffix))
+    parser = Parser(language(suffix))
     old = _sites(parser, before, path, analysis, rule_id, "before")
     if not old:
         return [], [], {}

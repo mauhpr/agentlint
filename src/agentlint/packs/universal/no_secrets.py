@@ -12,7 +12,7 @@ from fnmatch import fnmatch
 
 from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
-from agentlint.utils.shell import VARIABLE_REF, split_operations
+from agentlint.utils.shell import VARIABLE_REF, Operation, split_operations
 
 _WRITE_TOOLS = {"Write", "Edit"}
 _BASH_TOOLS = {"Bash"}
@@ -76,6 +76,11 @@ _SHELL_KEY = re.compile(r"\b([a-zA-Z_]\w*)[ \t]*=[ \t]*")
 _SHELL_VALUE = re.compile(
     r"""(?:"?\$\([^()\n]*\)"?|"(?:\\.|[^"\\\n])*"|'[^'\n]*'|[^\s;&|'"]+)[^\s;&|]*"""
 )
+_NODE_RANDOM = re.compile(
+    rb"""require\(\s*(['"])(?:node:)?crypto\1\s*\)\s*\.\s*"""
+    rb"""(?:randomUUID\(\s*\)|randomBytes\(\s*[1-9][0-9]{0,5}\s*\)"""
+    rb"""\s*\.\s*toString\(\s*(['"])(?:hex|base64|base64url)\2\s*\))"""
+)
 _SYMBOLIC_TOKEN_RE = re.compile(r"[A-Z][a-z]+(?:[A-Z][a-z]+)+")
 _NPM_AUTH_RE = re.compile(r"\b_authToken\s*=\s*['\"]?([A-Za-z0-9_-]{10,})")
 
@@ -135,6 +140,74 @@ def _has_env_ref(value: str) -> bool:
     return any(ref in value for ref in _ENV_REF_PATTERNS)
 
 
+def _generated_keys(command: str) -> set[int]:
+    """Identify complete Node crypto initializers, never exempt an entire program."""
+    if "require(" not in command or "random" not in command or len(command) > 65536:
+        return set()
+    from tree_sitter import Parser
+
+    from agentlint.utils.syntax import language
+
+    positions = set()
+    for op in split_operations(command) or ():
+        if op.binary != "node" or len(op.words) != 3 or op.words[1] not in {"-e", "--eval"}:
+            continue
+        source = op.words[2]
+        # Map only a verbatim program to the original shell text. Escaping or
+        # ambiguous occurrences cannot justify skipping a particular finding.
+        if not source or op.source.count(source) != 1:
+            continue
+        start = op.offset + op.source.index(source)
+        encoded = source.encode()
+        tree = Parser(language(".js")).parse(encoded)
+        # A local binding for require could change which generator is called.
+        if tree.root_node.has_error or len(re.findall(rb"\brequire\b", encoded)) != 1:
+            continue
+        for statement in tree.root_node.named_children:
+            if statement.type not in {"lexical_declaration", "variable_declaration"}:
+                continue
+            for decl in statement.named_children:
+                name = decl.child_by_field_name("name")
+                value = decl.child_by_field_name("value")
+                if (
+                    name
+                    and name.type == "identifier"
+                    and value
+                    and _NODE_RANDOM.fullmatch(value.text)
+                ):
+                    positions.add(start + len(encoded[: name.start_byte].decode()))
+    return positions
+
+
+def _env_file_read(operations: list[Operation]) -> bool:
+    """A field selection can read a value but must not supply a literal fallback."""
+    if any(op.redirects for op in operations) or operations[-1].separator != "\n":
+        return False
+    first = operations[0]
+    if not first.words[-1] or first.words[-1].startswith("-"):
+        return False
+    if len(operations) == 1:
+        return (
+            first.words[:2] == ("sed", "-n")
+            and len(first.words) == 4
+            and bool(re.fullmatch(r"s/\^[A-Za-z_]\w*=//p", first.words[2]))
+        )
+    if (
+        len(operations) != 2
+        or first.separator != "|"
+        or first.words[0] != "grep"
+        or len(first.words) != 3
+        or not re.fullmatch(r"\^[A-Za-z_]\w*=", first.words[1])
+    ):
+        return False
+    words = operations[1].words
+    return words in {
+        ("cut", *delimiter, *field)
+        for delimiter in (("-d=",), ("-d", "="))
+        for field in (("-f2-",), ("-f", "2-"))
+    }
+
+
 def _runtime_lookup(value: str) -> bool:
     """Recognize a whole runtime reference without expanding or executing it."""
     if VARIABLE_REF.fullmatch(value):
@@ -146,7 +219,11 @@ def _runtime_lookup(value: str) -> bool:
     # command only to parse the input operand. Never read the file.
     stdin = inner.startswith("<")
     operations = split_operations("cat " + inner if stdin else inner, for_writes=True)
-    if not operations or len(operations) != 1:
+    if not operations:
+        return False
+    if not stdin and operations[0].binary in {"grep", "sed"}:
+        return _env_file_read(operations)
+    if len(operations) != 1:
         return False
     op = operations[0]
     if stdin:
@@ -172,8 +249,9 @@ def _assignments(content: str, *, shell: bool):
 
     # Search keys independently so a nested assignment never disappears
     # inside a command substitution. Only a complete lookup is exempt.
+    generated = _generated_keys(content)
     for key in _SHELL_KEY.finditer(content):
-        if not _SECRET_KEY_RE.search(key[1]):
+        if key.start() in generated or not _SECRET_KEY_RE.search(key[1]):
             continue
         word = _SHELL_VALUE.match(content, key.end())
         if not word:
@@ -319,11 +397,16 @@ class NoSecrets(Rule):
             )
             if symbolic or _is_placeholder(value):
                 continue
+            dynamic = context.tool_name in _BASH_TOOLS and value.startswith("$(")
             report(
-                f"Secret assignment detected: {key}=...",
+                f"Cannot verify dynamic credential source for {key}"
+                if dynamic
+                else f"Secret assignment detected: {key}=...",
                 key + "\0" + value,
                 offset,
-                "Use environment variables instead of hard-coded secrets.",
+                "Use the tool's environment-file option or an existing environment variable."
+                if context.tool_name in _BASH_TOOLS
+                else "Use environment variables instead of hard-coded secrets.",
             )
 
         for match in _NPM_AUTH_RE.finditer(content):
