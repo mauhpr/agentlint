@@ -167,32 +167,44 @@ def _stack_ranges(
     return list(pairwise([start, *tips]))
 
 
-def _stack_sizes(root: str, ranges: list[tuple[str, str]], findings: list[Violation]) -> dict:
-    """Read Git counts only. Never rerun rules or external checks for a slice."""
+def _stack_report(root: str, ranges: list[tuple[str, str]], findings: list[Violation]) -> dict:
+    """Read each supplied range once. Never rerun rules or commands on a slice."""
     large = [v for v in findings if v.rule_id == "no-large-diff" and v.file_path]
-    if not large:
-        return {}
     # Work backwards so each Git rename maps to the path in the final report.
     paths = {v.file_path: v.file_path for v in large}
     sizes = {path: {} for path in paths}
     unavailable = set()
-    try:
-        for base, tip in reversed(ranges):
+    rows = []
+    for base, tip in reversed(ranges):
+        row = dict(base_sha=base, tip_sha=tip)
+        rows.append(row)
+        try:
             delta = {c.path: c for c in changes(root, f"{base}..{tip}", False, stats_only=True)}
-            for final, path in paths.items():
-                if not (change := delta.get(path)):
-                    continue
-                if change.skipped in {"binary", "unreadable"}:
-                    unavailable.add(final)
-                    continue
-                if change.previous_path:
-                    paths[final] = os.path.join(root, change.previous_path)
-                for direction, lines in (("added", change.added), ("removed", change.removed)):
-                    if lines > sizes[final].get(direction, {}).get("lines", 0):
-                        sizes[final][direction] = dict(lines=lines, base_sha=base, tip_sha=tip)
-    except (OSError, subprocess.SubprocessError, ValueError):
-        # Advisory context must never hide the original aggregate findings.
-        unavailable.update(paths)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            # A missing delta could contain a rename or the largest increment.
+            row["status"] = "unavailable"
+            unavailable.update(paths)
+            continue
+        names = {path: Path(os.path.relpath(path, root)).as_posix() for path in delta}
+        row.update(
+            status="complete",
+            files=sorted(names.values()),
+            file_count=len(names),
+            added=sum(c.added for c in delta.values()),
+            removed=sum(c.removed for c in delta.values()),
+            renames={names[c.path]: c.previous_path for c in delta.values() if c.previous_path},
+        )
+        for final, path in paths.items():
+            if not (change := delta.get(path)):
+                continue
+            if change.skipped in {"binary", "unreadable"}:
+                unavailable.add(final)
+                continue
+            if change.previous_path:
+                paths[final] = os.path.join(root, change.previous_path)
+            for direction, lines in (("added", change.added), ("removed", change.removed)):
+                if lines > sizes[final].get(direction, {}).get("lines", 0):
+                    sizes[final][direction] = dict(lines=lines, base_sha=base, tip_sha=tip)
 
     report = {}
     for finding in large:
@@ -213,7 +225,22 @@ def _stack_sizes(root: str, ranges: list[tuple[str, str]], findings: list[Violat
                     )
             detail = "Largest per-range counts include " + " and ".join(counts) + "."
         finding.suggestion = f"{finding.suggestion} {detail}"
-    return dict(sorted(report.items()))
+    rows.reverse()
+    result = dict(
+        parents=[tip for _, tip in ranges[:-1]], files=dict(sorted(report.items())), ranges=rows
+    )
+    if any(row["status"] == "unavailable" for row in rows):
+        return {**result, "status": "incomplete"}
+    touches = defaultdict(list)
+    for index, row in enumerate(rows, start=1):
+        for name in row["files"]:
+            touches[name].append(index)
+    return dict(
+        **result,
+        status="complete",
+        distinct_count=len(touches),
+        shared_files={path: ids for path, ids in sorted(touches.items()) if len(ids) > 1},
+    )
 
 
 class ReviewScope:
@@ -386,8 +413,5 @@ class ReviewScope:
             advisory=advisory,
         )
         if self.ranges:
-            result["stack"] = {
-                "parents": [tip for _, tip in self.ranges[:-1]],
-                "files": _stack_sizes(self.root, self.ranges, findings),
-            }
+            result["stack"] = _stack_report(self.root, self.ranges, findings)
         return result

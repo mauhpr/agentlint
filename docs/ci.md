@@ -15,7 +15,7 @@ agentlint ci --diff origin/main...HEAD    # a pull request's changes
 agentlint ci --review-scope --diff origin/parent...HEAD  # a stacked PR
 agentlint ci --staged --show-existing     # include unchanged findings in the text report
 agentlint ci --staged --require-complete  # fail when analysis cannot finish
-agentlint ci --staged --rule-coverage     # count completed checks by file suffix
+agentlint ci --staged --rule-coverage     # see completed checks and reasons for gaps
 agentlint ci --format json
 ```
 
@@ -58,11 +58,22 @@ The four counters cover `naming-conventions`, `no-dead-imports`,
 `no-error-handling-removal` and `no-large-diff`. Each counts a file at most once,
 even when the check finds no issues. No source or paths are included in these counts.
 
-For example, a new `.mjs` file can receive a size check without a handler
-comparison because it has no prior content. Disabled rules, exemptions and
-incomplete checks do not increase their counters. A zero alone does not tell
-you why a rule did not run. Use `analysis_diagnostics` to investigate incomplete
-analysis. This report leaves `--require-complete` and exit codes unchanged.
+For each rule, add the completed count in `checks` to the reason counts in
+`skipped` to get `files_evaluated`. Only nonzero reasons appear. For example,
+`no-error-handling-removal 1/3 (1 exempt, 1 no baseline)` means one file was
+compared, one matched a test exemption and one had no prior content.
+
+| JSON reason | Meaning |
+| --- | --- |
+| `unsupported` | The rule has no check for this suffix. For example, the unused import check does not analyze Kotlin or Swift. |
+| `exempt` | A filename, test, migration or rule-specific extension exemption applies. |
+| `no_baseline` | There is no previous content to compare for removal. |
+| `empty_input` | The unused import check has no source to inspect. |
+| `not_selected` | The pack, rule or path was outside the active selection, or the rule was disabled. |
+| `incomplete` | Analysis failed. Inspect `analysis_diagnostics` for the file and reason. |
+
+This optional report leaves `--require-complete` and exit codes unchanged.
+The four counts are independent of project commands and native build or test results.
 
 ### What still needs testing
 
@@ -123,11 +134,24 @@ of the target and the first PR. Each later range starts at the preceding
 tip. Supply distinct intermediate commits in ancestor order. AgentLint
 never infers review boundaries or approval from individual commits.
 
+The text report shows each supplied range in order with path counts, line
+totals and examples. JSON `review_scope.stack.ranges` lists every repository-relative
+path in `files`, with `file_count`, `base_sha`, `tip_sha`, `added`, `removed` and
+`renames` (destination to source). `shared_files` maps a path to the one-based
+range numbers that touched it. Review those paths together when checking a
+dependency or handoff. These ranges stay separate from inferred feature groups.
+
+`distinct_count` counts unique paths across the ranges. A reverted edit can
+appear in two ranges and disappear from the combined comparison. A rename
+uses the destination path for that range. If an intermediate diff is unavailable,
+the affected range has status `unavailable` and the stack has status `incomplete`.
+The report omits overlap and distinct counts until every range is available.
+
 For each `no-large-diff` finding, `review_scope.stack.files` shows the largest
 nonzero `added` and `removed` counts independently, with `lines`, `base_sha`
 and `tip_sha` for each. Git renames are followed across ranges where available.
 If the counts cannot be determined, the entry has `status` set to
-`unavailable`. Only Git line counts are collected for these ranges. Rules
+`unavailable`. Only Git paths and statistics are collected for these ranges. Rules
 and external checks run on the combined comparison as usual.
 
 For example, 150 additions followed by 70 can still exceed the 200-line
@@ -165,8 +189,8 @@ installed hook. For a project using Python 3.14 syntax, run both commands
 with Python 3.14. These examples use uv to select the interpreter explicitly.
 
 ```bash
-uvx --python 3.14 --from agentlint==2.16.3 agentlint ci --staged --require-complete
-uvx --python 3.14 --from agentlint==2.16.3 agentlint ci --diff origin/main...HEAD --require-complete
+uvx --python 3.14 --from agentlint==2.16.4 agentlint ci --staged --require-complete
+uvx --python 3.14 --from agentlint==2.16.4 agentlint ci --diff origin/main...HEAD --require-complete
 ```
 
 If a rule cannot parse a file, CI identifies the rule, path, snapshot, error
@@ -281,7 +305,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - run: python -m pip install agentlint==2.16.3
+      - run: python -m pip install agentlint==2.16.4
       - run: python -m agentlint ci --diff origin/${{ github.base_ref }}...HEAD
 ```
 

@@ -8,12 +8,87 @@ from __future__ import annotations
 
 import ast
 import os
-from collections import defaultdict
+import re
+from collections import defaultdict, deque
+from collections.abc import Callable
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
+from typing import TypeVar
 
 from agentlint.core.analysis import FileAnalysis, scoped_statements
 from agentlint.models import Violation
+
+_Site = TypeVar("_Site")
+
+
+def match_sites(
+    old: list[_Site], new: list[_Site], *keys: Callable
+) -> tuple[list[_Site], list[tuple[_Site, _Site]]]:
+    """Consume each retained site once, strongest evidence first, then source order."""
+    pairs = []
+    for key in keys:
+        if not old or not new:
+            break
+        available = defaultdict(deque)
+        for index, site in enumerate(new):
+            available[key(site)].append(index)
+        missing, used = [], set()
+        for site in old:
+            if matches := available.get(key(site)):
+                index = matches.popleft()
+                pairs.append((site, new[index]))
+                used.add(index)
+            else:
+                missing.append(site)
+        old = missing
+        new = [site for i, site in enumerate(new) if i not in used]
+    return old, pairs
+
+
+@dataclass(frozen=True)
+class EmptyClause:
+    scope: str
+    kind: str
+    action: int
+    clause: int
+
+
+@dataclass(frozen=True)
+class PythonGuard:
+    scope: tuple[str, ...]
+    kind: str
+    condition: str
+    statement: ast.If | ast.Try | ast.TryStar
+    line: int
+    body: list[ast.stmt]
+
+    @property
+    def action(self) -> int | None:
+        for stmt in self.body:
+            if isinstance(stmt, ast.Pass) or (
+                isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant)
+            ):
+                continue
+            return stmt.lineno
+        return None
+
+    def clause_line(self, lines: list[str]) -> int:
+        # Python records the try and its statements but no node for "finally:".
+        if self.condition == "finally":
+            return next(
+                (
+                    line
+                    for line in range(self.body[0].lineno, self.line, -1)
+                    if re.match(r"\s*finally\b", lines[line - 1])
+                ),
+                self.body[0].lineno,
+            )
+        return self.line
+
+    @property
+    def key(self) -> tuple[tuple[str, ...], str, str]:
+        return self.scope, self.kind, self.condition
 
 
 def _site(path: str, line: int, kind: str, symbol: str) -> dict:
@@ -75,27 +150,99 @@ def exposed_calls(old: ast.Module, new: ast.Module, retained: dict) -> list[tupl
     return [(source, target, name) for (source, target), name in sorted(moves.items())]
 
 
+def _functions(tree: ast.Module) -> dict:
+    functions = defaultdict(list)
+    for parent, node in scoped_statements(tree):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            functions[(*parent, node.name)].append(node)
+    return dict(functions)
+
+
+def _replacement(
+    path: str, source: PythonGuard, current: list[PythonGuard], old: dict, new: dict, calls: dict
+) -> list[dict]:
+    """Link only a unique renamed owner or a directly called local helper."""
+    scope = source.scope
+    if not scope or len(old.get(scope, ())) != 1 or len(new.get(scope, ())) > 1:
+        return []
+    original = old[scope][0]
+    candidates = []
+    for guard in current:
+        if (
+            not guard.scope
+            or guard.scope == scope
+            or guard.scope[:-1] != scope[:-1]
+            or len(new.get(guard.scope, ())) != 1
+            or guard.kind != source.kind
+            or guard.condition != source.condition
+            or not guard.action
+        ):
+            continue
+        target = new[guard.scope][0]
+        symbol = ".".join(guard.scope)
+        sites = []
+        if scope in new:
+            name = target.name
+            links = [
+                call
+                for call in calls[scope]
+                if _call_name(call) in {name, f"self.{name}", f"cls.{name}"}
+            ]
+            if len(links) != 1:
+                continue
+            sites.append(_site(path, links[0].lineno, "call", _call_name(links[0])))
+        elif (
+            guard.scope in old
+            or type(original) is not type(target)
+            or ast.dump(original.args) != ast.dump(target.args)
+        ):
+            continue
+        sites.append(_site(path, guard.line, "validation", symbol))
+        if guard.condition == "finally":
+            sites.append(_site(path, guard.action, "action", symbol))
+        candidates.append(sites)
+    return candidates[0] if len(candidates) == 1 else []
+
+
 def local_sites(
-    path: str, before: str, after: str, tree: ast.Module, locations: list[tuple[int, str, str]]
+    path: str,
+    before: str,
+    after: str,
+    old: ast.Module,
+    tree: ast.Module,
+    missing: list[PythonGuard],
+    current: list[PythonGuard],
 ) -> dict[int, list[dict]]:
-    """Pair old lines with changed calls or checks in the same edit hunk."""
-    if not locations:
+    """Prefer structural evidence, then changes in the same scope and edit hunk."""
+    if not missing:
         return {}
-    matches = {
-        line: [dict(file_path=path, line=line, kind=kind, symbol=scope, snapshot="before")]
-        for line, kind, scope in locations
-    }
-    sites = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and (name := _call_name(node)):
-            sites.append(_site(path, node.lineno, "call", name))
-        elif isinstance(node, ast.If | ast.ExceptHandler):
-            sites.append(
+    previous, functions = _functions(old), _functions(tree)
+    calls, sites = defaultdict(list), defaultdict(list)
+    for (scope, _), entry in _unique_calls(tree, {g.scope for g in missing}).items():
+        if entry:
+            call = entry[0]
+            calls[scope].append(call)
+            sites[scope].append(_site(path, call.lineno, "call", _call_name(call)))
+    for scope, node in scoped_statements(tree):
+        if isinstance(node, ast.If | ast.ExceptHandler):
+            sites[scope].append(
                 _site(
                     path, node.lineno, "condition", "if" if isinstance(node, ast.If) else "except"
                 )
             )
-    sites.sort(key=lambda site: site["line"])
+    matches = {}
+    for guard in missing:
+        source = dict(
+            file_path=path,
+            line=guard.line,
+            kind=guard.kind,
+            symbol=".".join(guard.scope),
+            snapshot="before",
+        )
+        matches[guard.line] = [
+            source,
+            *_replacement(path, guard, current, previous, functions, calls),
+        ]
     matcher = SequenceMatcher(None, before.splitlines(), after.splitlines())
     for group in matcher.get_grouped_opcodes(1):
         for index, (op, start, end, first, last) in enumerate(group):
@@ -105,10 +252,11 @@ def local_sites(
             # from validation of the returned value.
             if index + 2 < len(group) and group[index + 1][2] - end == 1:
                 last = group[index + 2][4]
-            for line, entries in matches.items():
-                if start < line <= end:
-                    candidates = [site for site in sites if first < site["line"] <= last]
-                    entries.extend(candidates[:3])
+            for guard in missing:
+                entries = matches[guard.line]
+                if len(entries) == 1 and start < guard.line <= end:
+                    candidates = [s for s in sites[guard.scope] if first < s["line"] <= last]
+                    entries.extend(sorted(candidates, key=lambda s: s["line"])[:3])
     return matches
 
 
@@ -186,8 +334,8 @@ class GuardIndex:
                 continue
             sites = issue.review_sites
             source = sites[0]
-            if source["kind"] == "call":
-                # An exact before/after pair already identifies the moved call.
+            if source["kind"] in {"call", "action"}:
+                # An exact before/after pair already identifies the change.
                 continue
             for (module, name), calls in self.replacements.items():
                 if source["symbol"] == name and self._matches(source["file_path"], module):

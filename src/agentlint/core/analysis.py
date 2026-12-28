@@ -63,6 +63,7 @@ class FileAnalysis:
     _trees: dict[str, ast.Module | tuple[str, int | None]] = field(default_factory=dict, repr=False)
     # Count a rule only after its language, input and exemption checks.
     checked_rules: set[str] = field(default_factory=set, repr=False)
+    skipped_rules: dict[str, str] = field(default_factory=dict, repr=False)
 
     def parsed_tree(self, source: str) -> ast.Module | None:
         """Only expose a tree successfully inspected by a selected rule."""
