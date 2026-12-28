@@ -143,13 +143,16 @@ An explicit `packs` list replaces stack detection. The `universal` and `quality`
 agentlint check-patch change.patch       # preview a Codex patch without applying it
 agentlint ci --staged                   # check only what is staged for commit
 agentlint ci --diff origin/main...HEAD   # check the pull request's file changes
-agentlint evidence                      # inspect verification receipts
+agentlint impact                         # preview local changes and missing checks
+agentlint evidence --explain             # see why a suite still needs proof
 agentlint uninstall claude              # remove Claude Code's native hooks
 ```
 
 CI shows new findings first. Use `--show-existing` to expand unchanged findings or `--format json` for the full result. The report identifies the engine, its Python version, policy sources, and any incomplete analysis. Run AgentLint with the same Python version locally and in CI so both can parse your project.
 
 Use `{file.snapshot}` for the exact staged or committed file. Commands using `{file.path}` read the checkout. [CI setup](https://mauhpr.github.io/agentlint/ci/) · [CLI reference](https://mauhpr.github.io/agentlint/cli/)
+
+Before pushing, run `agentlint impact --diff origin/main...HEAD --worktrees`. Declare the checks your project needs, supply an optional CI forecast and see what remains unverified. The preview runs offline. [Pre-push evidence and private PR trials](https://mauhpr.github.io/agentlint/impact/)
 
 <a id="faq"></a>
 

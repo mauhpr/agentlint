@@ -13,8 +13,8 @@ from pathlib import Path
 
 from agentlint.ci_changes import Change, CIScan, _git, changes
 from agentlint.evidence import TestAssessment, _parse_age, _passed, assess_test_run, git_head
-from agentlint.models import HookEvent
-from agentlint.project_tests import project_of, scoped, suite_commands, test_projects
+from agentlint.models import HookEvent, RuleContext
+from agentlint.project_tests import project_of, scoped, suite_commands, test_projects, triggers
 from agentlint.session import operation_workspace
 
 
@@ -59,6 +59,22 @@ class ProjectChanges:
         payload = [head, project, suite_commands(self.settings, project), entries]
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
+    def requirement_stamp(self, command: str, head: str | None) -> str | None:
+        """Include shared inputs without letting one suite claim other projects."""
+        rules = _requirements(self.settings, command)
+        if not rules:
+            return ""
+        entries = {
+            path: value
+            for files in self.files.values()
+            for path, value in files.items()
+            if any(triggers(rule, path) for rule in rules)
+        }
+        if not head or None in entries.values():
+            return None
+        payload = [head, command, rules, entries]
+        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
     def report(self, config, receipts: list[dict], scan: CIScan | None = None) -> list[dict]:
         """Describe what was actually verified, without influencing CI enforcement."""
         head = git_head(self.root)
@@ -87,13 +103,18 @@ class ProjectChanges:
                     reference.checkout()
             except (OSError, subprocess.SubprocessError, ValueError):
                 revision = None
+        proof_inputs = (
+            ProjectChanges(self.root, self.settings) if snapshot == "commit" else reference
+        )
         rows = []
         for project, files in sorted(self.files.items()):
             stamp = reference.fingerprint(project, revision, committed=snapshot == "commit")
             if revision != head or None in files.values():
                 stamp = None
             commands = suite_commands(self.settings, project)
-            receipt = matching_receipt(receipts, project, stamp, revision, commands)
+            receipt = matching_receipt(
+                receipts, project, stamp, revision, commands, inputs=proof_inputs
+            )
             packs = sorted(
                 {pack for path in files for pack in config.resolve_packs_for_file(path, self.root)}
             )
@@ -145,22 +166,46 @@ class ScopedRun:
     snapshots: dict[str, str]
     reason: str | None = None
     capture: str = "completion"
+    requirement_stamp: str | None = None
+
+    @property
+    def gap(self) -> str:
+        if self.assessment.reason == "Runner excluded tests":
+            return "filtered"
+        if self.reason and "changed" in self.reason:
+            return "changed_inputs"
+        return "unknown" if self.assessment.result == "passed" else self.assessment.result
+
+
+def _requirements(settings: dict, command: str) -> list[dict]:
+    return [
+        rule for rule in settings.get("requirements", []) if command in rule.get("commands", [])
+    ]
 
 
 def _capture(root: str, settings: dict, projects: tuple[str, ...]) -> tuple[str | None, dict]:
+    head, snapshots, _ = _capture_run(root, settings, projects, "")
+    return head, snapshots
+
+
+def _capture_run(
+    root: str, settings: dict, projects: tuple[str, ...], command: str
+) -> tuple[str | None, dict, str | None]:
     head = git_head(root)
     if not projects or not head:
-        return head, {}
+        return head, {}, None
     snapshot = ProjectChanges(root, settings)
     try:
-        snapshot.checkout(projects)
+        snapshot.checkout(() if _requirements(settings, command) else projects)
     except (OSError, subprocess.SubprocessError, ValueError):
-        return head, {}
+        return head, {}, None
     if head != git_head(root):
-        return head, {}
-    return head, {
-        project: value for project in projects if (value := snapshot.fingerprint(project, head))
-    }
+        return head, {}, None
+    return (
+        head,
+        {project: value for project in projects if (value := snapshot.fingerprint(project, head))},
+        snapshot.requirement_stamp(command, head),
+    )
 
 
 def observe_run(context, call_id: str | None = None) -> ScopedRun | None:
@@ -203,9 +248,15 @@ def observe_run(context, call_id: str | None = None) -> ScopedRun | None:
                 previous["snapshots"] = {}
                 pending[key] = previous
             else:
-                head, fingerprints = _capture(root, settings, projects)
+                head, fingerprints, stamp = _capture_run(
+                    root, settings, projects, assessment.command
+                )
                 pending[key] = dict(
-                    head=head, snapshots=fingerprints, started=now, invocation=invocation
+                    head=head,
+                    snapshots=fingerprints,
+                    started=now,
+                    invocation=invocation,
+                    requirement_stamp=stamp,
                 )
         return None
 
@@ -218,7 +269,7 @@ def observe_run(context, call_id: str | None = None) -> ScopedRun | None:
         return ScopedRun(
             assessment, projects, git_head(root), {}, None if projects else "Unknown project scope"
         )
-    head, fingerprints = _capture(root, settings, projects)
+    head, fingerprints, stamp = _capture_run(root, settings, projects, assessment.command)
     reason = None
     if previous:
         fingerprints = {
@@ -230,6 +281,10 @@ def observe_run(context, call_id: str | None = None) -> ScopedRun | None:
         }
         if len(fingerprints) < len(projects):
             reason = "Project contents changed during the run or could not be compared"
+        if previous.get("requirement_stamp") != stamp or stamp is None:
+            stamp = None
+            fingerprints = {}
+            reason = "Required inputs changed during the run or could not be compared"
     elif len(fingerprints) < len(projects):
         reason = "Project contents could not be verified"
     return ScopedRun(
@@ -239,7 +294,74 @@ def observe_run(context, call_id: str | None = None) -> ScopedRun | None:
         fingerprints,
         reason,
         "start-and-completion" if previous else "completion",
+        stamp,
     )
+
+
+def execute_suite(
+    root: str, rules: dict, configured: str, argv: tuple[str, ...]
+) -> tuple[int, str]:
+    """Pair the same observations as a hook, using only literal caller-supplied argv."""
+    import sys
+
+    from agentlint.evidence import observe_gap, write_receipt
+
+    ctx = RuleContext(
+        event=HookEvent.PRE_TOOL_USE,
+        tool_name="Bash",
+        tool_input={"command": configured},
+        project_dir=root,
+        working_directory=root,
+        config=rules,
+        agent_id=os.environ.get("AGENTLINT_AGENT_ID"),
+    )
+    observe_run(ctx)
+    if not ctx.session_state.get("_pending_test_inputs"):
+        raise ValueError("Runner or working directory cannot be verified")
+    output = bytearray()
+    limit = 8 * 1024 * 1024
+    try:
+        process = subprocess.Popen(argv, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    except OSError:
+        observe_gap(root, configured, "unknown", ctx.agent_id, git_head(root))
+        raise
+    with process as proc:
+        assert proc.stdout is not None
+        for chunk in iter(lambda: proc.stdout.read1(65536), b""):
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+            if len(output) <= limit:
+                output.extend(chunk)
+        status = proc.wait()
+    ctx.event = HookEvent.POST_TOOL_USE
+    ctx.tool_response = dict(
+        exit_code=status, stdout=output.decode(errors="replace"), truncated=len(output) > limit
+    )
+    run = observe_run(ctx)
+    if not run:
+        observe_gap(root, configured, "unknown", ctx.agent_id, git_head(root))
+        return 1, "Unknown test scope. No proof recorded."
+    verdict = run.assessment
+    if (
+        verdict.result != "passed"
+        or run.reason
+        or run.capture != "start-and-completion"
+        or not run.snapshots
+    ):
+        observe_gap(root, configured, run.gap, ctx.agent_id, run.revision)
+        detail = run.reason or verdict.reason or verdict.result
+        return status if status > 0 else 1, f"Unverified · {detail}"
+    write_receipt(
+        "test-run",
+        command=configured,
+        exit_code=status,
+        repo=root,
+        producer="agentlint verify",
+        agent_id=ctx.agent_id,
+        result="passed",
+        scoped_run=run,
+    )
+    return 0, f"Verified · {', '.join(run.projects)} · {str(run.revision)[:12]}"
 
 
 def matching_receipt(
@@ -250,6 +372,7 @@ def matching_receipt(
     commands: list[str],
     *,
     since: float = 0,
+    inputs: ProjectChanges | None = None,
 ) -> dict | None:
     """A legacy receipt is still visible, but cannot establish project coverage."""
     if not fingerprint or not head:
@@ -268,6 +391,16 @@ def matching_receipt(
             and isinstance(stamps, dict)
             and stamps.get(project) == fingerprint
         ):
+            if inputs is not None:
+                expected = inputs.requirement_stamp(row["command"], head)
+                if expected is None or (
+                    expected
+                    and (
+                        row.get("requirement_stamp") != expected
+                        or row.get("capture") != "start-and-completion"
+                    )
+                ):
+                    continue
             return row
     return None
 
@@ -278,7 +411,19 @@ def uncovered_edits(root: str, settings: dict, state: dict, receipts: list[dict]
     if not receipts:
         return paths
     owners = {path: project_of(path, root, settings.get("_projects", [])) for path in paths}
-    head, stamps = _capture(root, settings, tuple(set(owners.values())))
+    inputs = None
+    if settings.get("requirements"):
+        inputs = ProjectChanges(root, settings)
+        head = git_head(root)
+        try:
+            inputs.checkout()
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return paths
+        if head != git_head(root):
+            return paths
+        stamps = {name: inputs.fingerprint(name, head) for name in set(owners.values())}
+    else:
+        head, stamps = _capture(root, settings, tuple(set(owners.values())))
     since = state.get("_project_edit_times", {})
     covered = {
         project
@@ -290,6 +435,7 @@ def uncovered_edits(root: str, settings: dict, state: dict, receipts: list[dict]
             head,
             suite_commands(settings, project),
             since=since.get(project, state.get("last_edit_ts", 0)),
+            inputs=inputs,
         )
     }
     return [name for name, project in owners.items() if project not in covered]

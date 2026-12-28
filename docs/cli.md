@@ -25,6 +25,7 @@ Run `agentlint <command> --help` for the same text in your terminal.
 - [`agentlint env remove`](#agentlint-env-remove) — Remove the managed AgentChute env block from the shell profile.
 - [`agentlint env show`](#agentlint-env-show) — Show AgentChute env status without revealing secrets.
 - [`agentlint evidence`](#agentlint-evidence) — Show verification evidence (test runs, reviews, verified deploys) for this repo.
+- [`agentlint impact`](#agentlint-impact) — Preview changed components, remaining proof and expected CI without starting jobs.
 - [`agentlint import-agents-md`](#agentlint-import-agents-md) — Import conventions from AGENTS.md into AgentLint config.
 - [`agentlint init`](#agentlint-init) — Initialize AgentLint config in the project.
 - [`agentlint list-rules`](#agentlint-list-rules) — List all available rules.
@@ -53,8 +54,13 @@ Run `agentlint <command> --help` for the same text in your terminal.
 - [`agentlint sync`](#agentlint-sync) — Sync queued AgentChute events now.
 - [`agentlint test`](#agentlint-test) — Run a safe local and AgentChute end-to-end smoke test.
 - [`agentlint test-policy`](#agentlint-test-policy) — Safely simulate a named org-policy template without running a risky command.
+- [`agentlint trial`](#agentlint-trial) — Keep a private PR scorecard in the local cache.
+- [`agentlint trial label`](#agentlint-trial-label) — Classify one finding.
+- [`agentlint trial record`](#agentlint-trial-record) — Record a reviewed PR revision once, including zero counts.
+- [`agentlint trial report`](#agentlint-trial-report) — Review individual outcomes and compare the first five PRs with the next five.
 - [`agentlint uninstall`](#agentlint-uninstall) — Remove AgentLint hooks from agent settings.
 - [`agentlint update`](#agentlint-update) — Update AgentLint using the detected installer.
+- [`agentlint verify`](#agentlint-verify) — Run one explicitly supplied suite without a shell and record its outcome.
 
 ## agentlint agentchute
 
@@ -346,7 +352,33 @@ Options:
   --project-dir TEXT  Repository to show evidence for
   --json              Emit JSON
   --session-id TEXT   Include test outcomes from this session
+  --command TEXT      With --explain, inspect a test command without running it.
+  --explain           Explain each exact suite, including on a clean commit.
   --help              Show this message and exit.
+```
+
+## agentlint impact
+
+```text
+Usage: agentlint impact [OPTIONS]
+
+  Preview changed components, remaining proof and expected CI without starting jobs.
+
+Options:
+  --project-dir TEXT         Repository root.
+  --diff TEXT                Committed PR comparison BASE...TIP. Defaults to local
+                             edits.
+  --staged                   Use only the Git index.
+  --stack-parent TEXT        Intermediate commit, oldest first.
+  --forecast FILENAME        Repository selector JSON or - for stdin.
+  --ci-report FILENAME       AgentLint ci --review-scope JSON.
+  --jobs FILENAME            Completed workflow jobs JSON including all attempts.
+  --draft                    Compare the imported jobs with the draft selection.
+  --diagnosed INTEGER RANGE  Timed-out job ID investigated before retrying.  [x>=1]
+  --session-id TEXT          Restrict proof and agent attribution to this session.
+  --worktrees                Look for overlapping edits in linked worktrees.
+  --json
+  --help                     Show this message and exit.
 ```
 
 ## agentlint import-agents-md
@@ -748,6 +780,76 @@ Options:
   --help              Show this message and exit.
 ```
 
+## agentlint trial
+
+```text
+Usage: agentlint trial [OPTIONS] COMMAND [ARGS]...
+
+  Keep a private PR scorecard in the local cache.
+
+Options:
+  --help  Show this message and exit.
+
+Commands:
+  label   Classify one finding.
+  record  Record a reviewed PR revision once, including zero counts.
+  report  Review individual outcomes and compare the first five PRs with the next...
+```
+
+## agentlint trial label
+
+```text
+Usage: agentlint trial label [OPTIONS] {confirmed-correction|useful-
+                             review|noise|unresolved}
+
+  Classify one finding. Only confirmed corrections require a resolution.
+
+Options:
+  --project-dir TEXT
+  --pr INTEGER RANGE  [x>=1; required]
+  --finding TEXT      ID from impact or trial report.  [required]
+  --resolved-by TEXT  Full Git commit ID of the resolution.
+  --help              Show this message and exit.
+```
+
+## agentlint trial record
+
+```text
+Usage: agentlint trial record [OPTIONS]
+
+  Record a reviewed PR revision once, including zero counts.
+
+Options:
+  --project-dir TEXT
+  --pr INTEGER RANGE              [x>=1; required]
+  --impact FILENAME               Saved pre-push impact JSON.  [required]
+  --jobs FILENAME                 Complete workflow jobs export for this tip.
+  --draft                         Score the draft forecast.
+  --diagnosed INTEGER RANGE       Timeout job ID investigated before retrying.  [x>=1]
+  --review-minutes INTEGER RANGE  [x>=0; required]
+  --investigation-minutes INTEGER RANGE
+                                  Minutes spent on incorrect findings.  [x>=0; required]
+  --incorrect-blocks INTEGER RANGE
+                                  [x>=0; required]
+  --missed-critical INTEGER RANGE
+                                  Sensitive scenarios missing from the policy.  [x>=0]
+  --avoided-rerun                 Reviewer confirms an unnecessary rerun was avoided.
+  --help                          Show this message and exit.
+```
+
+## agentlint trial report
+
+```text
+Usage: agentlint trial report [OPTIONS]
+
+  Review individual outcomes and compare the first five PRs with the next five.
+
+Options:
+  --project-dir TEXT
+  --json
+  --help              Show this message and exit.
+```
+
 ## agentlint uninstall
 
 ```text
@@ -772,4 +874,16 @@ Usage: agentlint update [OPTIONS]
 Options:
   --dry-run  Print the detected update command without running it
   --help     Show this message and exit.
+```
+
+## agentlint verify
+
+```text
+Usage: agentlint verify [OPTIONS] COMMAND...
+
+  Run one explicitly supplied suite without a shell and record its outcome.
+
+Options:
+  --project-dir TEXT  Run at this trusted repository root.
+  --help              Show this message and exit.
 ```

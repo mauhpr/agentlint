@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 from collections.abc import Iterable
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 from agentlint.config import project_prefix
@@ -38,9 +40,10 @@ def validate_suites(suites: object, projects: dict) -> None:
             or not identify_runner(list(operations[0].words), (command,))
         ):
             raise ValueError("An evidence suite must run tests, without shell operators")
-        if command in seen:
+        argv = tuple(shlex.split(command))
+        if argv in seen:
             raise ValueError("List all covered projects on one evidence suite per command")
-        seen.add(command)
+        seen.add(argv)
         if (
             not isinstance(targets, list)
             or not targets
@@ -49,6 +52,67 @@ def validate_suites(suites: object, projects: dict) -> None:
             raise ValueError(
                 "evidence.suites projects must name declared project directories or '.'"
             )
+
+
+def validate_requirements(settings: dict) -> None:
+    """Require explicit paths and exact registered commands or named human reviews."""
+    rules = settings["requirements"]
+    known = {s["command"] for s in settings.get("suites", [])}
+    names = set()
+    if not isinstance(rules, list):
+        raise ValueError("evidence.requirements must be a list")
+    for rule in rules:
+        if not isinstance(rule, dict) or set(rule) - {
+            "name",
+            "paths",
+            "commands",
+            "reviews",
+            "critical",
+        }:
+            raise ValueError("Invalid evidence.requirements entry")
+        name = rule.get("name")
+        if (
+            not isinstance(name, str)
+            or not re.fullmatch(r"[a-z][a-z0-9-]{0,63}", name)
+            or name in names
+        ):
+            raise ValueError("Each evidence requirement needs a unique lowercase name")
+        names.add(name)
+        for field in ("paths", "commands", "reviews"):
+            values = rule.get(field, [])
+            if (
+                not isinstance(values, list)
+                or any(
+                    not isinstance(item, str) or not item.strip() or not item.isprintable()
+                    for item in values
+                )
+                or len(set(values)) != len(values)
+            ):
+                raise ValueError(f"Invalid evidence requirement {name} {field}")
+        if (
+            not rule.get("paths")
+            or any(
+                set(path.split("/")) & {"", ".", ".."}
+                or "\\" in path
+                or re.match(r"^[A-Za-z]:", path)
+                for path in rule["paths"]
+            )
+            or type(rule.get("critical", False)) is not bool
+        ):
+            raise ValueError(f"Invalid evidence requirement {name} paths or critical flag")
+        if (
+            not (rule.get("commands") or rule.get("reviews"))
+            or set(rule.get("commands", [])) - known
+            or any(not re.fullmatch(r"[a-z][a-z0-9-]{0,63}", r) for r in rule.get("reviews", []))
+        ):
+            raise ValueError(
+                f"Declare exact suite commands or review IDs for evidence requirement {name}"
+            )
+
+
+def triggers(rule: dict, path: str) -> bool:
+    """Match a repository-relative path with the same wildcard convention as external checks."""
+    return any(fnmatchcase(path, pattern) for pattern in rule["paths"])
 
 
 def project_of(path: str, root: str, projects: Iterable[str]) -> str:

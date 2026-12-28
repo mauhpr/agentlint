@@ -295,7 +295,8 @@ evidence:
   max_age: 24h
 ```
 
-See [Approvals and evidence](approvals-and-evidence.md).
+See [Approvals and evidence](approvals-and-evidence.md). For path-specific
+checks and manual reviews, declare [evidence requirements](impact.md#declare-the-checks).
 
 ## Optional cloud and recording
 

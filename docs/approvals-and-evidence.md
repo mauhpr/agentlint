@@ -242,6 +242,13 @@ An older receipt without a project fingerprint remains visible. It cannot
 clear a project reminder. These local records are advisory and rely on
 trusted hosts, receipt directories and project configuration.
 
+Use `agentlint evidence --explain` on a clean commit to see every exact
+suite. Use `agentlint evidence --explain --command 'pytest -k smoke'`
+to inspect a proposed invocation without running it. For a stricter
+start-and-completion requirement, read [Change impact](impact.md).
+Run an explicit reviewed command with `agentlint verify --` from the root.
+The preview cannot start a test.
+
 ### Local logs and JSON evidence
 
 The file-write guard already permits scratch log destinations:

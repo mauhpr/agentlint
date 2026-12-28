@@ -282,4 +282,8 @@ def load_config(project_dir: str, *, strict: bool = False) -> AgentLintConfig:
         from agentlint.project_tests import validate_suites
 
         validate_suites(config.evidence["suites"], config.projects)
+    if "requirements" in config.evidence:
+        from agentlint.project_tests import validate_requirements
+
+        validate_requirements(config.evidence)
     return config
