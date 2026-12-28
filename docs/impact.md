@@ -58,6 +58,11 @@ triggered requirement separately. A project pass cannot stand in for another
 suite or a human review. The `critical` flag selects requirements for measurement.
 It never changes rule severity. Files outside declared projects appear as `.`.
 
+When a changed project has no configured suite, the preview names up to
+three affected files. JSON `unmapped_paths` contains the full list. Add the
+project directory and its exact suite commands. Use a requirement when
+every listed command needs to pass.
+
 ## Capture proof
 
 In a trusted checkout, inspect the configured command and its test code first.
@@ -89,6 +94,19 @@ The [receipt store](approvals-and-evidence.md#receipts-from-other-tools)
 keeps bounded local history. A digest-only observation records an unsuccessful
 exact run. A missing observation leaves the cause unknown. A receipt from a
 linked tree can explain the gap without transferring the pass.
+
+Compare the receipt store names, IDs and availability in `impact` and
+`evidence --explain`. JSON `evidence_sources` identifies the default store,
+an `AGENTLINT_RECEIPTS_DIR` override and any additional configured stores.
+The ID is a short digest of the directory path. A different ID can explain
+why a run disappeared. A suite's `receipt_source` identifies its observation
+when available. Check the worktree and store before rerunning an expensive suite.
+
+The hooks can recognize a single logged group such as
+`(pytest -q compiler/tests) > /tmp/test.log 2>&1`. One status shared by
+several test commands leaves the individual results unknown. Run each suite
+separately to capture independent results. A log file on disk alone cannot
+supply a receipt.
 
 For a manual check, a trusted reviewer or review tool supplies a version 1
 `review` receipt with `check` equal to the review ID, `result` equal to

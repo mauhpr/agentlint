@@ -7,6 +7,7 @@ equivalence. Only index inspected snapshots and never import project modules.
 from __future__ import annotations
 
 import ast
+import hashlib
 import os
 import re
 from collections import defaultdict, deque
@@ -188,9 +189,13 @@ def _replacement(
                 for call in calls[scope]
                 if _call_name(call) in {name, f"self.{name}", f"cls.{name}"}
             ]
-            if len(links) != 1:
+            if not links:
                 continue
-            sites.append(_site(path, links[0].lineno, "call", _call_name(links[0])))
+            # Several call sites can still point to a single validation site.
+            sites.extend(
+                _site(path, call.lineno, "call", _call_name(call))
+                for call in sorted(links, key=lambda call: call.lineno)[:2]
+            )
         elif (
             guard.scope in old
             or type(original) is not type(target)
@@ -294,6 +299,38 @@ class GuardIndex:
         self.imports = {}
         self.definitions = defaultdict(list)
         self.replacements = defaultdict(list)
+        self.departures = {}
+        self.arrivals = defaultdict(list)
+        self.origins = defaultdict(set)
+
+    def _moves(self, path: str, old: ast.Module | None, new: ast.Module) -> None:
+        """Link a unique intact top-level function across the compared modules.
+
+        Comments and wrapping can change line numbers. Pair statements by tree
+        position after comparing the entire definition, including the signature.
+        """
+        previous = _functions(old) if old else {}
+        current = _functions(new)
+        for functions, other, arriving in ((previous, current, False), (current, previous, True)):
+            for scope, nodes in functions.items():
+                if len(scope) != 1 or scope in other or len(nodes) != 1:
+                    continue
+                function = nodes[0]
+                guards = [
+                    node.lineno
+                    for owner, node in scoped_statements(function)
+                    if owner == scope
+                    and isinstance(node, ast.If | ast.ExceptHandler | ast.Try | ast.TryStar)
+                ]
+                if not guards:
+                    continue
+                signature = hashlib.sha256(ast.dump(function).encode()).digest()
+                if arriving:
+                    self.arrivals[signature].append((path, guards))
+                else:
+                    self.origins[signature].add(path)
+                    for i, line in enumerate(guards):
+                        self.departures[path, line] = (signature, i)
 
     def add(self, path: str, analysis: FileAnalysis, before: str | None, after: str) -> None:
         new = analysis.parsed_tree(after)
@@ -313,10 +350,17 @@ class GuardIndex:
             for scope, stmt in scoped_statements(node):
                 if scope == (node.name,) and isinstance(stmt, ast.If | ast.ExceptHandler):
                     kind = "guard" if isinstance(stmt, ast.If) else "handler"
-                    checks.setdefault(kind, _site(path, stmt.lineno, "validation", node.name))
+                    checks[kind] = (
+                        _site(path, stmt.lineno, "validation", node.name)
+                        if kind not in checks
+                        and any(not isinstance(s, ast.Pass) for s in stmt.body)
+                        else None
+                    )
             self.definitions[node.name].append((path, checks))
 
         old = analysis.parsed_tree(before) if before else None
+        if old is not None or not before:
+            self._moves(path, old, new)
         if old is None:
             return
         previous = _assigned_calls(old, _imports(old))
@@ -337,6 +381,12 @@ class GuardIndex:
             if source["kind"] in {"call", "action"}:
                 # An exact before/after pair already identifies the change.
                 continue
+            if moved := self.departures.get((source["file_path"], source["line"])):
+                signature, position = moved
+                targets = self.arrivals[signature]
+                if len(self.origins[signature]) == len(targets) == 1:
+                    path, lines = targets[0]
+                    sites.append(_site(path, lines[position], "validation", source["symbol"]))
             for (module, name), calls in self.replacements.items():
                 if source["symbol"] == name and self._matches(source["file_path"], module):
                     sites.extend(calls[:2])
@@ -363,8 +413,10 @@ class GuardIndex:
 
             if len(sites) > 1:
                 candidates = ", ".join(location(site) for site in sites[1:])
+                relocation = any(s["kind"] in {"validation", "handler"} for s in sites[1:])
+                summary = "Possible relocation. " if relocation else ""
                 issue.suggestion = (
-                    f"Before {location(source)}. Review possible replacements at {candidates}. "
+                    f"{summary}Before {location(source)}. Review possible replacements at {candidates}. "
                     "Check the new condition or helper. Equivalent handling is unverified."
                 )
             else:

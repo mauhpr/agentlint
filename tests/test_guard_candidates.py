@@ -78,3 +78,52 @@ def test_async_call_to_a_unique_helper_keeps_the_warning_with_changed_arguments(
         ("validation", 2),
         ("action", 5),
     ]
+
+
+def test_intact_function_move_links_the_exact_guard_in_both_snapshots(tmp_path):
+    repo = GitRepo()
+    old = "def choose(key):\n    if key is None: return 0\n    if value is None: return 1\n"
+    moved = "# New module\n" + old.replace("    if value", "    # next\n    if value")
+    repo._run_ci(tmp_path, files={"old.py": old}, config="packs: [quality]\n")
+    stage(tmp_path, {"old.py": "from common import choose as choose\n", "common.py": moved})
+    (tmp_path / "common.py").write_text("def misleading(): pass\n")
+    staged = repo.scan(tmp_path, "--staged")
+    repo.git(tmp_path, "commit", "-qm", "Extract helper")
+    committed = repo.scan(tmp_path, "--diff", "HEAD^...HEAD")
+    assert staged["violations"] == committed["violations"]
+    assert len(staged["violations"]) == 2
+    for issue, lines in zip(staged["violations"], [(2, 3), (3, 5)], strict=True):
+        assert issue["severity"] == "warning" and "unverified" in issue["suggestion"]
+        assert "Possible relocation" in issue["suggestion"]
+        assert [(Path(s["file_path"]).name, s["line"]) for s in issue["review_sites"]] == [
+            ("old.py", lines[0]),
+            ("common.py", lines[1]),
+        ]
+
+
+@pytest.mark.parametrize("case", ["changed", "duplicate", "preexisting", "retained"])
+def test_cross_module_move_needs_a_unique_intact_new_definition(tmp_path, case):
+    repo = GitRepo()
+    before = {"old.py": GUARD}
+    after = {"old.py": "from common import read as read\n", "common.py": GUARD}
+    if case == "changed":
+        after["common.py"] = GUARD.replace("return []", "pass")
+    if case == "duplicate":
+        after["other.py"] = GUARD
+    if case == "preexisting":
+        before["common.py"] = GUARD + "\n"
+    if case == "retained":
+        after["old.py"] = "def read(item): return item\n"
+    repo._run_ci(tmp_path, files=before, config="packs: [quality]\n")
+    stage(tmp_path, after)
+    [finding] = repo.scan(tmp_path, "--staged")["violations"]
+    assert "No replacement identified" in finding["suggestion"]
+
+
+def test_repeated_direct_calls_still_identify_one_intact_handler():
+    [warning] = changes(
+        "worker.py", CLEANUP, HELPER + "\ndef read():\n    cases(a)\n    cases(b)\n"
+    )
+    assert "Possible relocation" in warning.suggestion
+    assert {s["symbol"] for s in warning.review_sites if s["kind"] == "validation"} == {"cases"}
+    assert "unverified" in warning.suggestion

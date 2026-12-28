@@ -27,6 +27,27 @@ _SAVED_EXIT = re.compile(
 _LOG_VARIABLE = re.compile(
     r'[ \t]+(?:[12]?>>?|&>>?)[ \t]*"' + VARIABLE_REF.pattern + r'"(?:[ \t]+2>&1)?\Z'
 )
+_GROUP_LOG = re.compile(r"(?:[12]?>>?|&>>?)[ \t]*" + _LOG_PATH + r"(?:[ \t]+2>&1)?")
+
+
+def _group_body(source: str) -> str:
+    """Unwrap one complete group with only optional output logging.
+
+    The body still goes through the strict runner parser. File-guard tokenization
+    accepts more syntax and cannot establish what the shell actually executed.
+    """
+    if not source.startswith(("(", "{")):
+        return source
+    braces = source[0] == "{"
+    body, closing, rest = source[1:].rpartition("}" if braces else ")")
+    if not closing or (rest.strip() and not _GROUP_LOG.fullmatch(rest.strip())):
+        return source
+    if braces:
+        body = body.rstrip(" \t")
+        if not body[:1].isspace() or not body.endswith((";", "\n")):
+            return source
+        body = body[:-1]
+    return body.strip()
 
 
 def runner_operations(command: str, suites=()) -> list[Operation] | None:
@@ -38,7 +59,7 @@ def runner_operations(command: str, suites=()) -> list[Operation] | None:
             source = source[: saved.start()].rstrip()
         # A quoted log path is data. No expansion in a command name, option
         # or test selector is accepted as evidence.
-        source = _LOG_VARIABLE.sub("", source)
+        source = _group_body(_LOG_VARIABLE.sub("", source))
         if not saved and source == command.strip():
             return None
         operations = split_operations(source)
@@ -376,7 +397,25 @@ def shell_reliable(operations: list[Operation], runners: list[str | None]) -> bo
     test_index = None
     for index, op in enumerate(operations):
         words = list(op.words)
-        if op.binary in {"eval", "source", "."}:
+        # An earlier command can return success without ever reaching the
+        # runner. A group preserves that status just like a command list.
+        prefix = unwrap_simple_command(words) or words
+        binary = prefix[0].rsplit("/", 1)[-1]
+        if binary in {
+            "eval",
+            "source",
+            ".",
+            "exit",
+            "return",
+            "exec",
+            "builtin",
+            "break",
+            "continue",
+        }:
+            return False
+        if binary == "set" and any(
+            arg == "noexec" or (arg.startswith("-") and "n" in arg) for arg in prefix[1:]
+        ):
             return False
         if op.binary == "set" and len(words) == 3 and words[2] == "pipefail":
             flag = words[1]

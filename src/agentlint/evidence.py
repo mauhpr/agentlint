@@ -21,6 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from agentlint.receipt_stores import receipt_stores, receipts_dir
 from agentlint.runners import (
     GRADLE_TEST_TASK,
     identify_runner,
@@ -45,12 +46,6 @@ LEVEL_LABELS = {
     "deploy-verified": "verified deployment",
 }
 DEFAULT_MAX_AGE_S = 24 * 3600
-
-
-def receipts_dir() -> Path:
-    return Path(
-        os.environ.get("AGENTLINT_RECEIPTS_DIR", "~/.cache/agentlint/receipts")
-    ).expanduser()
 
 
 def exit_status(tool_response: object) -> int | None:
@@ -237,6 +232,12 @@ def assess_test_run(context) -> TestAssessment | None:
         return TestAssessment(recognized, "failed")
     if status not in {"completed", "passed"}:
         return TestAssessment(recognized, "unknown", f"Host reported {status}")
+    if sum(bool(r) for r in runners) > 1:
+        return TestAssessment(
+            recognized,
+            "unknown",
+            "Multiple test commands share one result. Run each suite separately",
+        )
     if not shell_reliable(operations, runners):
         return TestAssessment(recognized, "unknown", "Shell command can mask the test result")
     # Combined output from another process cannot certify instrumentation.
@@ -394,9 +395,10 @@ def _passed(receipt: dict) -> bool:
 
 def records(extra_dirs: list[str] | None = None) -> Iterator[dict]:
     """Read bounded local history for both strict matching and rejection explanations."""
-    directories = [receipts_dir(), *(Path(d).expanduser() for d in extra_dirs or [])]
-    observations = receipts_dir() / "observations"
-    for directory in [*directories, observations]:
+    directories = receipt_stores(extra_dirs)
+    primary, root = directories[0]
+    observations = root / "observations"
+    for source, directory in [*directories, (primary, observations)]:
         kinds = ("test-observation",) if directory == observations else KINDS
         try:
             files = sorted(directory.glob("*.json"))[-500:]
@@ -414,7 +416,7 @@ def records(extra_dirs: list[str] | None = None) -> Iterator[dict]:
                 created = datetime.fromisoformat(data["created_at"]).timestamp()
             except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
                 continue
-            yield {**data, "_created_ts": created, "_path": str(path)}
+            yield {**data, "_created_ts": created, "_path": str(path), "_source": source}
 
 
 def find_receipts(

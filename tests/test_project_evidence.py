@@ -161,6 +161,26 @@ def test_logged_exact_suite_binds_just_the_declared_command(root, runner):
     assert rows(data)["api"]["verified_run"]["capture"] == "start-and-completion"
 
 
+def test_grouped_tests_need_separate_results_before_clearing_drift(root):
+    edit(root)
+    both = "{ " + API + " && npx playwright test; } > /tmp/test.log 2>&1"
+    hook(root, both, event="PreToolUse")
+    hook(root, both)
+    data = evidence(root)
+    assert data["session_test_runs"]["unknown"] == 1
+    assert data["session_test_runs"]["passed"] == 0
+    assert statuses(data) == {"api": "unverified"}
+    assert "Run each suite separately" in commit_hint(root)
+    one = "(" + API + ") > /tmp/test.log 2>&1"
+    hook(root, one, event="PreToolUse")
+    hook(root, one)
+    data = evidence(root)
+    assert data["session_test_runs"]["passed"] == 1
+    assert statuses(data) == {"api": "verified"}
+    assert rows(data)["api"]["verified_run"]["command"] == API
+    assert "drift-detector" not in commit_hint(root)
+
+
 @pytest.mark.parametrize("suffix", [" < settings", " 2>&3", " --dry-run", " > output || true"])
 def test_only_output_logging_can_preserve_the_configured_suite(root, suffix):
     edit(root)

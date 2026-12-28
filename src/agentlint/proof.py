@@ -16,11 +16,11 @@ from agentlint.session import session_keys
 from agentlint.verification import ProjectChanges
 
 REASONS = {
-    "unobserved": "No matching run observed. Capture history is unknown.",
+    "unobserved": "No matching run observed. Capture history is unknown. Check AGENTLINT_RECEIPTS_DIR.",
     "unknown": "No trustworthy result was reported.",
     "expired": "The last matching result expired.",
     "other_session": "Evidence belongs to a different session.",
-    "other_worktree": "Evidence belongs to another linked worktree.",
+    "other_worktree": "Evidence belongs to another linked worktree. Verify in this worktree.",
     "stale_commit": "The tested commit differs from this revision.",
     "other_revision": "Check out the requested tip before verifying it.",
     "changed_inputs": "Project, required inputs or suite policy changed.",
@@ -136,11 +136,14 @@ class Proof:
             return "other_session"
         return None
 
-    def _suite_reason(self, command: str, projects: list[str]) -> str | None:
+    def _suite(self, command: str, projects: list[str]) -> dict:
+        def result(reason: str | None, source: str | None = None) -> dict:
+            return _row(reason, command=command, projects=projects, receipt_source=source)
+
         if not self.revision:
-            return "unknown_inputs"
+            return result("unknown_inputs")
         if self.revision != self.head:
-            return "other_revision"
+            return result("other_revision")
         digest = command_id(command)
         fallback = None
         for row in self.history:
@@ -157,18 +160,20 @@ class Proof:
                     and not self.rejection(row)
                     and _extended(command, observed)
                 ):
-                    fallback = "filtered"
+                    fallback = result("filtered", row["_source"])
                 continue
             if rejected := self.rejection(row):
-                fallback = fallback or rejected
+                fallback = fallback or result(rejected, row["_source"])
                 continue
+            source = row["_source"]
             if gap or not _passed(row):
-                result = row.get("result")
-                return (
-                    result
-                    if result
+                outcome = row.get("result")
+                return result(
+                    outcome
+                    if outcome
                     in ("skipped", "filtered", "failed", "unsupported_runner", "changed_inputs")
-                    else "unknown"
+                    else "unknown",
+                    source,
                 )
             stamps = row.get("project_snapshots")
             if (
@@ -176,20 +181,20 @@ class Proof:
                 or not isinstance(row.get("projects"), list)
                 or sorted(projects) != sorted(str(p) for p in row["projects"])
             ):
-                return "unscoped"
+                return result("unscoped", source)
             if row.get("capture") != "start-and-completion":
-                return "completion_only"
+                return result("completion_only", source)
             for project in projects:
                 expected = self.changes.fingerprint(project, self.head)
                 if not expected:
-                    return "unknown_inputs"
+                    return result("unknown_inputs", source)
                 if stamps.get(project) != expected or (
                     self.committed and self.changes.files.get(project)
                 ):
-                    return "changed_inputs"
+                    return result("changed_inputs", source)
             required = self.changes.requirement_stamp(command, self.head)
             if required is None:
-                return "unknown_inputs"
+                return result("unknown_inputs", source)
             if required and (
                 row.get("requirement_stamp") != required
                 or (
@@ -200,9 +205,9 @@ class Proof:
                     != required
                 )
             ):
-                return "changed_inputs"
-            return None
-        return fallback or "unobserved"
+                return result("changed_inputs", source)
+            return result(None, source)
+        return fallback or result("unobserved")
 
     def suites(self) -> list[dict]:
         """Each command is independent, including commands for the same project."""
@@ -210,9 +215,7 @@ class Proof:
         for suite in self.settings.get("suites", []):
             command = suite["command"]
             projects = list(dict.fromkeys(x.rstrip("/") for x in suite["projects"]))
-            result.append(
-                _row(self._suite_reason(command, projects), command=command, projects=projects)
-            )
+            result.append(self._suite(command, projects))
         return result
 
     def review(self, name: str) -> dict:

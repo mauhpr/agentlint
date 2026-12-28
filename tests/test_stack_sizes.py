@@ -1,4 +1,4 @@
-"""Only explicit stack boundaries may explain a cumulative Git finding."""
+"""Git parent deltas provide context. Only explicit boundaries define a PR stack."""
 
 import subprocess
 
@@ -109,6 +109,46 @@ def test_multiple_boundaries_track_both_directions_through_renames(tmp_path):
     assert data["review_scope"]["stack"]["shared_files"] == {after: [2, 3]}
 
 
+def test_review_compares_range_to_tip_commit_without_guessing_stack_boundaries(tmp_path):
+    init(tmp_path)
+    path = "feature.swift"
+    commit(tmp_path, {path: lines(215), "older.kt": lines(221)})
+    git(tmp_path, "branch", "parent")
+    commit(tmp_path, {path: lines(218)})
+    tip = revision(tmp_path, "HEAD")
+    git(tmp_path, "branch", "tip")
+    commit(tmp_path, {path: lines(295)})
+    result = scan(tmp_path, "--review-scope", "--diff", "target...tip")
+    scope = result["review_scope"]
+    assert "stack" not in scope
+    assert len(result["violations"]) == 2
+    assert scope["immediate_parent"] == {
+        "status": "complete",
+        "base_sha": revision(tmp_path, "parent"),
+        "tip_sha": tip,
+        "files": {
+            path: {"range": {"added": 218, "removed": 0}, "commit": {"added": 3, "removed": 0}},
+            "older.kt": {
+                "range": {"added": 221, "removed": 0},
+                "commit": {"added": 0, "removed": 0},
+            },
+        },
+    }
+    text = CliRunner().invoke(
+        main, ["ci", "--project-dir", str(tmp_path), "--review-scope", "--diff", "target...tip"]
+    )
+    assert text.exit_code == 0
+    assert "target...tip" in text.output and "first parent" in text.output
+    assert "range +218 -0" in text.output and "commit +3 -0" in text.output
+    assert "commit +0 -0" in text.output
+    assert (
+        compare(tmp_path, "parent")["review_scope"]["immediate_parent"]["files"][path]["commit"][
+            "added"
+        ]
+        == 77
+    )
+
+
 def test_diverged_target_uses_merge_base_and_does_not_run_project_commands_per_slice(tmp_path):
     init(tmp_path)
     base = revision(tmp_path, "HEAD")
@@ -146,6 +186,7 @@ def test_unavailable_size_for_intermediate_binary_does_not_erase_the_warning(tmp
     assert "220 lines added" in data["violations"][0]["message"]
     assert "unavailable" in data["violations"][0]["suggestion"]
     assert data["review_scope"]["stack"]["files"]["Item.swift"] == {"status": "unavailable"}
+    assert data["review_scope"]["immediate_parent"]["files"]["Item.swift"]["commit"] is None
 
 
 @pytest.mark.parametrize(
@@ -272,6 +313,7 @@ def test_missing_slice_stats_preserve_the_aggregate_error(tmp_path, monkeypatch)
 
     monkeypatch.setattr("agentlint.review_scope.changes", unavailable)
     fallback = compare(tmp_path, "first", exit_code=1)
+    assert fallback["review_scope"]["immediate_parent"]["status"] == "unavailable"
     stack = fallback["review_scope"]["stack"]
     assert stack["status"] == "incomplete"
     assert "shared_files" not in stack and "distinct_count" not in stack
