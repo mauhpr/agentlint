@@ -206,6 +206,44 @@ def _positionals(args: list[str], value_options: set[str]):
             yield arg
 
 
+def selection_limit(words: list[str]) -> str | None:
+    """Identify options that list or narrow tests, independently of a suite's exit code."""
+    if any(w.split("=", 1)[0] in _NON_EXECUTION for w in words):
+        return "not_executed"
+    args = _strip_wrappers(words)
+    if not args:
+        return None
+    binary = args[0].rsplit("/", 1)[-1]
+    if binary == "swift" and args[1:3] == ["test", "list"]:
+        return "not_executed"
+    flags = {arg.split("=", 1)[0].split(":", 1)[0] for arg in args[1:]}
+    if flags & {
+        "--tests",
+        "--test-name-pattern",
+        "--test-skip-pattern",
+        "--grep",
+        "--grep-invert",
+        "-only-testing",
+        "-skip-testing",
+        "--deselect",
+        "--last-failed",
+        "--lf",
+        "--testPathPattern",
+        "--testNamePattern",
+        "--shard",
+        "--only-changed",
+    }:
+        return "filtered"
+    if binary in {"swift", "vitest", "cargo"} and flags & {"--filter", "--skip"}:
+        return "filtered"
+    module = args[1:3] == ["-m", "pytest"]
+    if (binary in {"pytest", "py.test"} or module) and any(
+        w.startswith(("-k", "-m")) for w in args[3 if module else 1 :]
+    ):
+        return "filtered"
+    return None
+
+
 def identify_runner(words: list[str], commands: tuple[str, ...] = ()) -> str | None:
     """Identify actual test invocations. No shell text or substring matching."""
     if any(w.split("=", 1)[0] in _NON_EXECUTION for w in words):
@@ -295,3 +333,70 @@ def identify_runner(words: list[str], commands: tuple[str, ...] = ()) -> str | N
         if prefix and words[: len(prefix)] == prefix:
             return "project"
     return None
+
+
+_LEGACY_TEST_RUNNERS = ("pytest", "vitest", "jest", "npm test", "make test")
+
+
+def find_test_command(command: str, commands: tuple[str, ...] = ()) -> str | None:
+    """Return the test-runner part of a command, if one is present.
+
+    Output redirection (`> log 2>&1`) and piping into a logger (`| tee log`)
+    are fine. Display text such as `echo pytest` is not a test run. Commands the
+    parser cannot model are discovery-only when they start with a known runner.
+    """
+    operations = runner_operations(command)
+    if operations is None:
+        return command if command.lstrip().startswith(_LEGACY_TEST_RUNNERS) else None
+    for operation in operations:
+        if operation.kind != "display" and identify_runner(list(operation.words), commands):
+            return operation.text
+    return None
+
+
+def test_result_is_reliable(command: str, commands: tuple[str, ...] = ()) -> bool:
+    """Instrumentation requires a runner report in addition to shell proof."""
+    operations = runner_operations(command) or []
+    runners = [identify_runner(list(op.words), commands) for op in operations]
+    return shell_reliable(operations, runners) and not any(
+        r in {"instrumentation", "connected"} for r in runners
+    )
+
+
+def shell_reliable(operations: list[Operation], runners: list[str | None]) -> bool:
+    """Whether the shell's exit status can stand for the recognized test run.
+
+    Recognizing a runner is weaker than observing its result. Background jobs,
+    failure recovery, and later independent commands can hide failure. Pipelines
+    qualify only after a literal, successful `set -o pipefail &&` in this call.
+    """
+    if sum(bool(r) for r in runners) != 1 or any(op.separator in {"&", "||"} for op in operations):
+        return False
+    pipefail = False
+    test_index = None
+    for index, op in enumerate(operations):
+        words = list(op.words)
+        if op.binary in {"eval", "source", "."}:
+            return False
+        if op.binary == "set" and len(words) == 3 and words[2] == "pipefail":
+            flag = words[1]
+            if flag.startswith("+") and "o" in flag:
+                pipefail = False
+            elif flag.startswith("-") and flag.endswith("o"):
+                pipefail = op.separator == "&&"
+        if runners[index]:
+            test_index = index
+            break
+    assert test_index is not None
+    if test_index and operations[test_index - 1].separator == "|":
+        return False
+    for index in range(test_index, len(operations)):
+        separator = operations[index].separator
+        if separator == "|" and not pipefail:
+            return False
+        if index < len(operations) - 1 and separator not in {"&&", "|"}:
+            return False
+        # A later set could disable pipefail before a later pipeline.
+        if index > test_index and operations[index].binary == "set":
+            return False
+    return True

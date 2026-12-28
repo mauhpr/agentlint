@@ -8,18 +8,32 @@ evidence only and never unblock an ERROR.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import shlex
 import time
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from agentlint.runners import GRADLE_TEST_TASK, identify_runner, runner_operations
-from agentlint.utils.shell import Operation
+from agentlint.runners import (
+    GRADLE_TEST_TASK,
+    identify_runner,
+    runner_operations,
+    selection_limit,
+    shell_reliable,
+)
+from agentlint.runners import (
+    find_test_command as find_test_command,
+)
+from agentlint.runners import (
+    test_result_is_reliable as test_result_is_reliable,
+)
 
 if TYPE_CHECKING:
     from agentlint.verification import ScopedRun
@@ -31,77 +45,12 @@ LEVEL_LABELS = {
     "deploy-verified": "verified deployment",
 }
 DEFAULT_MAX_AGE_S = 24 * 3600
-_LEGACY_TEST_RUNNERS = ("pytest", "vitest", "jest", "npm test", "make test")
 
 
 def receipts_dir() -> Path:
     return Path(
         os.environ.get("AGENTLINT_RECEIPTS_DIR", "~/.cache/agentlint/receipts")
     ).expanduser()
-
-
-def find_test_command(command: str, commands: tuple[str, ...] = ()) -> str | None:
-    """Return the test-runner part of a command, if one is present.
-
-    Output redirection (`> log 2>&1`) and piping into a logger (`| tee log`)
-    are fine. Display text such as `echo pytest` is not a test run. Commands the
-    parser cannot model are discovery-only when they start with a known runner.
-    """
-    operations = runner_operations(command)
-    if operations is None:
-        return command if command.lstrip().startswith(_LEGACY_TEST_RUNNERS) else None
-    for operation in operations:
-        if operation.kind != "display" and identify_runner(list(operation.words), commands):
-            return operation.text
-    return None
-
-
-def test_result_is_reliable(command: str, commands: tuple[str, ...] = ()) -> bool:
-    """Instrumentation requires a runner report in addition to shell proof."""
-    operations = runner_operations(command) or []
-    runners = [identify_runner(list(op.words), commands) for op in operations]
-    return _shell_reliable(operations, runners) and not any(
-        r in {"instrumentation", "connected"} for r in runners
-    )
-
-
-def _shell_reliable(operations: list[Operation], runners: list[str | None]) -> bool:
-    """Whether the shell's exit status can stand for the recognized test run.
-
-    Recognizing a runner is weaker than observing its result. Background jobs,
-    failure recovery, and later independent commands can hide failure. Pipelines
-    qualify only after a literal, successful `set -o pipefail &&` in this call.
-    """
-    if sum(bool(r) for r in runners) != 1 or any(op.separator in {"&", "||"} for op in operations):
-        return False
-    pipefail = False
-    test_index = None
-    for index, op in enumerate(operations):
-        words = list(op.words)
-        if op.binary in {"eval", "source", "."}:
-            return False
-        if op.binary == "set" and len(words) == 3 and words[2] == "pipefail":
-            flag = words[1]
-            if flag.startswith("+") and "o" in flag:
-                pipefail = False
-            elif flag.startswith("-") and flag.endswith("o"):
-                pipefail = op.separator == "&&"
-        if runners[index]:
-            test_index = index
-            break
-    assert test_index is not None
-    if test_index and operations[test_index - 1].separator == "|":
-        return False
-    for index in range(test_index, len(operations)):
-        separator = operations[index].separator
-        if separator == "|" and not pipefail:
-            return False
-        if index < len(operations) - 1 and separator not in {"&&", "|"}:
-            return False
-        # A later set could disable pipefail before a later pipeline.
-        if index > test_index and operations[index].binary == "set":
-            return False
-    return True
 
 
 def exit_status(tool_response: object) -> int | None:
@@ -146,7 +95,9 @@ class TestAssessment:
     reason: str | None = None
 
 
-def _report(command: str, response: dict, runner: str) -> TestAssessment | None:
+def _report(
+    command: str, response: dict, runner: str, *, complete: bool = False
+) -> TestAssessment | None:
     """Only use the result carried by this tool call. Never trust a stale report on disk."""
     output = "\n".join(
         v
@@ -158,6 +109,31 @@ def _report(command: str, response: dict, runner: str) -> TestAssessment | None:
         output,
     ):
         return TestAssessment(command, "failed")
+    if complete:
+        # Match runner summaries rather than individual test names that mention failures.
+        if re.search(
+            r"(?im)^[= ]*(?:\d+ (?:passed|skipped|xfailed), )*[1-9]\d* (?:failed|errors?)\b"
+            r"|^\s*(?:ℹ|#)\s+fail\s+[1-9]|^FAILED \((?:failures|errors)=[1-9]",
+            output,
+        ):
+            return TestAssessment(command, "failed")
+        if re.search(
+            r"(?im)^\s*(?:ℹ|#)\s+tests\s+0\b|^\s*Ran 0 tests?\b|^\s*Test run with 0 tests\b"
+            r"|^[= ]*\d+ tests? collected in \d|^Tests run:\s*0\b",
+            output,
+        ):
+            return TestAssessment(command, "skipped", "Runner reported no tests executed")
+        if re.search(r"(?m)^INSTRUMENTATION_STATUS_CODE: -[34]\s*$", output):
+            return TestAssessment(command, "skipped", "Runner skipped tests")
+        if response.get("truncated") or response.get("output_truncated"):
+            return TestAssessment(command, "unknown", "Incomplete runner output")
+        if re.search(r"(?i)\b[1-9]\d* (?:deselected|filtered out)\b", output):
+            return TestAssessment(command, "unknown", "Runner excluded tests")
+        if re.search(
+            r"(?im)\b[1-9]\d* (?:tests? )?(?:skipped|ignored)\b|^\s*(?:ℹ|#)\s+skipped\s+[1-9]",
+            output,
+        ):
+            return TestAssessment(command, "skipped", "Runner skipped tests")
     if "test_report" in response:
         report = response["test_report"]
         if not isinstance(report, dict):
@@ -170,6 +146,8 @@ def _report(command: str, response: dict, runner: str) -> TestAssessment | None:
             return TestAssessment(command, "failed")
         if unknown:
             return TestAssessment(command, "unknown", "Report contains unknown results")
+        if complete and skipped:
+            return TestAssessment(command, "skipped", "Report contains skipped tests")
         if passed:
             return TestAssessment(command, "passed")
         if skipped:
@@ -190,7 +168,7 @@ def _report(command: str, response: dict, runner: str) -> TestAssessment | None:
         if not int(summary[0]):
             return TestAssessment(command, "skipped", "Instrumentation ran zero tests")
         return TestAssessment(command, "passed")
-    if runner in {"connected", "gradle"}:
+    if runner in {"connected", "gradle"} or complete:
         tasks = re.findall(
             r"(?m)^[ \t]*(?:> Task[ \t]+|(?=:))(\S+)[ \t]+([A-Z-]+)[ \t]*\r?$", output
         )
@@ -259,7 +237,7 @@ def assess_test_run(context) -> TestAssessment | None:
         return TestAssessment(recognized, "failed")
     if status not in {"completed", "passed"}:
         return TestAssessment(recognized, "unknown", f"Host reported {status}")
-    if not _shell_reliable(operations, runners):
+    if not shell_reliable(operations, runners):
         return TestAssessment(recognized, "unknown", "Shell command can mask the test result")
     # Combined output from another process cannot certify instrumentation.
     if runner in {"instrumentation", "connected"} and (
@@ -268,7 +246,19 @@ def assess_test_run(context) -> TestAssessment | None:
         return TestAssessment(
             recognized, "unknown", "Instrumentation output mixed with another command"
         )
-    report = _report(recognized, response, runner)
+    complete = any(s["command"] == recognized for s in suites)
+    report = _report(recognized, response, runner, complete=complete)
+    if complete and (not report or report.result == "passed"):
+        limit = selection_limit(list(operations[runners.index(runner)].words))
+        if not limit and runner in {"pytest", "py.test"} and os.getenv("PYTEST_ADDOPTS"):
+            try:
+                limit = selection_limit(["pytest", *shlex.split(os.environ["PYTEST_ADDOPTS"])])
+            except ValueError:
+                return TestAssessment(recognized, "unknown", "Cannot interpret pytest options")
+        if limit == "not_executed":
+            return TestAssessment(recognized, "skipped", "Runner selected discovery only")
+        if limit:
+            return TestAssessment(recognized, "unknown", "Runner excluded tests")
     if report:
         return report
     if status == "passed":
@@ -320,8 +310,6 @@ def write_receipt(
 ) -> Path:
     if kind not in KINDS:
         raise ValueError(f"unknown receipt kind '{kind}'")
-    directory = receipts_dir()
-    directory.mkdir(parents=True, exist_ok=True)
     from agentlint.session import _session_key
 
     receipt = {
@@ -345,10 +333,43 @@ def write_receipt(
             project_snapshots=scoped_run.snapshots,
             scope_reason=scoped_run.reason,
             capture=scoped_run.capture,
+            requirement_stamp=scoped_run.requirement_stamp,
         )
+    return _save(receipts_dir(), receipt)
+
+
+def command_id(command: str) -> str:
+    return hashlib.sha256(command.encode()).hexdigest()
+
+
+def observe_gap(
+    repo: str, command: str, result: str, agent_id: str | None, revision: str | None
+) -> None:
+    """Store only a digest and a fixed verdict. A gap is never a passing receipt."""
+    from agentlint.session import _session_key
+
+    _save(
+        receipts_dir() / "observations",
+        dict(
+            v=1,
+            kind="test-observation",
+            repo=str(Path(repo).resolve()),
+            command_id=command_id(command),
+            result=result,
+            session_id=_session_key(),
+            agent_id=agent_id,
+            git_sha=revision,
+            created_at=datetime.now(UTC).isoformat(),
+        ),
+    )
+
+
+def _save(directory: Path, receipt: dict) -> Path:
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     target = directory / f"{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}.json"
     tmp = target.with_suffix(".tmp")
-    tmp.write_text(json.dumps(receipt, sort_keys=True))
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
+        json.dump(receipt, stream, sort_keys=True)
     os.replace(tmp, target)
     return target
 
@@ -371,6 +392,31 @@ def _passed(receipt: dict) -> bool:
     return type(status) is int and status == 0 and receipt.get("result", "passed") == "passed"
 
 
+def records(extra_dirs: list[str] | None = None) -> Iterator[dict]:
+    """Read bounded local history for both strict matching and rejection explanations."""
+    directories = [receipts_dir(), *(Path(d).expanduser() for d in extra_dirs or [])]
+    observations = receipts_dir() / "observations"
+    for directory in [*directories, observations]:
+        kinds = ("test-observation",) if directory == observations else KINDS
+        try:
+            files = sorted(directory.glob("*.json"))[-500:]
+        except OSError:
+            continue
+        for path in files:
+            try:
+                if path.is_symlink() or not path.is_file() or path.stat().st_size > 1_000_000:
+                    continue
+                data = json.loads(path.read_text())
+                if not isinstance(data, dict) or type(data.get("v")) is not int or data["v"] != 1:
+                    continue
+                if data.get("kind") not in kinds:
+                    continue
+                created = datetime.fromisoformat(data["created_at"]).timestamp()
+            except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
+                continue
+            yield {**data, "_created_ts": created, "_path": str(path)}
+
+
 def find_receipts(
     repo: str,
     *,
@@ -388,34 +434,39 @@ def find_receipts(
     repo_path = str(Path(repo).resolve())
     head = git_head(repo)
     found: list[dict] = []
-    for directory in [receipts_dir(), *(Path(d).expanduser() for d in extra_dirs or [])]:
-        try:
-            files = sorted(directory.glob("*.json"))[-500:]
-        except OSError:
+    invalidated: dict[str, float] = {}
+    for data in records(extra_dirs):
+        created = data["_created_ts"]
+        if (
+            data.get("repo") != repo_path
+            or created < oldest
+            or created > now
+            or (since is not None and created < since)
+            or (data.get("git_sha") and head and data["git_sha"] != head)
+            or (session_id is not None and data.get("session_id") != session_id)
+            or (session_id is not None and data.get("agent_id") != agent_id)
+        ):
             continue
-        for path in files:
-            try:
-                data = json.loads(path.read_text())
-                created = datetime.fromisoformat(data["created_at"]).timestamp()
-            except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
-                continue
-            if (
-                not isinstance(data, dict)
-                or data.get("v") != 1
-                or data.get("kind") not in KINDS
-                or (kind and data["kind"] != kind)
-                or data.get("repo") != repo_path
-                or (session_id is not None and data.get("session_id") != session_id)
-                or (session_id is not None and data.get("agent_id") != agent_id)
-                or (kind == "test-run" and not _passed(data))
-                or created < oldest
-                or created > now
-                or (since is not None and created < since)
-                or (data.get("git_sha") and head and data["git_sha"] != head)
-                or (isinstance(data.get("exit_code"), int) and data["exit_code"] != 0)
-            ):
-                continue
-            found.append({**data, "_created_ts": created, "_path": str(path)})
+        if data["kind"] == "test-observation" or (data["kind"] == "test-run" and not _passed(data)):
+            key = (
+                data.get("command_id")
+                if data["kind"] == "test-observation"
+                else command_id(str(data.get("command", "")))
+            )
+            if isinstance(key, str) and data.get("git_sha") == head:
+                invalidated[key] = max(invalidated.get(key, 0), created)
+            continue
+        if (kind and data["kind"] != kind) or (
+            isinstance(data.get("exit_code"), int) and data["exit_code"] != 0
+        ):
+            continue
+        found.append(data)
+    found = [
+        r
+        for r in found
+        if r["kind"] != "test-run"
+        or r["_created_ts"] > invalidated.get(command_id(str(r.get("command", ""))), float("-inf"))
+    ]
     return sorted(found, key=lambda r: r["_created_ts"], reverse=True)
 
 

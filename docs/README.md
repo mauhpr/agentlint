@@ -157,6 +157,7 @@ AgentLint includes 77 built-in rules in 8 packs. Some checks happen after edits 
 - [Rules](rules.md) — what triggers each check and how to respond
 - [Configuration](configuration.md) — packs, severity, paths, and exceptions
 - [Approvals and evidence](approvals-and-evidence.md) — human decisions and verification receipts
+- [Change impact](impact.md) — required checks, CI forecasts and local PR trials
 - [Diagnostics](diagnostics.md) — check observation and investigate a finding
 - [CI](ci.md) — check file changes on pull requests
 - [MCP server](mcp.md) — check content, patches, and events on demand

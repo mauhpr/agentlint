@@ -58,7 +58,7 @@ rules:
         scope: project
         on: ["Write", "Edit"]
         glob: "src/**/*.py"
-        command: "uv run pytest tests/test_cli.py tests/test_agentchute_client.py -q"
+        command: "uv run --isolated --locked --extra dev pytest tests/test_cli.py tests/test_agentchute_client.py -q"
         timeout: 60
         severity: warning
   no-bash-file-write:

@@ -35,12 +35,16 @@ _IGNORE_BASENAMES = {"__init__.py", *("index" + ext for ext in JS_TS_EXTENSIONS)
 def _python_import_names(tree: ast.AST) -> list[str]:
     """Extract bound names, including aliases and multiline imports."""
     names: list[str] = []
+    module_scope = set(tree.body) if isinstance(tree, ast.Module) else set()
     for node in ast.walk(tree):
         if not isinstance(node, (ast.Import, ast.ImportFrom)):
             continue
         if isinstance(node, ast.ImportFrom) and node.module == "__future__":
             continue
         for alias in node.names:
+            # An explicit same-name alias at module level declares a public re-export.
+            if alias.asname == alias.name and node in module_scope:
+                continue
             if alias.name != "*":
                 names.append(alias.asname or alias.name.split(".")[0])
     return names

@@ -85,6 +85,11 @@ and lists any `next_commands`. A checkout pass cannot verify a different
 staged version. A range needs evidence for its committed tip at the current HEAD.
 Missing test evidence has no effect on CI status or `--require-complete`.
 
+Save the JSON from a committed `--review-scope` scan for
+[`impact --ci-report`](impact.md#assemble-a-review-note). Include the same
+target and tip. The advisory note can also read selector decisions and
+completed jobs without starting a build.
+
 ### Review a stacked pull request
 
 Use `--review-scope --diff TARGET...HEAD` with the immediate target of the pull

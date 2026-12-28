@@ -24,6 +24,7 @@ import click
 import yaml
 
 from agentlint import __version__
+from agentlint import trial as review_trial
 from agentlint.adapters import get_adapter
 from agentlint.adapters._utils import resolve_command
 from agentlint.adapters.claude import ClaudeAdapter
@@ -702,18 +703,20 @@ def _record_test_evidence(context) -> None:
     ):
         return
     try:
-        from agentlint.evidence import assess_test, exit_status, write_receipt
+        from agentlint.evidence import assess_test, exit_status, observe_gap, write_receipt
         from agentlint.session import operation_workspace
 
         run = context.scoped_run
         assessment = (
             (run.assessment.command, run.assessment.result) if run else assess_test(context)
         )
-        if not assessment or assessment[1] != "passed":
+        if not assessment:
             return
-        command, _ = assessment
+        command, result = assessment
         repo = operation_workspace(context, command)
-        if repo:
+        if repo and result != "passed" and run and run.projects:
+            observe_gap(repo, command, run.gap, context.agent_id, run.revision)
+        elif repo and result == "passed":
             write_receipt(
                 "test-run",
                 command=command,
@@ -1230,16 +1233,109 @@ def _print_provenance(metadata: dict) -> None:
     )
 
 
+@main.command("impact")
+@click.option("--project-dir", default=None, help="Repository root.")
+@click.option("--diff", help="Committed PR comparison BASE...TIP. Defaults to local edits.")
+@click.option("--staged", is_flag=True, help="Use only the Git index.")
+@click.option("--stack-parent", multiple=True, help="Intermediate commit, oldest first.")
+@click.option("--forecast", type=click.File("r"), help="Repository selector JSON or - for stdin.")
+@click.option("--ci-report", type=click.File("r"), help="AgentLint ci --review-scope JSON.")
+@click.option(
+    "--jobs", type=click.File("r"), help="Completed workflow jobs JSON including all attempts."
+)
+@click.option("--draft", is_flag=True, help="Compare the imported jobs with the draft selection.")
+@click.option(
+    "--diagnosed",
+    type=click.IntRange(1),
+    multiple=True,
+    help="Timed-out job ID investigated before retrying.",
+)
+@click.option("--session-id", help="Restrict proof and agent attribution to this session.")
+@click.option("--worktrees", is_flag=True, help="Look for overlapping edits in linked worktrees.")
+@click.option("--json", "as_json", is_flag=True)
+def impact_command(
+    project_dir,
+    diff,
+    staged,
+    stack_parent,
+    forecast,
+    ci_report,
+    jobs,
+    draft,
+    diagnosed,
+    session_id,
+    worktrees,
+    as_json,
+):
+    """Preview changed components, remaining proof and expected CI without starting jobs."""
+    from agentlint.impact import attach_reports, impact, render
+
+    root = os.path.realpath(_resolve_project_dir(project_dir))
+    try:
+        config = load_config(root, strict=True)
+
+        def document(stream, name):
+            if stream is None:
+                return None
+            value = json.load(stream)
+            if not isinstance(value, (dict, list)):
+                raise ValueError(f"Invalid {name} JSON.")
+            return value
+
+        report = impact(
+            root,
+            config,
+            diff=diff,
+            staged=staged,
+            parents=stack_parent,
+            session=session_id,
+            worktrees=worktrees,
+            forecast=document(forecast, "forecast"),
+        )
+        attach_reports(
+            report,
+            document(ci_report, "CI report"),
+            document(jobs, "jobs"),
+            draft=draft,
+            diagnosed=diagnosed,
+        )
+    except subprocess.SubprocessError as exc:
+        raise click.ClickException(
+            "Cannot read Git comparison. Check the base and tip. No jobs started."
+        ) from exc
+    except (ValueError, OSError, RecursionError, yaml.YAMLError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    if as_json:
+        click.echo(json.dumps({**_provenance(config), **report}, indent=2))
+    else:
+        _print_provenance(_provenance(config))
+        click.echo(render(report))
+
+
 @main.command()
 @click.option("--project-dir", default=None, help="Repository to show evidence for")
 @click.option("--json", "as_json", is_flag=True, help="Emit JSON")
 @click.option("--session-id", default=None, help="Include test outcomes from this session")
-def evidence(project_dir: str | None, as_json: bool, session_id: str | None):
+@click.option(
+    "--command", "proposed", help="With --explain, inspect a test command without running it."
+)
+@click.option(
+    "--explain", is_flag=True, help="Explain each exact suite, including on a clean commit."
+)
+def evidence(
+    project_dir: str | None,
+    as_json: bool,
+    session_id: str | None,
+    explain: bool,
+    proposed: str | None,
+):
     """Show verification evidence (test runs, reviews, verified deploys) for this repo."""
     from agentlint.evidence import LEVEL_LABELS, describe, find_receipts, git_head
     from agentlint.session import drift_diagnostics, session_keys
     from agentlint.verification import ProjectChanges
 
+    if proposed is not None and not explain:
+        raise click.UsageError("--command requires --explain.")
     project_dir = os.path.realpath(_resolve_project_dir(project_dir))
     try:
         config = load_config(project_dir, strict=True)
@@ -1252,6 +1348,8 @@ def evidence(project_dir: str | None, as_json: bool, session_id: str | None):
     )
     groups = drift_diagnostics(project_dir, session_id, None)
     metadata = _provenance(config)
+    if explain:
+        metadata["suites"] = []
     if config.projects or config.evidence.get("suites"):
         keys = session_keys(session_id)
         selected = [row for row in receipts if not session_id or row.get("session_id") in keys]
@@ -1260,6 +1358,10 @@ def evidence(project_dir: str | None, as_json: bool, session_id: str | None):
         try:
             projects.checkout()
             metadata["project_verification"] = projects.report(config, selected)
+            if explain:
+                from agentlint.proof import Proof
+
+                metadata["suites"] = Proof(projects, git_head(project_dir), session_id).suites()
         except (ValueError, OSError, subprocess.SubprocessError):
             metadata["project_verification_error"] = "Cannot read changes in this worktree."
         metadata["session_project_tests"] = [
@@ -1267,6 +1369,10 @@ def evidence(project_dir: str | None, as_json: bool, session_id: str | None):
             for group in groups
             for run in {v["timestamp"]: v for v in group["project_tests"].values()}.values()
         ]
+    if proposed is not None:
+        from agentlint.proof import explain_command
+
+        metadata["command_scope"] = explain_command(proposed, config.evidence, metadata["suites"])
     totals = {
         k: sum(row["test_results"][k] for row in groups)
         for k in ("passed", "failed", "skipped", "unknown")
@@ -1301,9 +1407,129 @@ def evidence(project_dir: str | None, as_json: bool, session_id: str | None):
     click.echo("  Session test runs " + ", ".join(f"{v} {k}" for k, v in totals.items()))
     _print_test_reasons(reasons)
     _print_project_verification(metadata)
+    if "command_scope" in metadata:
+        click.echo("  Command · " + metadata["command_scope"]["explanation"])
+    if explain:
+        if not metadata["suites"] and not metadata.get("project_verification_error"):
+            click.echo(
+                "No exact suites configured. Capture history is unknown. Define evidence.suites."
+            )
+        for suite in metadata["suites"]:
+            click.echo(f"  {suite['status']} · {suite['command']} · {suite['explanation']}")
     for kind, label in LEVEL_LABELS.items():
         latest = next((r for r in receipts if r["kind"] == kind), None)
         click.echo(f"  {label:<20} {describe(latest) if latest else 'none'}")
+
+
+@main.command()
+@click.option("--project-dir", default=None, help="Run at this trusted repository root.")
+@click.argument("command", nargs=-1, required=True, type=click.UNPROCESSED)
+def verify(project_dir: str | None, command: tuple[str, ...]):
+    """Run one explicitly supplied suite without a shell and record its outcome."""
+    from agentlint.verification import execute_suite
+
+    # A host may keep pointing to the original repository after a worktree switch.
+    # Never use an inherited project path to choose where to launch user code.
+    root = os.path.realpath(project_dir or os.getcwd())
+    try:
+        config = load_config(root, strict=True)
+        suite = next(
+            (
+                s
+                for s in config.evidence.get("suites", [])
+                if tuple(shlex.split(s["command"])) == command
+            ),
+            None,
+        )
+        if not suite:
+            raise click.UsageError("Supply the exact configured evidence.suites command after --.")
+        code, reason = execute_suite(root, config.hook_rules, suite["command"], command)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        raise click.ClickException(f"Cannot verify this suite: {exc}") from exc
+    click.echo(reason, err=True)
+    if code:
+        raise click.exceptions.Exit(code)
+
+
+@main.group()
+def trial():
+    """Keep a private PR scorecard in the local cache."""
+
+
+@contextlib.contextmanager
+def _trial_errors():
+    try:
+        yield
+    except subprocess.SubprocessError as exc:
+        raise click.ClickException("Cannot resolve that repository or Git revision.") from exc
+    except (OSError, ValueError, RecursionError, sqlite3.Error, OverflowError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+@trial.command("record")
+@click.option("--project-dir")
+@click.option("--pr", required=True, type=click.IntRange(1))
+@click.option(
+    "--impact", "saved", required=True, type=click.File("r"), help="Saved pre-push impact JSON."
+)
+@click.option("--jobs", type=click.File("r"), help="Complete workflow jobs export for this tip.")
+@click.option("--draft", is_flag=True, help="Score the draft forecast.")
+@click.option(
+    "--diagnosed",
+    type=click.IntRange(1),
+    multiple=True,
+    help="Timeout job ID investigated before retrying.",
+)
+@click.option("--review-minutes", required=True, type=click.IntRange(0))
+@click.option(
+    "--investigation-minutes",
+    required=True,
+    type=click.IntRange(0),
+    help="Minutes spent on incorrect findings.",
+)
+@click.option("--incorrect-blocks", required=True, type=click.IntRange(0))
+@click.option(
+    "--missed-critical",
+    default=0,
+    type=click.IntRange(0),
+    help="Sensitive scenarios missing from the policy.",
+)
+@click.option(
+    "--avoided-rerun", is_flag=True, help="Reviewer confirms an unnecessary rerun was avoided."
+)
+def trial_record(project_dir, saved, jobs, **values):
+    """Record a reviewed PR revision once, including zero counts."""
+    root = _resolve_project_dir(project_dir)
+    with _trial_errors():
+        history = json.load(jobs) if jobs else None
+        if jobs and history is None:
+            raise ValueError("Expected a completed workflow jobs export.")
+        note = review_trial.make_note(root, json.load(saved), history, **values)
+        review_trial.record(root, note)
+    click.echo(f"Recorded PR #{note['pr']} · {note['tip'][:10]} · prediction {note['prediction']}")
+
+
+@trial.command("label")
+@click.option("--project-dir")
+@click.option("--pr", required=True, type=click.IntRange(1))
+@click.option("--finding", required=True, help="ID from impact or trial report.")
+@click.option("--resolved-by", help="Full Git commit ID of the resolution.")
+@click.argument("outcome", type=click.Choice(review_trial.OUTCOMES))
+def trial_label(project_dir, pr, finding, resolved_by, outcome):
+    """Classify one finding. Only confirmed corrections require a resolution."""
+    with _trial_errors():
+        review_trial.label(_resolve_project_dir(project_dir), pr, finding, outcome, resolved_by)
+    click.echo(f"PR #{pr} · {finding} · {outcome}")
+
+
+@trial.command("report")
+@click.option("--project-dir")
+@click.option("--json", "as_json", is_flag=True)
+def trial_report(project_dir, as_json):
+    """Review individual outcomes and compare the first five PRs with the next five."""
+    with _trial_errors():
+        score = review_trial.report(_resolve_project_dir(project_dir))
+    click.echo(json.dumps(score, indent=2) if as_json else review_trial.render(score))
 
 
 def _is_interactive() -> bool:

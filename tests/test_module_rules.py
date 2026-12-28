@@ -246,3 +246,14 @@ def test_source_checks_use_the_same_module_families(tmp_path, ext):
     ctx.config.clear()
     drift.evaluate(ctx)
     assert ctx.session_state["edited_files"] == [str(path)]
+
+
+def test_python_explicit_reexports_only_apply_at_module_scope():
+    code = (
+        "from .parser import Parser as Parser, Unused as renamed\n"
+        "import math as math\n"
+        "def f():\n"
+        "    from lib import Internal as Internal\n"
+        "    return 2\n"
+    )
+    assert _find_unused("public.py", code) == ["renamed", "Internal"]

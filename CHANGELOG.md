@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v2.17.0 (2026-12-28) — Change impact and verification evidence
+
+- Use `agentlint impact` to preview local edits, the index or a committed pull request. Declare path-specific suites and named human reviews in `evidence.requirements`. The report identifies missing proof and suggests a local check when the checkout matches.
+- Use `agentlint verify -- COMMAND` to run one explicit, configured suite in a trusted checkout. `agentlint evidence --explain` explains mismatched revisions, linked worktrees, changed inputs, skipped tests and missing observations. Incomplete results stay unverified.
+- Import selector JSON, completed job attempts and a scoped CI report without starting jobs. Review shared files across stack boundaries or opt into linked-worktree overlap checks. See retry history and runner time separately from billing.
+- Keep a local PR trial with human labels and resolution commits. Compare like job selections and leave unreviewed findings unresolved. No new service, workflow or enforcement setting is required.
+- The quality pack recognizes explicit same-name imports at Python module scope as re-exports. It still checks local imports and renamed aliases.
+
 ## v2.16.4 (2026-12-28) — Empty protection blocks and native handler checks
 
 - The quality pack warns when a Python `None` guard, exception handler or cleanup block loses its last action. It also detects newly empty JavaScript and TypeScript `catch` and `finally` bodies. Review sites identify the previous action and the remaining clause.
