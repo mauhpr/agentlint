@@ -42,6 +42,15 @@ _WRITE_METHODS = {
 }
 _OPAQUE_CALLS = {"eval", "exec", "compile", "getattr", "__import__", "globals", "locals", "vars"}
 _OPAQUE_ACCESS = {"__builtins__", "__dict__"}
+_ARCHIVE_READ_MODES = {
+    "gzip.open": {"r", "rb", "rt", "br", "tr"},
+    "tarfile.open": {"r"}
+    | {
+        "r" + separator + codec
+        for separator in (":", "|")
+        for codec in ("", "*", "gz", "bz2", "xz", "zst")
+    },
+}
 _QUALIFIED_UNSAFE_CALLS = {
     "os.remove",
     "os.makedirs",
@@ -111,6 +120,24 @@ def _python_finding(command: str) -> _PythonFinding | None:
     return _python_source_finding(source, fallback=fallback)
 
 
+def _archive_read(call: ast.Call, name: str) -> bool:
+    """Admit only the literal (filename, mode) subset of the archive APIs."""
+    filename = "filename" if name == "gzip.open" else "name"
+    params = (filename, "mode")
+    if len(call.args) > len(params):
+        return False
+    bound = dict(zip(params, call.args, strict=False))
+    for kw in call.keywords:
+        if kw.arg not in params or kw.arg in bound:
+            return False
+        bound[kw.arg] = kw.value
+    if filename not in bound or not all(
+        isinstance(arg, ast.Constant) and isinstance(arg.value, str) for arg in bound.values()
+    ):
+        return False
+    return "mode" not in bound or bound["mode"].value in _ARCHIVE_READ_MODES[name]
+
+
 def _python_source_finding(source: str, *, fallback: bool = True) -> _PythonFinding | None:
     """Inspect Python source only; never execute it or resolve imports."""
     try:
@@ -120,6 +147,20 @@ def _python_source_finding(source: str, *, fallback: bool = True) -> _PythonFind
 
     aliases: dict[str, str] = {}
     import_bindings: dict[str, int] = {}
+    archive_imports = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                if alias.name in {"gzip", "tarfile"}:
+                    archive_imports[alias.asname or alias.name] = stmt
+        elif (
+            isinstance(stmt, ast.ImportFrom)
+            and not stmt.level
+            and stmt.module in {"gzip", "tarfile"}
+        ):
+            for alias in stmt.names:
+                if alias.name == "open":
+                    archive_imports[alias.asname or alias.name] = stmt
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for name in node.names:
@@ -157,6 +198,35 @@ def _python_source_finding(source: str, *, fallback: bool = True) -> _PythonFind
         for node in ast.walk(tree)
         if isinstance(node, ast.ExceptHandler | ast.MatchAs | ast.MatchStar) and node.name
     )
+    archive_hazard = archive_imports and (
+        "*" in import_bindings
+        or any(
+            isinstance(node, ast.Call)
+            and name_of(node.func) in {"setattr", "delattr"}
+            or isinstance(node, ast.Attribute)
+            and isinstance(node.ctx, ast.Store | ast.Del)
+            and name_of(node) in _ARCHIVE_READ_MODES
+            for node in ast.walk(tree)
+        )
+    )
+    uses_tarfile = any(name in {"tarfile", "tarfile.open"} for name in aliases.values())
+
+    def opens_tarfile(expr: ast.AST) -> bool:
+        return isinstance(expr, ast.Call) and name_of(expr.func) == "tarfile.open"
+
+    # A set used to collect member names can also have an add() method.
+    tar_handles = set()
+    if uses_tarfile:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and opens_tarfile(node.value):
+                tar_handles.update(t.id for t in node.targets if isinstance(t, ast.Name))
+            elif (
+                isinstance(node, ast.withitem)
+                and opens_tarfile(node.context_expr)
+                and isinstance(node.optional_vars, ast.Name)
+            ):
+                tar_handles.add(node.optional_vars.id)
+
     safe_subprocess = set()
     subprocess_hazard = None
     for call in ast.walk(tree):
@@ -261,6 +331,12 @@ def _python_source_finding(source: str, *, fallback: bool = True) -> _PythonFind
         # An opener or dynamic execution function passed/assigned elsewhere cannot
         # have its eventual arguments checked (save = open; save(path, 'w')).
         if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
+            if (
+                isinstance(node, ast.Name)
+                and node.id in archive_imports
+                and import_bindings[node.id] > 1
+            ):
+                return finding(node)
             leaf = (
                 node.attr
                 if isinstance(node, ast.Attribute)
@@ -290,6 +366,21 @@ def _python_source_finding(source: str, *, fallback: bool = True) -> _PythonFind
             and node.slice.value in ("open", *_OPAQUE_CALLS)
         ):
             return finding(node)
+        # Extraction writes to disk even when the archive itself was opened for reading.
+        if (
+            uses_tarfile
+            and isinstance(node, ast.Attribute)
+            and (
+                node.attr in {"extract", "extractall", "addfile"}
+                or node.attr == "add"
+                and (
+                    opens_tarfile(node.value)
+                    or isinstance(node.value, ast.Name)
+                    and node.value.id in tar_handles
+                )
+            )
+        ):
+            return finding(node)
         # Include method references: save = path.write_text; save(...) writes too.
         if isinstance(node, ast.Attribute) and node.attr in _WRITE_METHODS:
             if string_replace(node):
@@ -307,16 +398,34 @@ def _python_source_finding(source: str, *, fallback: bool = True) -> _PythonFind
             return finding(node)
         if leaf != "open":
             continue
+        if name in _ARCHIVE_READ_MODES:
+            root = node.func.value if isinstance(node.func, ast.Attribute) else node.func
+            if (
+                not isinstance(root, ast.Name)
+                or root.id in rebound
+                or import_bindings.get(root.id) != 1
+                or not (binding := archive_imports.get(root.id))
+                or (binding.lineno, binding.col_offset) >= (node.lineno, node.col_offset)
+                or archive_hazard
+                or not _archive_read(node, name)
+            ):
+                return finding(node)
+            continue
         # builtins/io open take (file, mode); pathlib/handle.open take (mode).
         # os.open uses integer flags, so cannot qualify as a proven read here.
         mode_index = 1 if name in {"open", "builtins.open", "io.open", "os.open"} else 0
-        if name == "os.open":
+        if name == "os.open" or (
+            mode_index == 0
+            and any(kw.arg in {"file", "filename", "name", "fileobj"} for kw in node.keywords)
+        ):
             return finding(node)
         if any(isinstance(arg, ast.Starred) for arg in node.args) or any(
             keyword.arg is None for keyword in node.keywords
         ):
             return finding(node)
         mode = next((kw.value for kw in node.keywords if kw.arg == "mode"), None)
+        if mode is not None and len(node.args) > mode_index:
+            return finding(node)
         if mode is None and len(node.args) > mode_index:
             mode = node.args[mode_index]
         if mode is not None and not (

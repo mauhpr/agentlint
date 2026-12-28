@@ -59,7 +59,7 @@ from agentlint.packs import (
     load_project_rules,
     load_rules,
 )
-from agentlint.packs.file_patterns import JS_TS_EXTENSIONS
+from agentlint.packs.file_patterns import JS_TS_EXTENSIONS, NATIVE_HANDLERS
 from agentlint.reporter import Reporter
 from agentlint.session import cleanup_session, load_session, save_session
 from agentlint.utils.git import get_changed_files
@@ -667,8 +667,10 @@ def _evaluate_tool_context(context, config, rules):
 
         result.analysis_diagnostics = python_guidance(result.analysis_diagnostics, project_dir)
     for issue in result.analysis_diagnostics:
-        is_module = issue.file_path.endswith(JS_TS_EXTENSIONS)
-        language = "JavaScript/TypeScript" if is_module else f"Python {python_version()}"
+        module_language = NATIVE_HANDLERS.get(Path(issue.file_path).suffix)
+        if issue.file_path.endswith(JS_TS_EXTENSIONS):
+            module_language = "JavaScript/TypeScript"
+        language = module_language or f"Python {python_version()}"
         result.violations.append(
             Violation(
                 rule_id="analysis-incomplete",
@@ -683,7 +685,7 @@ def _evaluate_tool_context(context, config, rules):
                     issue.python_project.describe()
                     if issue.python_project
                     else "Check the module syntax and file suffix."
-                    if is_module
+                    if module_language
                     else "Check the source syntax and run AgentLint with the project's Python version."
                 ),
             )
@@ -1416,7 +1418,9 @@ def approve_revoke(grant_id):
     metavar="REF",
     help="Include review scope and compare explicit intermediate PR tips, in base-to-tip order.",
 )
-@click.option("--rule-coverage", is_flag=True, help="Show completed quality checks by file suffix")
+@click.option(
+    "--rule-coverage", is_flag=True, help="Show completed and skipped quality checks by file suffix"
+)
 @click.option(
     "--review-scope",
     is_flag=True,
@@ -1704,7 +1708,7 @@ def ci(
             )
         )
     else:
-        if not counts["files_changed"]:
+        if not counts["files_changed"] and not stack_parent:
             click.echo("No changed files found.")
             return
         click.echo(
@@ -1716,11 +1720,15 @@ def ci(
         if rule_coverage:
             click.echo("Quality checks by suffix (completed / evaluated files)")
             for suffix, row in metadata["rule_coverage"].items():
-                detail = ", ".join(
-                    f"{name} {count}/{row['files_evaluated']}"
-                    for name, count in row["checks"].items()
-                )
-                click.echo(f"  {suffix!r} · {detail}")
+                details = []
+                for name, count in row["checks"].items():
+                    skipped = ", ".join(
+                        f"{total} {reason.replace('_', ' ')}"
+                        for reason, total in sorted(row["skipped"].get(name, {}).items())
+                    )
+                    label = f"{name} {count}/{row['files_evaluated']}"
+                    details.append(f"{label} ({skipped})" if skipped else label)
+                click.echo(f"  {suffix!r} · {', '.join(details)}")
         if review:
             summary = metadata["review_scope"]
             click.echo(f"Review scope · {review.base}...{review.tip} · files by component")
@@ -1739,6 +1747,27 @@ def ci(
                     files = group["files"]
                     click.echo(f"    {name} · {group['evidence']} · {files[0]!r}, {files[-1]!r}")
             click.echo("  Use --format json for groups, supporting paths and ungrouped_files.")
+            if stack := summary.get("stack"):
+                click.echo(f"Stack review · {len(stack['ranges'])} supplied ranges in order")
+                for index, row in enumerate(stack["ranges"], start=1):
+                    label = f"  {index}. {row['base_sha'][:8]}..{row['tip_sha'][:8]}"
+                    if row["status"] == "unavailable":
+                        click.echo(f"{label} · range data unavailable")
+                        continue
+                    sample = ", ".join(repr(name) for name in row["files"][:3])
+                    click.echo(
+                        f"{label} · {row['file_count']} paths (+{row['added']} -{row['removed']})"
+                        + (f" · {sample}" if sample else "")
+                        + (" …" if row["file_count"] > 3 else "")
+                    )
+                if stack["status"] == "complete":
+                    shared = stack["shared_files"]
+                    click.echo(
+                        f"  {stack['distinct_count']} distinct paths, {len(shared)} paths in multiple ranges"
+                    )
+                    for name, ids in list(shared.items())[:3]:
+                        click.echo(f"    {name!r} · ranges {', '.join(map(str, ids))}")
+                click.echo("  Use --format json for every path and rename in each range.")
         if scan.external_checks:
             click.echo("External checks (working directory is the checkout)")
             for check in scan.external_checks:
@@ -1753,7 +1782,9 @@ def ci(
             click.echo(f"Incomplete analysis in {counts['files_incomplete']} file(s)")
             for issue in diagnostics:
                 click.echo(f"  {issue.describe()}")
-            for hint in dict.fromkeys(d.python_project for d in diagnostics):
+            for hint in dict.fromkeys(
+                d.python_project for d in diagnostics if d.file_path.endswith(".py")
+            ):
                 if hint:
                     click.echo("  " + hint.describe())
                 else:

@@ -113,7 +113,11 @@ class NoDeadImports(Rule):
 
         file_path = context.file_path or ""
         content = context.file_content
-        if not file_path or not content:
+        if not file_path or not file_path.endswith((".py", *JS_TS_EXTENSIONS)):
+            context.analysis.skipped_rules[self.id] = "unsupported"
+            return []
+        if not content:
+            context.analysis.skipped_rules[self.id] = "empty_input"
             return []
 
         rule_config = context.config.get(self.id, {})
@@ -122,7 +126,8 @@ class NoDeadImports(Rule):
 
         # Check if this file should be ignored
         basename = os.path.basename(file_path)
-        if basename in ignore_files or not file_path.endswith((".py", *JS_TS_EXTENSIONS)):
+        if basename in ignore_files:
+            context.analysis.skipped_rules[self.id] = "exempt"
             return []
 
         unused = _find_unused(file_path, content, context.analysis)

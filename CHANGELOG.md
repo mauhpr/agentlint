@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v2.16.4 (2026-12-28) — Empty protection blocks and native handler checks
+
+- The quality pack warns when a Python `None` guard, exception handler or cleanup block loses its last action. It also detects newly empty JavaScript and TypeScript `catch` and `finally` bodies. Review sites identify the previous action and the remaining clause.
+- Handler checks now support Kotlin `catch` and `finally` and Swift `catch` and `defer` through two Tree-sitter grammars included with the engine. Uncertain moves still warn. Reviewers can follow candidate locations for a Python rename, direct helper extraction or unique native clause move.
+- The security pack recognizes literal `gzip.open` and `tarfile.open` reads in the Codex and Claude adapters. Positional and keyword modes agree. Ambiguous bindings, writes, tar extraction and shell redirects still prompt review.
+- `ci --rule-coverage` explains each gap in the four reported checks. `--stack-parent` adds per-range paths, line totals, renames and overlaps. The supplied boundaries leave inferred groups, aggregate warnings and external check counts unchanged.
+
 ## v2.16.3 (2026-12-26) — Shell comparisons and Python file checks
 
 - A literal Python read and a `test "$(git rev-parse HEAD)" = expected` comparison can share one hook call in either order. Each operation keeps its own file checks, including Python writes and shell redirects.

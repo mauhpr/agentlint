@@ -5,14 +5,20 @@ from __future__ import annotations
 import ast
 import re
 import subprocess
-from collections import Counter, defaultdict
-from dataclasses import dataclass
+from collections import Counter
 from pathlib import Path
 
 from agentlint.core.analysis import scoped_statements
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
-from agentlint.packs.file_patterns import JS_TS_EXTENSIONS
-from agentlint.packs.quality.guard_sites import GuardIndex, exposed_calls, local_sites
+from agentlint.packs.file_patterns import JS_TS_EXTENSIONS, NATIVE_HANDLERS
+from agentlint.packs.quality.guard_sites import (
+    EmptyClause,
+    GuardIndex,
+    PythonGuard,
+    exposed_calls,
+    local_sites,
+    match_sites,
+)
 
 _FILE_TOOLS = {"Write", "Edit"}
 
@@ -21,20 +27,7 @@ _TEST_PATTERNS = re.compile(
 )
 
 
-@dataclass(frozen=True)
-class _Guard:
-    scope: tuple[str, ...]
-    kind: str
-    condition: str
-    statement: ast.If | ast.Try | ast.TryStar
-    line: int
-
-    @property
-    def key(self) -> tuple[tuple[str, ...], str, str]:
-        return self.scope, self.kind, self.condition
-
-
-def _python_guards(tree: ast.Module) -> list[_Guard]:
+def _python_guards(tree: ast.Module) -> list[PythonGuard]:
     """Track None checks, individual handlers and finally blocks by lexical owner."""
     guards = []
     for scope, node in scoped_statements(tree):
@@ -44,20 +37,26 @@ def _python_guards(tree: ast.Module) -> list[_Guard]:
                 isinstance(value, ast.Constant) and value.value is None
                 for value in [test.left, *test.comparators]
             ) and any(isinstance(op, ast.Is | ast.IsNot) for op in test.ops):
-                guards.append(_Guard(scope, "guard", ast.dump(test), node, node.lineno))
+                guards.append(
+                    PythonGuard(scope, "guard", ast.dump(test), node, node.lineno, node.body)
+                )
         elif isinstance(node, ast.Try | ast.TryStar):
             for handler in node.handlers:
                 caught = ast.dump(handler.type) if handler.type else "*"
-                guards.append(_Guard(scope, "handler", caught, node, handler.lineno))
+                guards.append(
+                    PythonGuard(scope, "handler", caught, node, handler.lineno, handler.body)
+                )
             if node.finalbody:
-                guards.append(_Guard(scope, "handler", "finally", node, node.lineno))
+                guards.append(
+                    PythonGuard(scope, "handler", "finally", node, node.lineno, node.finalbody)
+                )
     return guards
 
 
-def _missing_guards(old: list[_Guard], new: list[_Guard]) -> list[_Guard]:
-    """Match each retained guard once, starting with the most specific evidence."""
-    if not new:
-        return old
+def _compare_guards(
+    old: list[PythonGuard], new: list[PythonGuard], after: str
+) -> tuple[list[PythonGuard], list[EmptyClause]]:
+    """Compare clause bodies independently, including siblings on the same try."""
     statements = {g.statement for g in old + new}
     # All except/finally clauses on a try share the same (potentially large) tree.
     signatures = {node: ast.dump(node) for node in statements}
@@ -67,34 +66,28 @@ def _missing_guards(old: list[_Guard], new: list[_Guard]) -> list[_Guard]:
         if isinstance(node, ast.Try | ast.TryStar)
     }
 
-    def protected_block(guard: _Guard):
+    def protected_block(guard: PythonGuard):
         if guard.kind == "handler" and guard.condition != "finally":
             # Changing the exception type on the same protected block keeps
             # a handler. The Python pack checks a bare exception separately.
             return guard.scope, "except", bodies[guard.statement]
         return guard.key
 
-    for key in (
+    missing, pairs = match_sites(
+        old,
+        new,
         lambda g: (g.key, signatures[g.statement]),
         lambda g: (g.key, bodies.get(g.statement)),
         protected_block,
         lambda g: g.key,
-    ):
-        available = defaultdict(list)
-        for guard in new:
-            available[key(guard)].append(guard)
-        missing = []
-        for guard in old:
-            matches = available.get(key(guard))
-            if matches:
-                matches.pop()
-            else:
-                missing.append(guard)
-        old = missing
-        new = [guard for group in available.values() for guard in group]
-        if not old or not new:
-            break
-    return old
+    )
+    lines = after.splitlines()
+    emptied = [
+        EmptyClause(".".join(before.scope), before.kind, action, current.clause_line(lines))
+        for before, current in pairs
+        if (action := before.action) is not None and current.action is None
+    ]
+    return missing, emptied
 
 
 def _bindings(tree: ast.AST) -> Counter:
@@ -117,7 +110,7 @@ def _verified_relocation(
     context: RuleContext,
     old: ast.Module,
     new: ast.Module,
-    missing: _Guard,
+    missing: PythonGuard,
     relocated: dict[ast.Call, ast.stmt],
 ) -> bool:
     """Recognize a direct extraction only from the same inspected patch.
@@ -251,7 +244,7 @@ def _verified_relocation(
 
 
 def _is_code_file(path: str) -> bool:
-    return path.endswith((".py", *JS_TS_EXTENSIONS))
+    return path.endswith((".py", *JS_TS_EXTENSIONS, *NATIVE_HANDLERS))
 
 
 def _ignored_test_output(context: RuleContext) -> bool:
@@ -306,7 +299,7 @@ class NoErrorHandlingRemoval(Rule):
     """Warn when error handling is removed from code."""
 
     id = "no-error-handling-removal"
-    description = "Warns when error handling patterns (try/except, .catch) are removed"
+    description = "Warns when an edit removes or empties a guard, handler or cleanup block"
     severity = Severity.WARNING
     events = [HookEvent.PRE_TOOL_USE]
     pack = "quality"
@@ -317,10 +310,17 @@ class NoErrorHandlingRemoval(Rule):
 
         file_path = context.file_path or ""
         if not file_path or not _is_code_file(file_path):
+            context.analysis.skipped_rules[self.id] = "unsupported"
+            return []
+
+        old_content = context.file_content_before
+        if not old_content:
+            context.analysis.skipped_rules[self.id] = "no_baseline"
             return []
 
         # Skip test files
         if _TEST_PATTERNS.search((context.relative_file_path or file_path).replace("\\", "/")):
+            context.analysis.skipped_rules[self.id] = "exempt"
             return []
 
         new_content = context.proposed_content
@@ -332,10 +332,6 @@ class NoErrorHandlingRemoval(Rule):
         ):
             new_content = move.after
         if new_content is None:
-            return []
-
-        old_content = context.file_content_before
-        if not old_content:
             return []
 
         rule_config = context.config.get(self.id, {})
@@ -369,14 +365,16 @@ class NoErrorHandlingRemoval(Rule):
                     )
                 ]
             relocated: dict[ast.Call, ast.stmt] = {}
-            missing = _missing_guards(guards, _python_guards(new))
-            locations = [
-                (guard.line, guard.kind, ".".join(guard.scope))
+            current = _python_guards(new)
+            missing, emptied = _compare_guards(guards, current, new_content)
+            unverified = [
+                guard
                 for guard in missing
                 if not context.related_files
                 or not _verified_relocation(context, old, new, guard, relocated)
             ]
-            review = local_sites(file_path, old_content, new_content, new, locations)
+            locations = [(g.line, g.kind, ".".join(g.scope)) for g in unverified]
+            review = local_sites(file_path, old_content, new_content, old, new, unverified, current)
             removed = {guard.statement for guard in missing}
             retained = {
                 guard.statement: guard.scope
@@ -387,12 +385,12 @@ class NoErrorHandlingRemoval(Rule):
             }
             exposed = exposed_calls(old, new, retained)
         else:
-            from agentlint.packs.quality.js_guards import removed_handlers
+            from agentlint.packs.quality.tree_guards import removed_handlers
 
-            locations = removed_handlers(
+            changes = removed_handlers(
                 file_path, old_content, new_content, context.analysis, self.id
             )
-            if locations is None:
+            if changes is None:
                 return [
                     Violation(
                         rule_id=self.id,
@@ -402,9 +400,8 @@ class NoErrorHandlingRemoval(Rule):
                         suggestion="Check the module syntax and verify the original handler is preserved.",
                     )
                 ]
-            if not locations:
-                return []
-            if deleting:
+            locations, emptied, review = changes
+            if deleting and locations:
                 return _deleted_file(context, self, locations[0][0], len(locations))
         previous = old_content.splitlines()
         findings = [
@@ -427,6 +424,36 @@ class NoErrorHandlingRemoval(Rule):
             )
             for line, kind, scope in sorted(locations)
         ]
+        for empty in emptied:
+            path = context.relative_file_path or file_path
+            findings.append(
+                Violation(
+                    rule_id=self.id,
+                    message=f"Previously active {empty.kind} now has an empty body"
+                    + (f" in {empty.scope}" if empty.scope else ""),
+                    severity=self.severity,
+                    file_path=file_path,
+                    line=empty.action,
+                    review_sites=[
+                        dict(
+                            file_path=file_path,
+                            line=line,
+                            kind=kind,
+                            symbol=empty.scope,
+                            snapshot=snapshot,
+                        )
+                        for snapshot, kind, line in (
+                            ("before", "action", empty.action),
+                            ("after", empty.kind, empty.clause),
+                        )
+                    ],
+                    suggestion=(
+                        f"Compare the action at {path}:{empty.action} before with "
+                        f"the empty clause at {path}:{empty.clause} after. "
+                        "Verify the original protection still runs."
+                    ),
+                )
+            )
         if review and context.ci_scan is None:
             index = GuardIndex()
             index.add(file_path, context.analysis, old_content, new_content)

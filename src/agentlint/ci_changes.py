@@ -25,12 +25,21 @@ def record_rule_coverage(report: dict, path: str, analysis: FileAnalysis) -> Non
                 "no-error-handling-removal": 0,
                 "no-large-diff": 0,
             },
+            "skipped": {},
         },
     )
     row["files_evaluated"] += 1
     incomplete = {d.rule_id for d in analysis.diagnostics}
-    for rule_id in row["checks"].keys() & (analysis.checked_rules - incomplete):
-        row["checks"][rule_id] += 1
+    for rule_id in row["checks"]:
+        if rule_id in incomplete:
+            reason = "incomplete"
+        elif rule_id in analysis.checked_rules:
+            row["checks"][rule_id] += 1
+            continue
+        else:
+            reason = analysis.skipped_rules.get(rule_id, "not_selected")
+        counts = row["skipped"].setdefault(rule_id, {})
+        counts[reason] = counts.get(reason, 0) + 1
 
 
 def _finding_keys(findings: list[Violation], content: str):

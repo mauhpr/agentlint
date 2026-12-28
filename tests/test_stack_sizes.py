@@ -103,6 +103,10 @@ def test_multiple_boundaries_track_both_directions_through_renames(tmp_path):
     assert data["review_scope"]["stack"]["parents"] == [
         revision(tmp_path, ref) for ref in ("first", "second")
     ]
+    ranges = data["review_scope"]["stack"]["ranges"]
+    assert [item["files"] for item in ranges] == [[before], [after], [after]]
+    assert ranges[1]["renames"] == {after: before}
+    assert data["review_scope"]["stack"]["shared_files"] == {after: [2, 3]}
 
 
 def test_diverged_target_uses_merge_base_and_does_not_run_project_commands_per_slice(tmp_path):
@@ -183,6 +187,67 @@ def test_valid_stack_without_a_size_warning(tmp_path):
     data = compare(tmp_path, "first")
     assert data["violations"] == []
     assert data["review_scope"]["stack"]["files"] == {}
+    assert data["review_scope"]["stack"]["shared_files"] == {"a.swift": [1, 2]}
+
+
+def test_explicit_ranges_list_transient_paths_and_overlap_without_inventing_groups(tmp_path):
+    init(tmp_path)
+    commit(tmp_path, {"History.kt": "fun read() {}\n", "note with spaces.md": "first\n"})
+    git(tmp_path, "branch", "first")
+    (tmp_path / "note with spaces.md").unlink()
+    commit(tmp_path, {"History.kt": "fun load() {}\n", "Work.swift": "func run() {}\n"})
+    scope = compare(tmp_path, "first")["review_scope"]
+    assert scope["grouped_count"] == 0 and scope["groups"] == {}
+    assert scope["ungrouped_files"] == ["History.kt", "Work.swift"]
+    stack = scope["stack"]
+    assert stack["status"] == "complete"
+    assert stack["distinct_count"] == 3
+    assert stack["shared_files"] == {"History.kt": [1, 2], "note with spaces.md": [1, 2]}
+    first, second = stack["ranges"]
+    assert first["files"] == ["History.kt", "note with spaces.md"]
+    assert second["files"] == ["History.kt", "Work.swift", "note with spaces.md"]
+    assert first["base_sha"] == revision(tmp_path, "target")
+    assert first["tip_sha"] == second["base_sha"] == revision(tmp_path, "first")
+    assert second["tip_sha"] == revision(tmp_path, "HEAD")
+    assert (first["file_count"], first["added"], first["removed"]) == (2, 2, 0)
+    assert (second["file_count"], second["added"], second["removed"]) == (3, 2, 2)
+    args = [
+        "ci",
+        "--project-dir",
+        str(tmp_path),
+        "--diff",
+        "target...HEAD",
+        "--stack-parent",
+        "first",
+    ]
+    result = CliRunner().invoke(main, args)
+    assert result.exit_code == 0
+    assert "2 supplied ranges" in result.output and "2 paths in multiple ranges" in result.output
+    assert "History.kt" in result.output and "note with spaces.md" in result.output
+
+
+def test_reverted_stack_still_has_review_context_for_both_ranges(tmp_path):
+    init(tmp_path)
+    commit(tmp_path, {"temporary.md": "temporary\n"})
+    git(tmp_path, "branch", "first")
+    (tmp_path / "temporary.md").unlink()
+    commit(tmp_path, {})
+    data = compare(tmp_path, "first")
+    assert data["files_changed"] == 0
+    assert data["review_scope"]["stack"]["shared_files"] == {"temporary.md": [1, 2]}
+    text = CliRunner().invoke(
+        main,
+        [
+            "ci",
+            "--project-dir",
+            str(tmp_path),
+            "--diff",
+            "target...HEAD",
+            "--stack-parent",
+            "first",
+        ],
+    )
+    assert "temporary.md" in text.output and "0 changed" in text.output
 
 
 @pytest.mark.parametrize("args", [[], ["--staged"], ["--diff", "HEAD"], ["--diff", "base..tip"]])
@@ -207,6 +272,23 @@ def test_missing_slice_stats_preserve_the_aggregate_error(tmp_path, monkeypatch)
 
     monkeypatch.setattr("agentlint.review_scope.changes", unavailable)
     fallback = compare(tmp_path, "first", exit_code=1)
+    stack = fallback["review_scope"]["stack"]
+    assert stack["status"] == "incomplete"
+    assert "shared_files" not in stack and "distinct_count" not in stack
+    assert all(r["status"] == "unavailable" and "file_count" not in r for r in stack["ranges"])
+    text = CliRunner().invoke(
+        main,
+        [
+            "ci",
+            "--project-dir",
+            str(tmp_path),
+            "--diff",
+            "target...HEAD",
+            "--stack-parent",
+            "first",
+        ],
+    )
+    assert "range data unavailable" in text.output
     assert fallback["review_scope"]["stack"]["files"]["Receipt.swift"] == {"status": "unavailable"}
     [error] = fallback["violations"]
     assert error["severity"] == "error" and "210 lines added" in error["message"]

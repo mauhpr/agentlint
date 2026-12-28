@@ -81,15 +81,19 @@ class NamingConventions(Rule):
         stem = p.stem
         ext = p.suffix.lstrip(".")
 
-        if not ext or not stem:
+        if ext not in _EXT_TO_CONVENTION and p.suffix not in SCRIPT_EXTENSIONS:
+            context.analysis.skipped_rules[self.id] = "unsupported"
             return []
 
         # Skip exempt files
-        if stem in _EXEMPT_NAMES:
-            return []
-
-        # Skip test files (they follow their own conventions)
-        if stem.startswith("test_") or ".test." in p.name or ".spec." in p.name:
+        if (
+            not stem
+            or stem in _EXEMPT_NAMES
+            or stem.startswith("test_")
+            or ".test." in p.name
+            or ".spec." in p.name
+        ):
+            context.analysis.skipped_rules[self.id] = "exempt"
             return []
 
         # Determine expected convention
@@ -98,6 +102,7 @@ class NamingConventions(Rule):
         # Skip migration files (Alembic generates non-standard filenames like 92cd48a3c5f4_msg.py)
         migration_markers = rule_config.get("migration_paths", list(_DEFAULT_MIGRATION_MARKERS))
         if any(marker in file_path.lower() for marker in migration_markers):
+            context.analysis.skipped_rules[self.id] = "exempt"
             return []
 
         # User can override per extension: { python: "snake_case", typescript: "camelCase" }

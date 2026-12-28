@@ -519,7 +519,7 @@ Code-review style checks. Always active.
 | [`commit-message-format`](#commit-message-format) | WARNING | PreToolUse | Validates commit messages follow conventional format |
 | [`naming-conventions`](#naming-conventions) | INFO | PreToolUse | Checks file names against language-specific naming conventions |
 | [`no-dead-imports`](#no-dead-imports) | INFO | PostToolUse | Detects unused imports in Python and JS/TS files |
-| [`no-error-handling-removal`](#no-error-handling-removal) | WARNING | PreToolUse | Warns when error handling patterns (try/except, .catch) are removed |
+| [`no-error-handling-removal`](#no-error-handling-removal) | WARNING | PreToolUse | Warns when an edit removes or empties a guard, handler or cleanup block |
 | [`no-file-creation-sprawl`](#no-file-creation-sprawl) | WARNING | PostToolUse | Warns when too many new files are created in a session |
 | [`no-large-diff`](#no-large-diff) | WARNING | PostToolUse | Warns when an edit or Git comparison adds or removes too many lines per file |
 | [`self-review-prompt`](#self-review-prompt) | INFO | Stop | Injects a self-review prompt at session end to catch bugs |
@@ -576,6 +576,13 @@ class or function. For example, deleting a guard in `first()` still warns when
 the same change includes the imported helper, matching arguments and guard.
 Renamed scopes or changed conditions can require manual verification.
 
+Keeping the header while replacing the last action with `pass` also warns.
+The first review site shows the original action and the second points to the
+remaining clause. A previously empty body stays quiet. A different return
+value, retry or cleanup call alone does not trigger the empty-body warning.
+AgentLint compares the presence of an action and cannot establish that the
+new behavior is equivalent.
+
 An exception handler can stay in place while a call loses protection. If the
 same Python call occurs exactly once in its scope before and after an edit,
 the rule checks whether it moved out of the protected `try` body. A warning
@@ -590,9 +597,24 @@ Comments, strings and JSX text do not count as handling. Code inside template
 expressions does count. Anonymous callbacks can share the same enclosing
 scope, so the comparison cannot establish runtime equivalence.
 
+The rule checks `catch` and `finally` bodies independently, including when both
+are present on one `try`. A previously active block reduced to braces, comments
+or empty statements prompts review. This also covers inline promise `.catch()`
+callbacks. A named callback can be defined elsewhere, so the rule leaves its
+body unclassified.
+
+For Kotlin `.kt` files the rule checks `catch` and `finally`. For Swift `.swift`
+files it checks `catch` and `defer`. The engine includes both Tree-sitter grammars.
+Only a file with prior content can lose a handler. The existing test path
+exemptions apply. Use `agentlint ci --rule-coverage` to see the counts.
+Keep native compilation, linting and tests in the project workflow.
+
 If handling may have moved, CI shows the original location and candidate
-calls or conditions in the changed code. An imported helper may lead to a
-validation site in another inspected Python file. Treat these locations as
+calls or conditions in the changed code. A unique Python rename or direct
+helper call can link to a check in the same file. An imported helper may
+lead to a validation site in another inspected Python file. An identical
+Kotlin or Swift clause in a new scope can also appear as a possible move.
+These sites appear in `review_sites` with the snapshot and line. Treat them as
 review prompts. Check the arguments, failure paths and caller behavior before
 concluding that a replacement is equivalent.
 
@@ -985,6 +1007,15 @@ Known `os` / `shutil` file-changing APIs and process-spawning calls through
 `os.system`, `os.popen`, and `subprocess` are blocked, including imported aliases.
 This is a check for visible file operations, not proof that imported functions
 are pure or a general Python sandbox.
+
+For `gzip.open` and `tarfile.open`, use an unambiguous top-level import, a
+literal filename and a supported literal read mode or the default mode.
+For example, `gzip.open("notes.gz", "rb").read()` and
+`tarfile.open("sample.tar.gz", mode="r:gz").getnames()` are read checks.
+An imported alias is allowed. The recognized signatures cover the path
+and mode only. Dynamic or conflicting arguments and shadowed imports require
+review. Extracting tar members to disk still counts as a write. Other Python
+operations and shell output redirects in the same request keep their checks.
 
 Recognized invocations use `python`, `python2`, `python3`, or versioned names
 such as `python3.13`, optionally with a directory prefix, literal `env` /

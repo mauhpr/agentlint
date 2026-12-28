@@ -34,6 +34,12 @@ def test_suffix_counts_match_the_actual_checks_without_affecting_results(tmp_pat
             "no-dead-imports": 2,
             "naming-conventions": 1,
         },
+        "skipped": {
+            "no-large-diff": {"exempt": 1},
+            "no-error-handling-removal": {"no_baseline": 2},
+            "no-dead-imports": {"exempt": 1},
+            "naming-conventions": {"exempt": 2},
+        },
     }
     assert summary[".ts"]["checks"]["no-large-diff"] == 0
     assert summary[".ts"]["checks"]["no-dead-imports"] == 1
@@ -78,3 +84,44 @@ rules:
         "no-error-handling-removal": 0,
         "naming-conventions": 0,
     }
+    assert data["rule_coverage"][".py"]["skipped"] == {
+        "naming-conventions": {"not_selected": 1},
+        "no-dead-imports": {"incomplete": 1},
+        "no-error-handling-removal": {"incomplete": 1},
+    }
+    assert data["rule_coverage"][".mts"]["skipped"]["no-large-diff"] == {"not_selected": 1}
+
+
+def test_every_evaluated_file_has_one_outcome_per_reported_rule(tmp_path):
+    repo = GitRepo()
+    base = {"src/Main.kt": "fun start() = run()\n", "src/test/ClientTest.kt": "fun test() {}\n"}
+    repo._run_ci(tmp_path, config="packs: [quality]\n", files=base)
+    for name, content in {
+        **base,
+        "src/First.kt": "fun added() {}",
+        "README.md": "# Home",
+        "empty.py": "",
+    }.items():
+        (tmp_path / name).write_text(content + ("\n" if content else ""))
+    repo.git(tmp_path, "add", ".")
+    args = ["--staged", "--rule-coverage", "--require-complete"]
+    data = repo.scan(tmp_path, *args)
+    rows = data["rule_coverage"]
+    row = rows[".kt"]
+    assert row["files_evaluated"] == 3
+    assert row["checks"]["no-error-handling-removal"] == 1
+    assert row["skipped"] == {
+        "naming-conventions": {"unsupported": 3},
+        "no-dead-imports": {"unsupported": 3},
+        "no-error-handling-removal": {"exempt": 1, "no_baseline": 1},
+        "no-large-diff": {"exempt": 1},
+    }
+    assert rows[".py"]["skipped"]["no-dead-imports"] == {"empty_input": 1}
+    assert rows[".md"]["skipped"]["no-error-handling-removal"] == {"unsupported": 1}
+    for row in rows.values():
+        for name, count in row["checks"].items():
+            assert count + sum(row["skipped"].get(name, {}).values()) == row["files_evaluated"]
+    text = CliRunner().invoke(main, ["ci", "--project-dir", str(tmp_path), *args])
+    assert text.exit_code == 0
+    assert "no-error-handling-removal 1/3 (1 exempt, 1 no baseline)" in text.output
+    assert "no-dead-imports 0/3 (3 unsupported)" in text.output

@@ -59,11 +59,15 @@ class NoLargeDiff(Rule):
             extensions = rule_config.get("extensions", CODE_EXTENSIONS)
             ext = os.path.splitext(context.file_path)[1]
             if (ext or "extensions" in rule_config) and ext not in extensions:
+                context.analysis.skipped_rules[self.id] = (
+                    "exempt" if "extensions" in rule_config else "unsupported"
+                )
                 return []
 
         # Exempt test files — comprehensive tests should not be penalized
         native_roots = get_rule_setting(context.config, self.id, "exempt_native_test_roots", False)
         if exempt_test_file(context.relative_file_path, rule_config, native_roots=native_roots):
+            context.analysis.skipped_rules[self.id] = "exempt"
             return []
 
         # Exempt migrations — a 220-line Alembic migration is a single
@@ -80,6 +84,7 @@ class NoLargeDiff(Rule):
                 + list(migration_paths_rule)
             )
             if _is_migration_file(context.file_path, migration_paths):
+                context.analysis.skipped_rules[self.id] = "exempt"
                 return []
 
         context.analysis.checked_rules.add(self.id)

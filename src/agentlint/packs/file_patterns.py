@@ -8,6 +8,7 @@ from itertools import pairwise
 
 SCRIPT_EXTENSIONS = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts")
 JS_TS_EXTENSIONS = (*SCRIPT_EXTENSIONS, ".jsx", ".tsx")
+NATIVE_HANDLERS = {".kt": "Kotlin", ".swift": "Swift"}
 CODE_EXTENSIONS = frozenset(
     {
         *JS_TS_EXTENSIONS,

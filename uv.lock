@@ -4,7 +4,7 @@ requires-python = ">=3.11"
 
 [[package]]
 name = "agentlint"
-version = "2.16.3"
+version = "2.16.4"
 source = { editable = "." }
 dependencies = [
     { name = "click" },
@@ -13,6 +13,8 @@ dependencies = [
     { name = "requests" },
     { name = "tree-sitter" },
     { name = "tree-sitter-javascript" },
+    { name = "tree-sitter-kotlin" },
+    { name = "tree-sitter-swift" },
     { name = "tree-sitter-typescript" },
 ]
 
@@ -42,6 +44,8 @@ requires-dist = [
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.9" },
     { name = "tree-sitter", specifier = ">=0.25.2,<0.27" },
     { name = "tree-sitter-javascript", specifier = ">=0.25,<0.26" },
+    { name = "tree-sitter-kotlin", specifier = ">=1.1,<1.2" },
+    { name = "tree-sitter-swift", specifier = ">=0.7.6,<0.8" },
     { name = "tree-sitter-typescript", specifier = ">=0.23.2,<0.24" },
 ]
 provides-extras = ["dev", "mcp"]
@@ -1585,6 +1589,37 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/ee/89/9b773dee0f8961d1bb8d7baf0a204ab587618df19897c1ef260916f318ec/tree_sitter_javascript-0.25.0-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:1b852d3aee8a36186dbcc32c798b11b4869f9b5041743b63b65c2ef793db7a54", size = 98377, upload-time = "2025-09-01T07:13:41.838Z" },
     { url = "https://files.pythonhosted.org/packages/3b/dc/d90cb1790f8cec9b4878d278ad9faf7c8f893189ce0f855304fd704fc274/tree_sitter_javascript-0.25.0-cp310-abi3-win_amd64.whl", hash = "sha256:e5ed840f5bd4a3f0272e441d19429b26eedc257abe5574c8546da6b556865e3c", size = 62975, upload-time = "2025-09-01T07:13:42.828Z" },
     { url = "https://files.pythonhosted.org/packages/2e/1f/f9eba1038b7d4394410f3c0a6ec2122b590cd7acb03f196e52fa57ebbe72/tree_sitter_javascript-0.25.0-cp310-abi3-win_arm64.whl", hash = "sha256:622a69d677aa7f6ee2931d8c77c981a33f0ebb6d275aa9d43d3397c879a9bb0b", size = 61668, upload-time = "2025-09-01T07:13:43.803Z" },
+]
+
+[[package]]
+name = "tree-sitter-kotlin"
+version = "1.1.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/58/bb/bdab3665eeca21246130eec79c76e42456cfa72d59606266ecdbf37f9a96/tree_sitter_kotlin-1.1.0.tar.gz", hash = "sha256:322a35bdae75e25ae64dae6027be609c5422fab282084117816c4ebcda6168da", size = 1095728, upload-time = "2025-01-09T19:02:18.492Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/2c/a5/ce5a2ba7b97db8d90c89516674f5c46e2d41503e00dd743ba7aad4661097/tree_sitter_kotlin-1.1.0-cp39-abi3-macosx_10_9_x86_64.whl", hash = "sha256:6cca5ef06d090e8494ac1d9f0aac71ed32207d412766b5df7da00d94334181a2", size = 312883, upload-time = "2025-01-09T19:02:02.931Z" },
+    { url = "https://files.pythonhosted.org/packages/7d/20/66105b6e94d062440955d374e64d030c3173cf4f592f6a6a3c426b3c94d0/tree_sitter_kotlin-1.1.0-cp39-abi3-macosx_11_0_arm64.whl", hash = "sha256:910b41a580dae00d319e555075f3886a41386d1067931b14c7de504eeae3ae2a", size = 337016, upload-time = "2025-01-09T19:02:04.174Z" },
+    { url = "https://files.pythonhosted.org/packages/f7/4c/e1ef38fe412fa9851403fc75a653f2b69bbe1e11e2e7faf219631ebe7e4a/tree_sitter_kotlin-1.1.0-cp39-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:906e5444ebb01db439cb3ad65913598a4ea957b0e068aa973265926a17eb00e0", size = 359927, upload-time = "2025-01-09T19:02:06.312Z" },
+    { url = "https://files.pythonhosted.org/packages/65/bd/0f3aac45eb88b6b3173ac9c23bc41d8865943cbbe1caaafc001cd1b73c90/tree_sitter_kotlin-1.1.0-cp39-abi3-manylinux_2_5_x86_64.manylinux1_x86_64.manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:9a92afe24b634cf914c5812af0f5c53184b1c18bdf6ee5505c83afac81f6bf6c", size = 339269, upload-time = "2025-01-09T19:02:08.644Z" },
+    { url = "https://files.pythonhosted.org/packages/08/dc/4944abf3a8bc630262e93e0857bd7044d521995c1f6af50650e4fe1fdde0/tree_sitter_kotlin-1.1.0-cp39-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:5960034a5c5bcc7ccb21dc7a29e4267ac4f0ef37884f39d75695eac7f004deff", size = 328921, upload-time = "2025-01-09T19:02:10.346Z" },
+    { url = "https://files.pythonhosted.org/packages/24/c9/5cca0a44db41224f7f10992450af17ff432c1a336852efb312246d5705e5/tree_sitter_kotlin-1.1.0-cp39-abi3-win_amd64.whl", hash = "sha256:d4d3f330f515ba8b91da04a5335eb9ff3ce071c7b7855958912f2560f6e14976", size = 315933, upload-time = "2025-01-09T19:02:12.637Z" },
+    { url = "https://files.pythonhosted.org/packages/fb/b9/12fa97f63d2b7517c6f5d16938f0c5bfe84d925c652c75ff1c5e29bf6a44/tree_sitter_kotlin-1.1.0-cp39-abi3-win_arm64.whl", hash = "sha256:e030f127a7d07952907adb9070248bd42fb86dc76fd92744727551b50e131ee7", size = 310414, upload-time = "2025-01-09T19:02:16.23Z" },
+]
+
+[[package]]
+name = "tree-sitter-swift"
+version = "0.7.6"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/01/90/25189feceb9aa486c6b5d4c01d84181d2bbcaf357b32674d87d9e6911b97/tree_sitter_swift-0.7.6.tar.gz", hash = "sha256:8a72fdfbd14fc39beb9fa14af2a922c56671ceb0814c8beedcc9f54d38d8dc14", size = 1740267, upload-time = "2026-12-27T19:33:40.08Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/c1/d8/ed7d4a2f396d8bd7477f22c6af24623ef3c94029337b1745e5548ac3df10/tree_sitter_swift-0.7.6-cp38-abi3-macosx_10_9_x86_64.whl", hash = "sha256:94603803f83c0f1b2189b6d0066fed3f11759068ac6ce4c75acc335468f2919e", size = 569547, upload-time = "2026-12-27T19:33:31.969Z" },
+    { url = "https://files.pythonhosted.org/packages/8b/09/e0be5f183e2f600d8e2ac9c21ac34fa88f60af61aff8fd98fd15efae2d12/tree_sitter_swift-0.7.6-cp38-abi3-macosx_11_0_arm64.whl", hash = "sha256:8608093accd119d2ea6be569fe2cb10c342dfc2f68baddabfb6889b0ea93866d", size = 624616, upload-time = "2026-12-27T19:33:32.923Z" },
+    { url = "https://files.pythonhosted.org/packages/17/5b/6593e3ec24882a1211465c2a83c9455d434e471db7ee5bd53ffcf4abc98a/tree_sitter_swift-0.7.6-cp38-abi3-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:3bbfd50fcb0959a34a20b15eded8312a0d8d66c337bc3cac90fbff3ed99492da", size = 613370, upload-time = "2026-12-27T19:33:33.908Z" },
+    { url = "https://files.pythonhosted.org/packages/d8/71/2c16fbe8f81f0c7a01feccd8e048dc3013d197d21d1f911ed0b57839fca3/tree_sitter_swift-0.7.6-cp38-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:5353f700b40600a79f3f6b51a8e1493d51ecaaf38bdfac939ecba169c687142c", size = 604818, upload-time = "2026-12-27T19:33:34.8Z" },
+    { url = "https://files.pythonhosted.org/packages/bb/fa/d3319d2b152724c9fc34315a279f76d9188cb7789928ff81501dd45fbdeb/tree_sitter_swift-0.7.6-cp38-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:95674c7e5d8a51c47c5a241f4c2d62e420bb23d227acb05f5d062dc9e35568c6", size = 603112, upload-time = "2026-12-27T19:33:35.775Z" },
+    { url = "https://files.pythonhosted.org/packages/da/01/00edbb95d534329b23302638023a2492d370fd6e71c4961ea66cba109eb2/tree_sitter_swift-0.7.6-cp38-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:89a81ce4331b1ce4ff68614ee76428365e88ad25d86b3e1e1fa8e25ceb3c6d31", size = 611067, upload-time = "2026-12-27T19:33:36.753Z" },
+    { url = "https://files.pythonhosted.org/packages/c1/13/593ef16b56996718b1d8674892f40a0a63cfc683528fddb9ff0e3bb62850/tree_sitter_swift-0.7.6-cp38-abi3-win_amd64.whl", hash = "sha256:a1e77e5026d62e452347ad908c25706d3c0fc82deed313a8375653db9a5987f4", size = 572636, upload-time = "2026-12-27T19:33:37.87Z" },
+    { url = "https://files.pythonhosted.org/packages/d4/4a/e89830710278d19ed6a5e7fddc868d6a181a613bf081b88166616519d139/tree_sitter_swift-0.7.6-cp38-abi3-win_arm64.whl", hash = "sha256:dc74f2ef2980bc5bebdd3dfb444235ef4066d2ef8553fec1f3a66a242dd22ef8", size = 670831, upload-time = "2026-12-27T19:33:38.818Z" },
 ]
 
 [[package]]
