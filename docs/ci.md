@@ -118,6 +118,21 @@ unmatched binary and deleted files. Together they account for `total_count`
 using the same rename handling as the Git comparison. A path outside the
 suggested groups still contributes to the scan totals.
 
+For a separate review by component, inspect `component_reviews`. Every
+changed path appears once, including binaries, deletions and paths without a
+feature match. The list starts with components that include both source and
+test changes. Each entry shows whether the boundary came from a declared
+project or a directory, plus path and finding counts. A test file in the
+diff gives context only. Verify that the component builds, passes its tests
+and can deploy independently before splitting a change. AgentLint never
+creates branches from this list.
+
+Review mode expands all findings, including unchanged advice and every
+size warning. The full comparison remains the source of policy decisions.
+The `immediate_parent` object also shows every path and component in the
+tip commit, its first parent, additions and removals. An unavailable
+parent is reported explicitly. No rule or external command runs again.
+
 When multiple groups remain, one informational suggestion names possible
 review boundaries and shows example paths. These are heuristics. Keep each
 outcome with the schema, clients and tests it requires.
@@ -180,9 +195,31 @@ enclosing scope and syntax tree match, even after reformatting or a line shift.
 Other comparable rules match messages and the source line when available.
 Each previous finding can match only once.
 
-The text report collapses unchanged advisory findings. Use `--show-existing`
-to expand them. **Every error stays visible and fails CI**, including an
+The text report shows errors first, then new advice. It collapses unchanged
+advisory findings. Use `--show-existing` to expand them. More than five size
+notices for the same rule in one group get a count and three examples.
+Use `--show-all` for every location and suggestion.
+**Every error stays visible and fails CI**, including an
 existing warning promoted to an error under strict policy.
+
+For checkout scans against HEAD, use `--last` or `--session-id SESSION` to add
+[session context](session-review.md). JSON adds `session_scope` counts for
+the checkout and a `session_origin` on each finding. The origin can be
+`session`, `preexisting` or `unattributed`. Only text presentation changes.
+The Git comparison, original finding status and exit code remain intact.
+Session selection is unavailable for staged or committed snapshots.
+
+The quality pack treats a new basename, including one introduced by a
+rename, as new. Content edits and directory moves that keep the basename
+retain an existing notice in the full audit. Informational naming advice
+for an inherited path stays quiet on ordinary live edits. Configure
+`rules.naming-conventions.javascript: kebab-case` for JS, MJS and CJS if
+that matches the repository. Without this setting JavaScript continues
+to use the `typescript` setting, which defaults to `camelCase`.
+
+The unused-import rule distinguishes a property key and a field read
+such as `row.name` from a reference to the local binding `name`. Shorthand
+properties, computed keys and expressions inside templates count as uses.
 
 JSON retains every finding in `violations`. Each has a `status` of `new`,
 `existing` or `current`. The matching totals are `new_findings`,

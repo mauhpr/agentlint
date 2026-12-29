@@ -8,9 +8,11 @@ same session.
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
+import sqlite3
 import tempfile
 from pathlib import Path
 
@@ -52,14 +54,23 @@ def _session_path(key: str | None = None) -> Path:
     return _cache_dir() / f"{safe}.json"
 
 
-def load_session(key: str | None = None) -> dict:
+def load_session(key: str | None = None, *, strict: bool = False) -> dict:
     """Load session state from disk; returns empty dict if missing."""
     path = _session_path(key)
-    if path.exists():
-        try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+        if strict:
+            raise OSError(errno.EINVAL, "Invalid session state")
+    except FileNotFoundError:
+        return {}
+    except (json.JSONDecodeError, UnicodeError) as exc:
+        if strict:
+            raise OSError(errno.EINVAL, "Invalid session state") from exc
+    except OSError:
+        if strict:
+            raise
     return {}
 
 
@@ -68,11 +79,38 @@ def save_session(state: dict, key: str | None = None) -> None:
     path = _session_path(key)
     path.parent.mkdir(parents=True, exist_ok=True)
     data = json.dumps(state)
-    with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=path.parent, delete=False
-    ) as stream:
-        stream.write(data)
-    os.replace(stream.name, path)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, delete=False
+        ) as stream:
+            temporary = stream.name
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        if temporary:
+            with contextlib.suppress(OSError):
+                os.unlink(temporary)
+        raise
+
+
+def storage_full(exc: BaseException) -> bool:
+    return (
+        isinstance(exc, OSError) and exc.errno in {errno.ENOSPC, getattr(errno, "EDQUOT", -1)}
+    ) or (
+        isinstance(exc, sqlite3.Error)
+        and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL
+    )
+
+
+def storage_guidance(exc: BaseException) -> str:
+    """Expose the affected directory, never raw exceptions or a host session ID."""
+    directory = str(_cache_dir().absolute())
+    if storage_full(exc):
+        return f"Storage full at {directory!r}. Free disk space there and retry."
+    return f"Check session files and permissions in {directory!r} and retry."
 
 
 def _drift_files(key: str | None):
@@ -100,19 +138,20 @@ def native_key(platform: str, identity: str) -> str:
 
 def operation_directory(context, test_command: str | None = None) -> Path | None:
     """Resolve the literal cd and git -C chain leading to a test or commit."""
+    from agentlint.runner_shell import observed_group
     from agentlint.runners import runner_directory, runner_operations
-    from agentlint.utils.shell import split_operations, unwrap_simple_command
+    from agentlint.utils.shell import invocation_words, split_operations
 
     directory = Path(context.working_directory or context.project_dir)
+    command = context.command or ""
+    suites = context.config.get("_evidence", {}).get("suites", [])
     operations = (
-        runner_operations(
-            context.command or "", context.config.get("_evidence", {}).get("suites", [])
-        )
+        runner_operations(command, suites) or observed_group(command, suites)
         if test_command
-        else split_operations(context.command or "")
+        else split_operations(command)
     )
     for op in operations or []:
-        words = unwrap_simple_command(list(op.words)) or []
+        words = invocation_words(list(op.words)) or []
         if not words:
             continue
         binary = Path(words[0]).name
@@ -172,6 +211,26 @@ def session_keys(session_id: str | None, platform: str | None = None) -> set[str
     return keys
 
 
+def other_checkout_tests(session: dict, state: dict) -> bool:
+    """Disclose a mismatch without displaying other worktrees or agents' data."""
+    return any(
+        row.get("_drift_last_test")
+        and row.get("_drift_agent") == state.get("_drift_agent")
+        and row.get("_drift_worktree") != state.get("_drift_worktree")
+        for row in [session, *session.get("_drift_scopes", {}).values()]
+    )
+
+
+def test_description(last: dict) -> str:
+    command = last.get("command", "test")
+    revision = last.get("revision") or "unknown"
+    code = last.get("exit_code")
+    detail = f"{command} #{last['fingerprint']} · HEAD {revision[:12]} · shell exit {code if code is not None else 'unknown'} · {last['result']}"
+    if last.get("reason"):
+        detail += f" ({last['reason']})"
+    return detail
+
+
 def drift_diagnostics(project_dir: str, session_id: str | None, platform: str | None) -> list[dict]:
     """Read only the selected session and worktree. Never enumerate unrelated sessions."""
     keys = session_keys(session_id, platform)
@@ -192,6 +251,8 @@ def drift_diagnostics(project_dir: str, session_id: str | None, platform: str | 
                         ),
                         test_reasons=state.get("_test_reasons", {}),
                         project_tests=state.get("_project_tests", {}),
+                        last_test=state.get("_drift_last_test"),
+                        other_checkout_tests=other_checkout_tests(session, state),
                     )
                 )
     return groups

@@ -18,14 +18,14 @@ from agentlint.utils.shell import (
     parse_operations,
     split_operations,
 )
+from agentlint.utils.shell_input import StdinProgram, python_inline, stdin_heredoc
 from agentlint.utils.shell_writes import output_redirects, write_operands
 
 _BASH_TOOLS = {"Bash"}
 
 # Parse only literal, simple Python invocations. Shell expansion/compound commands
 # retain the conservative text check; this never executes Python or imports modules.
-_PYTHON_BINARY = re.compile(r"python(?:[23](?:\.\d+)?)?$")
-_PYTHON_FLAGS = {"-B", "-E", "-I", "-O", "-OO", "-q", "-s", "-S", "-u"}
+
 _WRITE_METHODS = {
     "write",
     "write_text",
@@ -111,25 +111,11 @@ def _python_finding(command: str) -> _PythonFinding | None:
     Unknown open modes and dynamic execution remain conservative. Unsupported
     shell syntax keeps the previous text-based detection.
     """
-    from agentlint.utils.shell import unwrap_simple_command
-
     fallback = bool(_PYTHON_WRITE_TEXT.search(command))
     operations = split_operations(command)
-    words = (
-        unwrap_simple_command(list(operations[0].words))
-        if operations and len(operations) == 1
-        else None
-    )
+    source = python_inline(operations[0]) if operations and len(operations) == 1 else None
     opaque = _PythonFinding("unknown", "unsupported Python or shell syntax") if fallback else None
-    if not words or not _PYTHON_BINARY.fullmatch(PurePosixPath(words[0]).name):
-        return opaque
-    index = 1
-    while index < len(words) and words[index] in _PYTHON_FLAGS:
-        index += 1
-    if index + 1 >= len(words) or words[index] != "-c":
-        return opaque
-    source = words[index + 1]
-    if len(source) > 64 * 1024:
+    if source is None or len(source) > 64 * 1024:
         return opaque
     return _python_source_finding(source, fallback=fallback)
 
@@ -508,28 +494,6 @@ def _python_source_finding(source: str, *, fallback: bool = True) -> _PythonFind
     return None
 
 
-def _stdin_heredoc(command: str) -> tuple[Operation, str, bool] | None:
-    """Separate stdin from a single literal invocation and its output operands."""
-    header, sep, rest = command.partition("\n")
-    if not sep or header.count("<<") != 1:
-        return None
-    match = re.search(r"""<<\s*(['"]?)([A-Za-z_]\w*)\1(?=$|\s|[<>])""", header)
-    if not match:
-        return None
-    invocation = header[: match.start()] + " " + header[match.end() :]
-    operations = split_operations(invocation)
-    if not operations or len(operations) != 1 or operations[0].source != invocation.strip():
-        return None
-    op = operations[0]
-    if op.binary != "cat" and not _PYTHON_BINARY.fullmatch(op.binary):
-        return None
-    lines = rest.removesuffix("\n").split("\n")
-    delimiter = match[2]
-    if not lines or lines[-1] != delimiter or delimiter in lines[:-1]:
-        return None
-    return op, "\n".join(lines[:-1]), bool(match[1])
-
-
 # Default safe patterns — narrow idioms that are not security-relevant.
 # Only echo >> (append) to config dotfiles. NOT > (overwrite), NOT cat/tee/sed.
 _DEFAULT_SAFE_PATTERNS = [
@@ -625,22 +589,42 @@ def _command_allowed(command: str, allow_patterns: list[str]) -> bool:
     return any(re.search(pattern, command) for pattern in allow_patterns)
 
 
-def _write_guidance(path: str) -> str:
-    if PurePosixPath(path).suffix.lower() in {
-        ".pdf",
-        ".png",
-        ".webp",
-        ".jpg",
-        ".jpeg",
-        ".avif",
-        ".gif",
-        ".ico",
-        ".pptx",
-        ".zip",
-    }:
+_BINARY_ASSETS = {
+    ".pdf",
+    ".png",
+    ".webp",
+    ".jpg",
+    ".jpeg",
+    ".avif",
+    ".gif",
+    ".ico",
+    ".bmp",
+    ".tiff",
+    ".heic",
+    ".pptx",
+    ".zip",
+    ".mp4",
+    ".webm",
+    ".mov",
+    ".m4v",
+    ".mkv",
+    ".mp3",
+    ".wav",
+    ".m4a",
+    ".ogg",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".otf",
+    ".eot",
+}
+
+
+def _write_guidance(path: str, sources: tuple[str, ...] = ()) -> str:
+    if any(PurePosixPath(name).suffix.lower() in _BINARY_ASSETS for name in (path, *sources)):
         return (
-            "Use the project's reviewed generator for binary assets, or ask the maintainer "
-            "to import and review the artifact. Use /tmp/ for scratch output."
+            "Use the project's trusted renderer, reviewed generator or binary import process. "
+            "Use /tmp/ for scratch output."
         )
     return (
         "Use apply_patch (Codex) or Write/Edit for maintained files. Use /tmp/ for scratch output."
@@ -664,6 +648,15 @@ class NoBashFileWrite(Rule):
         if not command:
             return []
 
+        if doc := stdin_heredoc(command):
+            head = command[: len(command) - len(doc.remainder)]
+            issues = self._check_command(context, head, doc.invocation, heredoc=doc)
+            if not doc.remainder.strip():
+                return issues
+            if issues:
+                return self._segment(issues, 1, 1)
+            return self._following_stdin(context, doc.remainder, head.count("\n") + 1)
+
         # Keep flags, targets and exemptions within their shell operation.
         parsed = parse_operations(command, for_writes=True)
         if isinstance(parsed, list) and parsed:
@@ -674,7 +667,40 @@ class NoBashFileWrite(Rule):
             return []
         return self._check_command(context, command, parsed or None)
 
-    def _destination(self, label: str, path: str | None) -> Violation:
+    @staticmethod
+    def _segment(issues: list[Violation], index: int, line: int) -> list[Violation]:
+        for issue in issues:
+            issue.message = f"Shell segment {index}, line {line}: {issue.message}"
+            issue.line = line if issue.line is None else line + issue.line - 1
+        return issues
+
+    def _following_stdin(self, context: RuleContext, tail: str, first_line: int) -> list[Violation]:
+        parsed = parse_operations(tail, for_writes=True)
+        if not isinstance(parsed, list) or not parsed:
+            offset = parsed.offset if isinstance(parsed, UnsupportedSubstitution) else 0
+            syntax = (
+                "shell command substitution"
+                if isinstance(parsed, UnsupportedSubstitution)
+                else "additional heredoc"
+                if "<<" in tail
+                else "unsupported shell syntax after stdin"
+            )
+            return self._segment(
+                self._unknown_stdin(syntax), 2, first_line + tail.count("\n", 0, offset)
+            )
+        for index, op in enumerate(parsed, 2):
+            issues = self._check_command(context, op.source, op)
+            # The literal document only accounts for stdin. Do not make
+            # unrecognised executables or dynamic side effects safe by association.
+            if not issues and op.kind not in {"read", "display"} and op.binary != "cp":
+                issues = self._unknown_stdin("unverified command after stdin")
+            if issues:
+                return self._segment(issues, index, first_line + tail.count("\n", 0, op.offset))
+        return []
+
+    def _destination(
+        self, label: str, path: str | None, sources: tuple[str, ...] = ()
+    ) -> Violation:
         unresolved = path is None or VARIABLE_REF.search(path) is not None
         return Violation(
             rule_id=self.id,
@@ -683,7 +709,7 @@ class NoBashFileWrite(Rule):
             severity=self.severity,
             file_path=None if unresolved else path,
             operation=label,
-            suggestion=_write_guidance(path or ""),
+            suggestion=_write_guidance(path or "", sources),
         )
 
     def _check_command(
@@ -691,11 +717,10 @@ class NoBashFileWrite(Rule):
         context: RuleContext,
         command: str,
         parsed: Operation | UnsupportedSubstitution | None,
+        *,
+        heredoc: StdinProgram | None = None,
     ) -> list[Violation]:
         operation = parsed if isinstance(parsed, Operation) else None
-        heredoc = _stdin_heredoc(command) if not operation else None
-        if heredoc:
-            operation = heredoc[0]
 
         # Strip quoted string arguments to avoid false positives on content
         # like: gh pr create --body "... cat > file ..."
@@ -754,7 +779,7 @@ class NoBashFileWrite(Rule):
                 return [self._destination("shell output redirect", target)]
 
         if heredoc:
-            return self._check_stdin(*heredoc)
+            return self._check_stdin(heredoc)
 
         # Cloud/infra subcommands (cp, mv) are not local shell file operations.
         if binary == "gcloud" and operation:
@@ -796,7 +821,8 @@ class NoBashFileWrite(Rule):
             for path in paths:
                 if path == "/dev/null" or _path_allowed(path, allow_paths, safe_path_prefixes):
                     continue
-                return [self._destination(label, path)]
+                sources = operation.words[1:] if operation and label in {"cp", "mv"} else ()
+                return [self._destination(label, path, sources)]
             return []
 
         violations: list[Violation] = []
@@ -866,7 +892,9 @@ class NoBashFileWrite(Rule):
                         file_path=file_path,
                         line=finding.line if finding else None,
                         operation=finding.expression if finding else label,
-                        suggestion=(
+                        suggestion=self._python_guidance(finding)
+                        if finding
+                        else (
                             "Use apply_patch (Codex) or Write/Edit for maintained files. "
                             "For local test logs, use `set -o pipefail && pytest -q 2>&1 | tee /private/tmp/tests.log`. "
                             "For a literal stdin heredoc, quote its delimiter and omit output redirects."
@@ -893,15 +921,13 @@ class NoBashFileWrite(Rule):
             )
         ]
 
-    def _check_stdin(self, op: Operation, source: str, quoted: bool) -> list[Violation]:
-        if not quoted:
+    def _check_stdin(self, doc: StdinProgram) -> list[Violation]:
+        op, source = doc.invocation, doc.source
+        if not doc.quoted:
             return self._unknown_stdin("unquoted heredoc with shell expansion")
         if op.binary == "cat":
             return [] if len(op.words) == 1 else self._unknown_stdin("cat stdin arguments")
-        args = op.words[1:]
-        if args[-1:] == ("-",):
-            args = args[:-1]
-        if any(arg not in _PYTHON_FLAGS for arg in args):
+        if not doc.is_python:
             return self._unknown_stdin("unsupported Python stdin arguments")
         finding = None
         if len(source) <= 64 * 1024:
@@ -915,9 +941,24 @@ class NoBashFileWrite(Rule):
                 severity=self.severity,
                 line=finding.line if finding else None,
                 operation=finding.expression if finding else "oversized Python stdin heredoc",
-                suggestion="Use apply_patch (Codex) or Write/Edit for changes. Keep stdin Python read-only.",
+                suggestion=self._python_guidance(finding),
             )
         ]
+
+    @staticmethod
+    def _python_guidance(finding: _PythonFinding | None) -> str:
+        if finding is None or not finding.line:
+            return "Use a short literal Python invocation or run a checked-in test script."
+        if finding.kind == "write":
+            return "Use apply_patch (Codex) or Write/Edit for maintained files."
+        if "open" in finding.expression:
+            return "Use a known file opener with an explicit literal read mode such as 'rb'."
+        if "subprocess" in finding.expression:
+            return "The child command's effects are unknown. Run the test command directly."
+        return (
+            "The call target or receiver could not be established. "
+            "Use a known read-only operation or run the project's test script directly."
+        )
 
     @staticmethod
     def _python_message(finding: _PythonFinding | None) -> str:

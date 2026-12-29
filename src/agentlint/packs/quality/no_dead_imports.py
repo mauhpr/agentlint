@@ -6,27 +6,15 @@ import ast
 import os
 import re
 
-from agentlint.core.analysis import FileAnalysis
+from tree_sitter import Node, Parser
+
+from agentlint.core.analysis import AnalysisDiagnostic, FileAnalysis
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.file_patterns import JS_TS_EXTENSIONS
+from agentlint.utils.syntax import language
 
 _FILE_TOOLS = {"Write", "Edit"}
 
-# Match literal module declarations only. Skipping strings and comments in
-# the same pass prevents examples in a template or comment becoming imports.
-_NAME = r"[a-zA-Z_$][\w$]*"
-_BRACES = r"\{[^{};]*\}"
-_NAMED = rf"(?:{_BRACES}|\*\s+as\s+{_NAME})"
-_STRING = r"""(?:'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*")"""
-_JS_IMPORT_RE = re.compile(
-    r"//[^\n]*|/\*[\s\S]*?\*/|(?P<template>`(?:\\.|[^`\\])*`)|"
-    + _STRING
-    + r"|(?:^|(?<=;))[ \t]*(?:"
-    + rf"import\b\s*(?:type\s+)?(?:(?P<default>{_NAME})(?:\s*,\s*(?P<mixed>{_NAMED}))?"
-    + rf"|(?P<named>{_NAMED}))\s*from\s*{_STRING}"
-    + rf"|(?:const|let|var|import)\s+(?P<common>{_NAME}|{_BRACES})\s*=\s*require\s*\(\s*{_STRING}\s*\))",
-    re.MULTILINE,
-)
 
 # Files where unused imports are expected (re-exports)
 _IGNORE_BASENAMES = {"__init__.py", *("index" + ext for ext in JS_TS_EXTENSIONS)}
@@ -50,26 +38,87 @@ def _python_import_names(tree: ast.AST) -> list[str]:
     return names
 
 
-def _unused_js_names(content: str) -> list[str]:
-    """Count references outside declarations, including code on the same line."""
-    names: list[str] = []
+def _import_names(node: Node):
+    """Keep the local alias, never the property name on the imported module."""
+    if node.type in {"identifier", "shorthand_property_identifier_pattern"}:
+        yield node.text.decode()
+    elif node.type in {"import_specifier", "pair_pattern"}:
+        local = (
+            node.child_by_field_name("alias")
+            or node.child_by_field_name("value")
+            or node.child_by_field_name("name")
+        )
+        if local and local.type == "identifier":
+            yield local.text.decode()
+    elif node.type in {
+        "import_statement",
+        "import_clause",
+        "named_imports",
+        "namespace_import",
+        "import_require_clause",
+        "object_pattern",
+    }:
+        for child in node.named_children:
+            yield from _import_names(child)
 
-    def collect(match: re.Match) -> str:
-        if match["template"] and "${" in match["template"]:
-            return match["template"]  # May contain real references.
-        if match["default"]:
-            names.append(match["default"])
-        if bindings := match["named"] or match["mixed"] or match["common"]:
-            for item in bindings.strip("{}").split(","):
-                if match["common"]:
-                    name = item.rpartition(":")[-1]
-                else:
-                    name = re.split(r"\s+as\s+", item.strip())[-1].removeprefix("type ")
-                if re.fullmatch(_NAME, name.strip()):
-                    names.append(name.strip())
-        return " "
 
-    used = set(re.findall(r"[\w$]+", _JS_IMPORT_RE.sub(collect, content)))
+def _require_binding(node: Node) -> Node | None:
+    value = node.child_by_field_name("value")
+    if not value or value.type != "call_expression":
+        return None
+    function = value.child_by_field_name("function")
+    args = value.child_by_field_name("arguments")
+    if not function or function.text != b"require" or not args:
+        return None
+    values = [n for n in args.named_children if n.type != "comment"]
+    if len(values) == 1 and values[0].type == "string":
+        return node.child_by_field_name("name")
+    return None
+
+
+def _unused_js_names(
+    file_path: str, content: str, analysis: FileAnalysis | None
+) -> list[str] | None:
+    """Tree-sitter separates property names from expressions and shorthand reads."""
+    if "import" not in content and "require" not in content:
+        return []
+    root = Parser(language(os.path.splitext(file_path)[1])).parse(content.encode()).root_node
+    if root.has_error:
+        error = root
+        while not (error.is_error or error.is_missing):
+            error = next(child for child in error.children if child.has_error)
+        if analysis:
+            analysis.diagnostics.append(
+                AnalysisDiagnostic(
+                    NoDeadImports.id,
+                    file_path,
+                    analysis.snapshot,
+                    "skipped",
+                    "JS/TS syntax error",
+                    error.start_point.row + 1,
+                )
+            )
+        return None
+    names = []
+    used = set()
+    pending = [root]
+    while pending:
+        node = pending.pop()
+        if node.type == "import_statement":
+            names.extend(_import_names(node))
+            continue
+        if node.type == "variable_declarator" and (binding := _require_binding(node)):
+            names.extend(_import_names(binding))
+            continue
+        if node.type == "export_statement" and node.child_by_field_name("source"):
+            continue  # Re-exports refer to the other module.
+        if node.type == "export_specifier":
+            if name := node.child_by_field_name("name"):
+                used.add(name.text.decode())
+            continue
+        if node.type in {"identifier", "type_identifier", "shorthand_property_identifier"}:
+            used.add(node.text.decode())
+        pending.extend(reversed(node.named_children))
     return [name for name in names if not name.startswith("_") and name not in used]
 
 
@@ -92,7 +141,7 @@ def _find_unused(
                 used.update(re.findall(r"\b[A-Za-z_]\w*\b", node.value))
         return [name for name in names if not name.startswith("_") and name not in used]
     if file_path.endswith(JS_TS_EXTENSIONS):
-        return _unused_js_names(content)
+        return _unused_js_names(file_path, content, analysis)
     return []
 
 

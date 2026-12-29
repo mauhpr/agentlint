@@ -16,21 +16,21 @@ import shlex
 import time
 import uuid
 from collections.abc import Iterator
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from agentlint.receipt_stores import receipt_stores, receipts_dir
+from agentlint.runner_results import TestAssessment, passing_summary, runner_report
+from agentlint.runner_shell import observed_group, summary_source
 from agentlint.runners import (
-    GRADLE_TEST_TASK,
+    find_test_command as find_test_command,
+)
+from agentlint.runners import (
     identify_runner,
     runner_operations,
     selection_limit,
     shell_reliable,
-)
-from agentlint.runners import (
-    find_test_command as find_test_command,
 )
 from agentlint.runners import (
     test_result_is_reliable as test_result_is_reliable,
@@ -69,9 +69,13 @@ def outcome(*, failed_event: bool, tool_response: object) -> str:
     if isinstance(tool_response, dict):
         host_status = tool_response.get("status")
         if (
-            host_status in ("failed", "cancelled", "declined")
+            host_status in ("failed", "cancelled", "declined", "interrupted", "timed_out")
             or tool_response.get("error")
             or tool_response.get("isError") is True
+            or tool_response.get("is_error") is True
+            or tool_response.get("success") is False
+            or tool_response.get("interrupted") is True
+            or tool_response.get("timed_out") is True
         ):
             return "failed"
         if host_status in ("awaiting_approval", "running", "unknown"):
@@ -81,118 +85,6 @@ def outcome(*, failed_event: bool, tool_response: object) -> str:
             return "running"
         return "completed"
     return "passed"
-
-
-@dataclass(frozen=True)
-class TestAssessment:
-    command: str
-    result: str
-    reason: str | None = None
-
-
-def _report(
-    command: str, response: dict, runner: str, *, complete: bool = False
-) -> TestAssessment | None:
-    """Only use the result carried by this tool call. Never trust a stale report on disk."""
-    output = "\n".join(
-        v
-        for k in ("stdout", "stderr", "output", "aggregated_output")
-        if isinstance(v := response.get(k), str)
-    )
-    if re.search(
-        r"(?im)^\s*(?:FAILURES!!!|INSTRUMENTATION_(?:FAILED|ABORTED)|INSTRUMENTATION_STATUS_CODE: -[12]\b|Tests run:.*(?:Failures|Errors):\s*[1-9]|BUILD FAILED|\*\* TEST FAILED \*\*)",
-        output,
-    ):
-        return TestAssessment(command, "failed")
-    if complete:
-        # Match runner summaries rather than individual test names that mention failures.
-        if re.search(
-            r"(?im)^[= ]*(?:\d+ (?:passed|skipped|xfailed), )*[1-9]\d* (?:failed|errors?)\b"
-            r"|^\s*(?:ℹ|#)\s+fail\s+[1-9]|^FAILED \((?:failures|errors)=[1-9]",
-            output,
-        ):
-            return TestAssessment(command, "failed")
-        if re.search(
-            r"(?im)^\s*(?:ℹ|#)\s+tests\s+0\b|^\s*Ran 0 tests?\b|^\s*Test run with 0 tests\b"
-            r"|^[= ]*\d+ tests? collected in \d|^Tests run:\s*0\b",
-            output,
-        ):
-            return TestAssessment(command, "skipped", "Runner reported no tests executed")
-        if re.search(r"(?m)^INSTRUMENTATION_STATUS_CODE: -[34]\s*$", output):
-            return TestAssessment(command, "skipped", "Runner skipped tests")
-        if response.get("truncated") or response.get("output_truncated"):
-            return TestAssessment(command, "unknown", "Incomplete runner output")
-        if re.search(r"(?i)\b[1-9]\d* (?:deselected|filtered out)\b", output):
-            return TestAssessment(command, "unknown", "Runner excluded tests")
-        if re.search(
-            r"(?im)\b[1-9]\d* (?:tests? )?(?:skipped|ignored)\b|^\s*(?:ℹ|#)\s+skipped\s+[1-9]",
-            output,
-        ):
-            return TestAssessment(command, "skipped", "Runner skipped tests")
-    if "test_report" in response:
-        report = response["test_report"]
-        if not isinstance(report, dict):
-            return TestAssessment(command, "unknown", "Invalid test report")
-        counts = [report.get(key) for key in ("passed", "failed", "skipped", "unknown")]
-        if any(type(value) is not int or value < 0 for value in counts):
-            return TestAssessment(command, "unknown", "Missing or invalid test counts")
-        passed, failed, skipped, unknown = counts
-        if failed:
-            return TestAssessment(command, "failed")
-        if unknown:
-            return TestAssessment(command, "unknown", "Report contains unknown results")
-        if complete and skipped:
-            return TestAssessment(command, "skipped", "Report contains skipped tests")
-        if passed:
-            return TestAssessment(command, "passed")
-        if skipped:
-            return TestAssessment(command, "skipped", "Report marks all tests skipped")
-        return TestAssessment(command, "unknown", "Empty test report")
-    if runner == "instrumentation":
-        if re.search(r"(?m)^INSTRUMENTATION_STATUS_CODE: -[34]\s*$", output) and not re.search(
-            r"(?m)^INSTRUMENTATION_STATUS_CODE: 0\s*$", output
-        ):
-            return TestAssessment(command, "skipped", "Only ignored instrumentation tests reported")
-        if re.search(r"(?m)^INSTRUMENTATION_CODE: (?!-1\s*$)", output):
-            return TestAssessment(command, "unknown", "Unexpected instrumentation result code")
-        summary = re.findall(r"(?m)^\s*OK \((\d+) tests?\)\s*$", output)
-        if len(summary) != 1:
-            return TestAssessment(
-                command, "unknown", "Missing or ambiguous instrumentation summary"
-            )
-        if not int(summary[0]):
-            return TestAssessment(command, "skipped", "Instrumentation ran zero tests")
-        return TestAssessment(command, "passed")
-    if runner in {"connected", "gradle"} or complete:
-        tasks = re.findall(
-            r"(?m)^[ \t]*(?:> Task[ \t]+|(?=:))(\S+)[ \t]+([A-Z-]+)[ \t]*\r?$", output
-        )
-        for task, status in tasks:
-            if GRADLE_TEST_TASK.fullmatch(task.split(":")[-1]) and status in {
-                "NO-SOURCE",
-                "SKIPPED",
-                "UP-TO-DATE",
-                "FROM-CACHE",
-            }:
-                return TestAssessment(command, "skipped", f"Gradle test task {status}")
-        if runner == "connected":
-            if re.search(r"(?i)\b[1-9]\d* failed\b", output):
-                return TestAssessment(command, "failed")
-            if re.search(
-                r"(?im)\b0 tests? completed\b|\b(\d+) tests? completed, (?:0 failed, )?\1 skipped\b",
-                output,
-            ):
-                return TestAssessment(command, "skipped", "No connected tests executed")
-            if not re.search(
-                r"(?im)\b[1-9]\d* tests? completed\b|^\s*OK \([1-9]\d* tests?\)\s*$", output
-            ):
-                return TestAssessment(command, "unknown", "No connected test summary")
-    if re.search(
-        r"(?im)^(?:[= ]*(?:no tests ran|\d+ skipped in )|.*\b0 tests completed\b|.*\bExecuted 0 tests\b)",
-        output,
-    ):
-        return TestAssessment(command, "skipped", "Runner reported no tests executed")
-    return None
 
 
 def assess_test(context) -> tuple[str, str] | None:
@@ -210,7 +102,10 @@ def assess_test_run(context) -> TestAssessment | None:
     commands = settings.get("test_commands", [])
     commands = tuple(commands) if isinstance(commands, list) else ()
     suites = settings.get("suites", [])
-    operations = runner_operations(command, suites) or []
+    operations = runner_operations(command, suites)
+    observed_only = operations is None
+    if observed_only:
+        operations = observed_group(command, suites) or []
     commands += tuple(
         suite["command"]
         for suite in suites
@@ -224,6 +119,18 @@ def assess_test_run(context) -> TestAssessment | None:
     if not runner:
         return None
     recognized = operations[runners.index(runner)].text
+    if observed_only:
+        return TestAssessment(
+            recognized,
+            "unknown",
+            "Grouped command has no independently verified exit status. Run each suite separately or return its captured status",
+        )
+    if runner == "candidate":
+        return TestAssessment(
+            recognized,
+            "unknown",
+            "Possible smoke test. Register its command under evidence.test_commands or evidence.suites",
+        )
     response = context.tool_response or {}
     status = outcome(
         failed_event=context.event == HookEvent.POST_TOOL_USE_FAILURE, tool_response=response
@@ -248,9 +155,9 @@ def assess_test_run(context) -> TestAssessment | None:
             recognized, "unknown", "Instrumentation output mixed with another command"
         )
     complete = any(s["command"] == recognized for s in suites)
-    report = _report(recognized, response, runner, complete=complete)
-    if complete and (not report or report.result == "passed"):
-        limit = selection_limit(list(operations[runners.index(runner)].words))
+    report = runner_report(recognized, response, runner, complete=complete)
+    if (complete or runner in {"pytest", "py.test"}) and (not report or report.result == "passed"):
+        limit = selection_limit(list(operations[runners.index(runner)].words)) if complete else None
         if not limit and runner in {"pytest", "py.test"} and os.getenv("PYTEST_ADDOPTS"):
             try:
                 limit = selection_limit(["pytest", *shlex.split(os.environ["PYTEST_ADDOPTS"])])
@@ -264,6 +171,17 @@ def assess_test_run(context) -> TestAssessment | None:
         return report
     if status == "passed":
         return TestAssessment(recognized, "passed")
+    if (
+        not selection_limit(list(operations[-1].words))
+        and summary_source(command, operations)
+        and passing_summary(runner, response)
+    ):
+        return TestAssessment(
+            recognized,
+            "unknown",
+            "Runner reported passing tests without an exit code",
+            summary_only=True,
+        )
     return TestAssessment(recognized, "unknown", "No exit code or conclusive test report")
 
 
@@ -327,6 +245,10 @@ def write_receipt(
     }
     if result is not None:
         receipt["result"] = result
+    if kind == "test-run" and re.search(r"(?<![\w-])[A-Za-z_]\w*=", command):
+        # Inline environment values can include credentials. Retain exact
+        # matching and later invalidation without writing those values.
+        receipt.update(command="[redacted]", command_id=command_id(command))
     if scoped_run is not None:
         receipt.update(
             git_sha=scoped_run.revision,
@@ -341,6 +263,13 @@ def write_receipt(
 
 def command_id(command: str) -> str:
     return hashlib.sha256(command.encode()).hexdigest()
+
+
+def receipt_command_id(row: dict) -> str:
+    digest = row.get("command_id")
+    if row.get("command") == "[redacted]" and isinstance(digest, str):
+        return digest
+    return command_id(str(row.get("command", "")))
 
 
 def observe_gap(
@@ -453,7 +382,7 @@ def find_receipts(
             key = (
                 data.get("command_id")
                 if data["kind"] == "test-observation"
-                else command_id(str(data.get("command", "")))
+                else receipt_command_id(data)
             )
             if isinstance(key, str) and data.get("git_sha") == head:
                 invalidated[key] = max(invalidated.get(key, 0), created)
@@ -467,7 +396,7 @@ def find_receipts(
         r
         for r in found
         if r["kind"] != "test-run"
-        or r["_created_ts"] > invalidated.get(command_id(str(r.get("command", ""))), float("-inf"))
+        or r["_created_ts"] > invalidated.get(receipt_command_id(r), float("-inf"))
     ]
     return sorted(found, key=lambda r: r["_created_ts"], reverse=True)
 

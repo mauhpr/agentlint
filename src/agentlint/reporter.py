@@ -249,6 +249,54 @@ class Reporter:
 
         return "\n".join(lines)
 
+    @staticmethod
+    def format_review(review: dict, *, compact: bool = False) -> str:
+        files = review["files"]
+        lines = [
+            f"Session work · {files['observed_writes']} file(s) with completed writes",
+            f"Checkout · {files['session']} observed here · {files['preexisting']} pre-existing · "
+            f"{files['unattributed']} unattributed · baseline {files['baseline']}",
+        ]
+        if files["writes_truncated"]:
+            lines.append("Write tracking reached its limit. Review the full Git comparison.")
+        if compact:
+            lines.append("See agentlint report --summary --last for test activity and feedback.")
+            return "\n".join(lines)
+        outcomes = review["outcomes"]
+        lines.extend(
+            [
+                "Test runs · "
+                + " · ".join(f"{count} {key}" for key, count in review["tests"].items()),
+                *(f"  {count} × {reason}" for reason, count in review["test_reasons"].items()),
+                f"Interventions · {review['interventions']} total · {review['blocked']} blocked actions"
+                f" · {review['security_flags']} security flags",
+                f"Rechecks · {review['no_longer_reported']} earlier interventions with a rule no longer reported",
+                f"Confirmed feedback · {outcomes['prevented']} prevented mistakes · {outcomes['applied']} applied suggestions"
+                f" · {outcomes['false-positive']} false positives · {outcomes['useful']} useful · {outcomes['unreviewed']} unreviewed",
+                f"Hook time · {review['hook_ms']:.1f} ms over {review['hooks']} checks",
+                f"Estimated intervention time · {review['estimated_seconds']:.3f} s "
+                f"({review['intervention_hook_ms']:.1f} ms in hooks plus "
+                + (
+                    f"{review['reported_seconds']} s reported)"
+                    if review["reported_seconds"] is not None
+                    else "no reported handling time)"
+                ),
+            ]
+        )
+        if review["omitted"]:
+            lines.append(
+                f"{review['omitted']} older interventions omitted from feedback and recheck counts."
+            )
+        events = review["events"]
+        if events:
+            lines.append("Recent interventions · agentlint feedback ID --outcome LABEL --last")
+            for entry in reversed(events[-10:]):
+                rules = ", ".join(entry["rules"])
+                lines.append(f"  {entry['id']}  {entry['severity']}  {rules}  {entry['outcome']}")
+            if len(events) > 10:
+                lines.append("Use --format json for all retained IDs.")
+        return "\n".join(lines)
+
     def format_session_report(
         self,
         files_changed: int = 0,
@@ -263,7 +311,7 @@ class Reporter:
             "AgentLint Session Report",
             f"Files changed: {files_changed}  |  "
             f"Rules evaluated: {self.rules_evaluated}  |  "
-            f"Passed: {self.rules_evaluated - len(self.violations)}  |  "
+            f"Passed: {max(0, self.rules_evaluated - len({v.rule_id for v in self.violations}))}  |  "
             f"Warnings: {len(warnings)}  |  Blocked: {len(errors)}",
         ]
 

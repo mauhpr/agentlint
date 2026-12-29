@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import time
+from dataclasses import replace
 from pathlib import Path, PurePath
 
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
@@ -41,7 +42,7 @@ class DriftDetector(Rule):
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
         state = context.drift_state if context.drift_state is not None else context.session_state
-        from agentlint.evidence import assess_test_run
+        from agentlint.evidence import assess_test_run, exit_status, git_head, outcome
         from agentlint.session import _session_key, operation_workspace, workspace_dir
 
         evidence_cfg = context.config.get("_evidence", {}) or {}
@@ -59,6 +60,17 @@ class DriftDetector(Rule):
                 if not assessment:
                     return []
             worktree = operation_workspace(context, assessment.command if assessment else None)
+            if not worktree and assessment:
+                # Retain an explanation in the invoking checkout only. An
+                # unresolved directory cannot establish test coverage.
+                worktree = workspace_dir(context.project_dir, context.working_directory)
+                assessment = replace(
+                    assessment,
+                    result="unknown",
+                    reason="Cannot resolve the test checkout. Use a single literal working directory",
+                    summary_only=False,
+                )
+                run = None
             if not worktree:
                 return []
         elif (
@@ -66,6 +78,11 @@ class DriftDetector(Rule):
             and context.file_path
             and context.event == HookEvent.POST_TOOL_USE
         ):
+            if outcome(failed_event=False, tool_response=context.tool_response) not in {
+                "completed",
+                "passed",
+            }:
+                return []
             directory = Path(
                 context.working_directory or context.project_dir, context.file_path
             ).parent
@@ -91,6 +108,7 @@ class DriftDetector(Rule):
             "_test_reasons",
             "_project_edit_times",
             "_project_tests",
+            "_edits_since_summary",
         )
         previous = state.get("_drift_scope")
         if previous != scope:
@@ -161,8 +179,9 @@ class DriftDetector(Rule):
                     Violation(
                         rule_id=self.id,
                         message=(
-                            f"Committing {files_edited} edits without running tests "
-                            "since last test run." + evidence + self._accounting(state, pending)
+                            f"Committing {files_edited} edits without a verified test result."
+                            + evidence
+                            + self._accounting(state, pending)
                         ),
                         severity=self.severity,
                         suggestion=suggestion,
@@ -171,6 +190,8 @@ class DriftDetector(Rule):
             return []
 
         if assessment:
+            from agentlint.runners import runner_label
+
             command, result = assessment.command, assessment.result
             counts = state.setdefault(
                 "_test_results", dict(passed=0, failed=0, skipped=0, unknown=0)
@@ -181,15 +202,26 @@ class DriftDetector(Rule):
                 reasons[assessment.reason] = reasons.get(assessment.reason, 0) + 1
             state["_drift_last_test"] = {
                 "fingerprint": hashlib.sha256(command.encode()).hexdigest()[:12],
+                "command": runner_label(command),
+                "revision": run.revision if run else git_head(worktree),
+                "exit_code": exit_status(context.tool_response),
                 "result": result,
                 "reason": assessment.reason,
                 "timestamp": time.time(),
             }
+            if assessment.summary_only:
+                state["_drift_last_test"]["summary_only"] = True
+                if not project_tests:
+                    # Restart the mid-session activity counter only. Keep the
+                    # unverified edits for commit checks and evidence reports.
+                    state["_edits_since_summary"] = []
+                    state["_drift_warned"] = False
+                    return []
+            else:
+                state.pop("_edits_since_summary", None)
             if run is not None:
                 last = state["_drift_last_test"]
-                last.update(
-                    projects=list(run.projects), scope_reason=run.reason, revision=run.revision
-                )
+                last.update(projects=list(run.projects), scope_reason=run.reason)
                 for project in run.projects or ("?",):
                     state.setdefault("_project_tests", {})[project] = last
             if result == "passed":
@@ -221,11 +253,16 @@ class DriftDetector(Rule):
                     state.setdefault("_project_edit_times", {})[owner] = time.time()
                     state["_drift_warned_at_commit"] = False
                 edited.add(file_path)
+                if "_edits_since_summary" in state:
+                    recent = state["_edits_since_summary"]
+                    if file_path not in recent:
+                        recent.append(file_path)
                 state["last_test_run"] = False
                 state["last_edit_ts"] = time.time()
             state["edited_files"] = list(edited)
 
-        files_edited = len(state.get("edited_files", []))
+        pending = state.get("_edits_since_summary", state.get("edited_files", []))
+        files_edited = len(pending)
         last_test_run = state.get("last_test_run", True)
 
         if files_edited > threshold and not last_test_run:
@@ -236,8 +273,8 @@ class DriftDetector(Rule):
             return [
                 Violation(
                     rule_id=self.id,
-                    message=f"Edited {files_edited} files without running tests"
-                    + self._accounting(state),
+                    message=f"Edited {files_edited} files without a verified test result."
+                    + self._accounting(state, pending),
                     severity=self.severity,
                     suggestion="Consider running your test suite to catch regressions early.",
                 )
@@ -247,13 +284,16 @@ class DriftDetector(Rule):
 
     @staticmethod
     def _accounting(state: dict, pending: list[str] | None = None) -> str:
+        from agentlint.session import other_checkout_tests, test_description
+
         last = state.get("_drift_last_test")
-        reason = f" ({last['reason']})" if last and last.get("reason") else ""
         detail = (
-            f"Last recognized test #{last['fingerprint']}: {last['result']}{reason} at {last['timestamp']:.0f}. "
+            f"Last recognized test {test_description(last)}. "
             if last
             else "No test run recognized in this session/worktree. "
         )
+        if other_checkout_tests(state, state):
+            detail += "Tests observed in a different checkout cannot verify this worktree. "
         if last and "projects" in last:
             detail += "Test scope: " + (", ".join(last["projects"]) or "unknown") + ". "
             if last.get("scope_reason"):

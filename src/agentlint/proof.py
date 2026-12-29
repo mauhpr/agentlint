@@ -10,7 +10,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from agentlint.ci_changes import _git
-from agentlint.evidence import _parse_age, _passed, command_id, git_head, records
+from agentlint.evidence import (
+    _parse_age,
+    _passed,
+    command_id,
+    git_head,
+    receipt_command_id,
+    records,
+)
 from agentlint.runners import identify_runner, runner_operations, selection_limit
 from agentlint.session import session_keys
 from agentlint.verification import ProjectChanges
@@ -153,7 +160,7 @@ class Proof:
             gap = row["kind"] == "test-observation"
             if gap and row.get("command_id") != digest:
                 continue
-            if not gap and observed != command:
+            if not gap and receipt_command_id(row) != digest:
                 if (
                     not fallback
                     and isinstance(observed, str)

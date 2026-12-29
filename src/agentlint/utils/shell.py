@@ -712,13 +712,18 @@ def active_operations(command: str) -> list[Operation] | None:
     return [op for op in operations if op.kind not in {"display", "read"}]
 
 
+def invocation_words(words: list[str]) -> list[str] | None:
+    """Remove leading literal assignments before resolving env and command."""
+    index = 0
+    while index < len(words) and _ASSIGNMENT.fullmatch(words[index]):
+        index += 1
+    return unwrap_simple_command(words[index:])
+
+
 def executable_words(words: list[str]) -> list[str] | None:
     """Unwrap literal launchers without interpreting their payloads."""
-    words = words[:]
     while words:
-        while words and _ASSIGNMENT.fullmatch(words[0]):
-            words.pop(0)
-        words = unwrap_simple_command(words)
+        words = invocation_words(words)
         if not words:
             return None
         binary = words[0].rsplit("/", 1)[-1]
@@ -746,6 +751,8 @@ def executable_words(words: list[str]) -> list[str] | None:
             return None
         while words and words[0].startswith("-"):
             option = words.pop(0)
+            if option == "--":
+                break
             name, equals, _ = option.partition("=")
             if name in {
                 "--python",
@@ -768,7 +775,6 @@ def executable_words(words: list[str]) -> list[str] | None:
                 "--no-sync",
                 "--offline",
                 "--isolated",
-                "--",
             }:
                 return None
     return None

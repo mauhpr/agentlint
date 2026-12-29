@@ -13,6 +13,39 @@ def warnings(source, suffix):
 
 @pytest.mark.parametrize("suffix", ["html", "tsx", "jsx", "vue", "svelte"])
 @pytest.mark.parametrize(
+    "attribute", ['hidden aria-hidden="true"', "hidden", 'style="display:none"']
+)
+def test_ancestor_visibility_ends_before_next_field(suffix, attribute):
+    markup = f"""<main><section {attribute}>
+    <div><input tabIndex="-1" /><br /><select /></div>
+    </section>
+    <input tabIndex="-1" /></main>"""
+    assert warnings(markup, suffix) == [4]
+
+
+@pytest.mark.parametrize(
+    "markup",
+    [
+        '<div aria-hidden="true"><input tabindex="-1" /></div>',
+        '<section class="hidden"><input /></section>',
+        "<dialog><input /></dialog>",
+        "<label><span hidden>Name</span><input /></label>",
+        '<label hidden for="first">Name</label><input id="first" />',
+        "<input hidden /><input />",
+        '<section style="display:none;display:block"><textarea /></section>',
+    ],
+)
+def test_visible_or_potentially_interactive_control_still_needs_a_name(markup):
+    assert warnings(markup, "html") == [1]
+
+
+@pytest.mark.parametrize("flag,lines", [("true", []), ("false", [1]), ("pending", [1])])
+def test_jsx_visibility_requires_a_static_value(flag, lines):
+    assert warnings(f"<section hidden={{{flag}}}><input /></section>", "tsx") == lines
+
+
+@pytest.mark.parametrize("suffix", ["html", "tsx", "jsx", "vue", "svelte"])
+@pytest.mark.parametrize(
     ("markup", "lines"),
     [
         ('<label>When<input type="date" /></label>', []),

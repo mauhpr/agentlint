@@ -12,7 +12,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from agentlint.ci_changes import Change, CIScan, _git, changes
-from agentlint.evidence import TestAssessment, _parse_age, _passed, assess_test_run, git_head
+from agentlint.evidence import (
+    TestAssessment,
+    _parse_age,
+    _passed,
+    assess_test_run,
+    command_id,
+    git_head,
+    outcome,
+    receipt_command_id,
+)
 from agentlint.models import HookEvent, RuleContext
 from agentlint.project_tests import project_of, scoped, suite_commands, test_projects, triggers
 from agentlint.session import operation_workspace
@@ -125,10 +134,8 @@ class ProjectChanges:
                     key: receipt.get(key)
                     for key in ("created_at", "git_sha", "agent_id", "producer", "capture")
                 }
-                verified["command_id"] = hashlib.sha256(
-                    str(receipt.get("command", "")).encode()
-                ).hexdigest()[:12]
-                if commands:
+                verified["command_id"] = receipt_command_id(receipt)[:12]
+                if commands and receipt["command"] != "[redacted]":
                     verified["command"] = receipt["command"]
             elif not stamp:
                 reason = "Cannot verify the contents or revision of this snapshot"
@@ -236,6 +243,12 @@ def observe_run(context, call_id: str | None = None) -> ScopedRun | None:
     )
     pending = state.setdefault("_pending_test_inputs", {})
     now = time.time()
+    # A process handle can precede the final result for the same tool ID.
+    # Keep the original snapshot until a terminal event arrives.
+    if context.event == HookEvent.POST_TOOL_USE and outcome(
+        failed_event=False, tool_response=context.tool_response
+    ) in {"running", "awaiting_approval"}:
+        return ScopedRun(assessment, projects, git_head(root), {}, assessment.reason)
     previous = pending.pop(key, None)
     stale = previous and not 0 <= now - previous["started"] <= _parse_age(settings.get("max_age"))
     if context.event == HookEvent.PRE_TOOL_USE:
@@ -377,6 +390,7 @@ def matching_receipt(
     """A legacy receipt is still visible, but cannot establish project coverage."""
     if not fingerprint or not head:
         return None
+    registered = {command_id(cmd): cmd for cmd in commands}
     for row in receipts:
         stamps = row.get("project_snapshots")
         if (
@@ -387,12 +401,13 @@ def matching_receipt(
             and isinstance(row.get("projects"), list)
             and project in row["projects"]
             and isinstance(row.get("command"), str)
-            and (not commands or row["command"] in commands)
+            and (not commands or receipt_command_id(row) in registered)
             and isinstance(stamps, dict)
             and stamps.get(project) == fingerprint
         ):
             if inputs is not None:
-                expected = inputs.requirement_stamp(row["command"], head)
+                command = registered.get(receipt_command_id(row), row["command"])
+                expected = inputs.requirement_stamp(command, head)
                 if expected is None or (
                     expected
                     and (

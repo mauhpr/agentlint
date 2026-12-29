@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## v2.18.0 (2026-12-29) — Session review and test activity
+
+- Use `agentlint report --summary --last` to see completed edits, test outcomes, blocked actions, security flags and measured hook time. Use `agentlint feedback ID --last --outcome false-positive` to label an intervention locally. Applied suggestions and prevented mistakes require explicit feedback. Labels never change policy or approvals.
+- Use `agentlint ci --last` or `--session-id SESSION` to separate pre-existing work from observed and unattributed changes. Errors stay visible, repeated size notices get a short summary and `--show-all` expands the full report. JSON retains every finding and its Git status.
+- Recognize literal shell and uv wrappers, unittest, Playwright, Cypress and configured browser scripts. A passing text summary can explain test activity while the commit reminder and proof requirements remain in place. Test receipts redact inline environment assignments.
+- Inspect read-only Python snippets inside supported launchers and quoted stdin. A separate operation after a heredoc gets its own destination check and location. Binary copy denials recommend a reviewed import or renderer.
+- Preserve the previous session snapshot when a write fails. Storage pressure produces one actionable notice. A missing safety decision denies the action.
+- Inspect the last observed test by checkout, revision, redacted command and shell status. An ambiguous grouped result explains why it earned no receipt.
+- Review every path by component and compare the tip with its first parent alongside the complete range. Keep every finding visible in review mode.
+- Check hidden HTML views and mutually exclusive JSX branches independently. Statically hidden fields no longer need a label. Negative tab order alone leaves the label check active.
+- Distinguish a Boolean URL rendering option from a literal credential and flag direct logging of unredacted database URLs. Assignment diagnostics give a redacted source span and engine version.
+- Identify new and inherited filenames, honor a JavaScript-specific convention, and check JavaScript and TypeScript imports against syntax-aware references.
+
 ## v2.17.1 (2026-12-28) — More precise hook decisions and review evidence
 
 - The secret guard recognizes complete Node crypto initializers and narrow field reads from environment files. Pasted values, literal fallbacks and additional assignments still get checked.
