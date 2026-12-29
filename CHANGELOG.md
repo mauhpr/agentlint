@@ -7,6 +7,7 @@
 - Recognize the Java `-cp` classpath option and a quoted, literal `readlink` lookup inside a shell test. Actual copies, redirects and unresolved substitutions still receive write checks.
 - Resolve supported `uv` options on either side of `run` when matching tests to a checkout. Honor the child runner's directory and withhold receipts for ambiguous nested launches or missing exit status.
 - Keep ignored, untracked files in known test report directories out of the drift count. Tracked paths, pending deletions and edits that Git cannot verify still count.
+- Protect concurrent approval observations, session reviews and trial records from competing database writers. Initializing the approval store and recording its first observation now share one transaction.
 
 ## v2.18.1 (2026-12-29) — Rendered lists and review context
 

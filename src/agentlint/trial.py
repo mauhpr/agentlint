@@ -8,12 +8,13 @@ import os
 import re
 import sqlite3
 from collections import Counter
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 
 from agentlint.ci_changes import _git
 from agentlint.forecast import forecast
 from agentlint.history import job_history
 from agentlint.session import _cache_dir
+from agentlint.utils.cache_db import cache_writer
 
 OUTCOMES = {
     "confirmed-correction": "confirmed_corrections",
@@ -212,15 +213,11 @@ def _ledger(root: str):
     common = os.fsdecode(
         _git(root, "rev-parse", "--path-format=absolute", "--git-common-dir").rstrip(b"\n")
     )
-    path = _cache_dir() / "trial.sqlite3"
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.close(os.open(path, os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600))
-    with closing(sqlite3.connect(path, timeout=2)) as db, db:
+    with cache_writer(_cache_dir() / "trial.sqlite3", timeout=2) as db:
         db.execute(
             "CREATE TABLE IF NOT EXISTS notes (repo TEXT, pr INTEGER, tip TEXT, draft INTEGER, "
             "run INTEGER, data TEXT, PRIMARY KEY(repo,pr,tip,draft), UNIQUE(repo,run))"
         )
-        db.execute("BEGIN IMMEDIATE")
         yield db, _hash(common)
 
 
