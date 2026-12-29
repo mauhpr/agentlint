@@ -21,7 +21,7 @@ _BLOCKED_RE = re.compile(r"(^|/)\.env(\.local|\.production|\.staging|\.developme
 # Fallback for unmodelled syntax such as heredocs and interpreter bodies.
 _BASH_ENV_TARGET_RE = re.compile(
     r"""(?:"""
-    r""">+[ \t]*|tee[ \t]+(?:-a[ \t]+)?|(?:cp|mv)[ \t]+[^\s;&|]+[ \t]+|"""
+    r""">+[ \t]*|tee[ \t]+(?:-a[ \t]+)?|(?<!-)(?:cp|mv)[ \t]+[^\s;&|]+[ \t]+|"""
     r"""sed[ \t]+(?:[^;&|\n]*[ \t])?(?:-[Enrbsuz]*[iI]\S*|--in-place\S*)[ \t]+"""
     r"""(?:(?:'[^']*'|"[^"]*"|[^\s'";&|]+)[ \t]+)*"""
     r""")['"]?"""

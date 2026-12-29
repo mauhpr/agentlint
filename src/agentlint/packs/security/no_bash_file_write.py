@@ -505,6 +505,11 @@ _DEFAULT_SAFE_PATTERNS = [
 # descriptor duplication or close. A pathname such as >&2log still opens a file.
 _FD_DUPLICATION = re.compile(r"(?<!>)>&[ \t]*(?:[0-9]+|-)(?=$|[\s;&|)])")
 
+# Bare copy and move commands in opaque shell bodies. A launcher option
+# such as java -cp is not an executable. Keep redirects independent.
+_COPY = re.compile(r"(?<!\bgit )(?<!-)\bcp\s+\S+\s+(\S+)")
+_MOVE = re.compile(r"(?<!\bgit )(?<!-)\bmv\s+\S+\s+(\S+)")
+
 # Each tuple: (compiled_regex, human-readable label).
 _WRITE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # cat/echo/printf redirecting to a file.
@@ -514,10 +519,8 @@ _WRITE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\btee\s+(?:-a\s+)?(\S+)"), "tee"),
     # sed -i (in-place edit).
     (re.compile(r"\bsed[ \t]+(?:[^;&|\n]*[ \t])?(?:-[Enrbsuz]*[iI]\S*|--in-place\S*)\s"), "sed -i"),
-    # cp — copying to a target (exclude git cp).
-    (re.compile(r"(?<!\bgit )\bcp\s+\S+\s+(\S+)"), "cp"),
-    # mv — moving to a target (exclude git mv which is a VCS rename).
-    (re.compile(r"(?<!\bgit )\bmv\s+\S+\s+(\S+)"), "mv"),
+    (_COPY, "cp"),
+    (_MOVE, "mv"),
     # perl -pi -e (in-place edit).
     (re.compile(r"\bperl\s+.*-[a-zA-Z]*p[a-zA-Z]*i"), "perl -pi -e"),
     # awk outputting to a file (exclude fd redirects).
@@ -544,10 +547,8 @@ _TARGET_EXTRACTORS: list[re.Pattern[str]] = [
     re.compile(r"(?<!\d)>{1,2}\s*(\S+)"),
     # tee file
     re.compile(r"\btee\s+(?:-a\s+)?(\S+)"),
-    # cp src dest (exclude git cp)
-    re.compile(r"(?<!\bgit )\bcp\s+\S+\s+(\S+)"),
-    # mv src dest (exclude git mv)
-    re.compile(r"(?<!\bgit )\bmv\s+\S+\s+(\S+)"),
+    _COPY,
+    _MOVE,
     # dd of=file
     re.compile(r"\bdd\b.*\bof=(\S+)"),
     # sed -i '' 's/old/new/' filename (macOS) or sed -i 's/old/new/' filename (Linux)

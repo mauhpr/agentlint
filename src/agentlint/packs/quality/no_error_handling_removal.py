@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import re
-import subprocess
 from pathlib import Path
 
 from agentlint.core.analysis import binding_counts, scoped_statements
@@ -18,6 +17,7 @@ from agentlint.packs.quality.guard_sites import (
     local_sites,
     match_sites,
 )
+from agentlint.utils.git import ignored_output
 
 _FILE_TOOLS = {"Write", "Edit"}
 
@@ -230,36 +230,12 @@ def _is_code_file(path: str) -> bool:
     return path.endswith((".py", *JS_TS_EXTENSIONS, *NATIVE_HANDLERS))
 
 
-def _ignored_test_output(context: RuleContext) -> bool:
-    """Limit cleanup to untracked scratch output with no pending Git change."""
-    path = context.relative_file_path
-    if not path or not {"test-results", "test-output", "tmp", ".tmp"}.intersection(
-        Path(path).parts[:-1]
-    ):
-        return False
-    try:
-        # check-ignore excludes indexed files. A staged deletion can also
-        # disappear from the index, so check that case separately.
-        for args in (
-            ("check-ignore", "--quiet", "--", "./" + path),
-            ("--literal-pathspecs", "diff", "--cached", "--quiet", "--no-ext-diff", "--", path),
-        ):
-            result = subprocess.run(
-                ["git", *args],
-                cwd=context.project_dir,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=1,
-            )
-            if result.returncode:
-                return False
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return True
-
-
 def _deleted_file(context: RuleContext, rule: Rule, line: int, count: int) -> list[Violation]:
-    if _ignored_test_output(context):
+    if ignored_output(
+        context.project_dir,
+        context.relative_file_path or "",
+        {"test-results", "test-output", "tmp", ".tmp"},
+    ):
         return []
     return [
         Violation(

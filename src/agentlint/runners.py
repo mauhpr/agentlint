@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import re
 import shlex
+from pathlib import Path
 
 from agentlint.runner_shell import runner_operations, shell_reliable
-from agentlint.utils.shell import executable_words, invocation_words
+from agentlint.utils.shell import executable_words, invocation_words, resolve_launcher
 
 _RUN_WRAPPERS = {
     ("poetry", "run"),
@@ -67,7 +68,6 @@ def _strip_wrappers(words: list[str]) -> list[str]:
 
 
 _DIRECTORY_OPTIONS = {
-    "uv": {"--directory"},
     "npm": {"--prefix"},
     "yarn": {"--cwd"},
     "pnpm": {"--dir", "-C"},
@@ -80,26 +80,30 @@ _DIRECTORY_OPTIONS = {
 
 def runner_directory(binary: str, args: list[str]) -> str | None:
     """Return '.' for no override and None for an ambiguous directory selection."""
+    if binary == "uv":
+        result = resolve_launcher([binary, *args])
+        if not result or result[1] is None:
+            return None
+        command, directory = result
+        binary, args = Path(command[0]).name, command[1:]
+    else:
+        directory = "."
     options = _DIRECTORY_OPTIONS.get(binary)
     if not options:
-        return "."
-    if binary == "uv" and args[:1] == ["run"]:
-        # Arguments following the wrapped executable belong to that executable.
-        args = args[1:]
-        args = args[: len(args) - len(_skip_options(args))]
-    directory = None
+        return directory
+    override = None
     words = iter(args)
     for word in words:
         if word == "--":
             break
         option, equals, value = word.partition("=")
         if option in options:
-            if directory is not None:
+            if override is not None:
                 return None
-            directory = value if equals else next(words, "")
-            if not directory or directory.startswith("-"):
+            override = value if equals else next(words, "")
+            if not override or override.startswith("-"):
                 return None
-    return directory or "."
+    return str(Path(directory) / override) if override is not None else directory
 
 
 _NON_EXECUTION = {

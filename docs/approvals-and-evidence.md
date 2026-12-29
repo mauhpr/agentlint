@@ -157,6 +157,13 @@ The parser also recognizes `python -m unittest`, `npx playwright test` and
 `smoke.py` or `make smoke` alone gives a configuration hint. A registered
 suite still requires its exact command, including the launcher.
 
+For example, `uv --directory ui run --quiet npx playwright test` runs in
+`ui`. AgentLint uses the checkout containing that directory and records
+its revision and the reported exit status. `uv --project ui` selects the
+Python project without changing the working directory. A child option such
+as `npm --prefix docs` is relative to the launch directory. A second nested
+`uv run`, an unknown option or a missing exit status cannot establish proof.
+
 Only a confirmed pass can write a test receipt or clear the commit reminder. Collection,
 listing and dry runs are excluded. Display commands, background jobs, recovery
 such as `pytest || true` and pipelines without verified pipefail cannot prove
@@ -296,6 +303,12 @@ A standalone `cat <<'EOF'` with one quoted delimiter is stdin data, not a
 file write. `python3 - <<'PY'` uses the Python syntax checker for its literal
 body. Shell operations after the closing delimiter, unknown interpreter syntax,
 writes and opaque Python operations do not gain a read-only exemption.
+
+The shell guard recognizes `java -cp . -version` as a classpath check.
+In a `test` or `[ ... ]` comparison it accepts a single quoted lookup such as
+`test "$(readlink link)" = "file.txt"` with a literal path. Variables, nested
+commands and redirects inside the lookup remain unsupported. A separate copy
+or output redirect still receives its own write check.
 
 For a project-local evidence directory, configure narrow `no-bash-file-write`
 `allow_paths` globs rather than disabling the rule or whitelisting an entire

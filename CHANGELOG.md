@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## v2.18.2 (2026-12-29) — Shell comparisons and test evidence
+
+- Recognize the Java `-cp` classpath option and a quoted, literal `readlink` lookup inside a shell test. Actual copies, redirects and unresolved substitutions still receive write checks.
+- Resolve supported `uv` options on either side of `run` when matching tests to a checkout. Honor the child runner's directory and withhold receipts for ambiguous nested launches or missing exit status.
+- Keep ignored, untracked files in known test report directories out of the drift count. Tracked paths, pending deletions and edits that Git cannot verify still count.
+
 ## v2.18.1 (2026-12-29) — Rendered lists and review context
 
 - Check the collection rendered by a JSX map. A different list or a length check before filtering no longer hides a missing empty state. Recognize nonempty literals, local constants, static object entries and required tuple elements.

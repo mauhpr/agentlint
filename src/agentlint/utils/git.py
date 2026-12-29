@@ -10,6 +10,38 @@ from pathlib import Path
 logger = logging.getLogger("agentlint")
 
 
+def ignored_output(project_dir: str, path: str | Path, directories: set[str]) -> bool:
+    """Require an ignored, untracked file in a known output folder in this checkout."""
+    candidate = Path(path)
+    if candidate.is_absolute():
+        try:
+            candidate = candidate.relative_to(project_dir)
+        except ValueError:
+            return False
+    if ".." in candidate.parts or not directories.intersection(candidate.parts[:-1]):
+        return False
+    path = candidate.as_posix()
+    try:
+        # check-ignore excludes indexed files. A staged deletion can also
+        # disappear from the index, so check that case separately.
+        for args in (
+            ("check-ignore", "--quiet", "--", "./" + path),
+            ("--literal-pathspecs", "diff", "--cached", "--quiet", "--no-ext-diff", "--", path),
+        ):
+            result = subprocess.run(
+                ["git", *args],
+                cwd=project_dir,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=1,
+            )
+            if result.returncode:
+                return False
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
 def get_changed_files(project_dir: str) -> list[str]:
     """Get list of files changed (staged + unstaged) vs HEAD, plus untracked files."""
     root = Path(project_dir)
