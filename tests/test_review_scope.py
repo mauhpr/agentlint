@@ -41,6 +41,50 @@ def review(root, base="trunk"):
     return scope
 
 
+def test_component_reviews_cover_every_path_and_tip_without_feature_guesses(root):
+    git(root, "rm", "app.py")
+    (root / "art.mp4").write_bytes(b"binary\0")
+    commit(
+        root,
+        {
+            "src/new/api/item.py": "value=1\n",
+            "src/new/api/tests/test_item.py": "from item import value\n\ndef test_value(): assert value == 1\n",
+            "docs/notes.md": "first\n",
+            "views/test-panel.js": "export const value = 42\n",
+        },
+    )
+    git(root, "branch", "middle")
+    commit(root, {"docs/notes.md": "second\n"})
+    result = GitRepo().scan(root, "--diff", "trunk...HEAD", "--stack-parent", "middle")
+    scope = result["review_scope"]
+    assert not scope["groups"] and not scope["advisory"]
+    first, *rest = scope["component_reviews"]
+    assert first["component"] == "src/new/api" and first["source"] == "project"
+    assert first["includes_source_and_tests"] and first["file_count"] == 2
+    assert all(not row["includes_source_and_tests"] for row in rest)
+    assert sorted(p for row in [first, *rest] for p in row["files"]) == scope["ungrouped_files"]
+    assert scope["total_count"] == 6
+    assert sum(row["finding_count"] for row in [first, *rest]) == len(result["violations"]) > 0
+    assert scope["immediate_parent"]["file_count"] == 1
+    assert scope["immediate_parent"]["components"] == {"docs": ["docs/notes.md"]}
+    assert not scope["immediate_parent"]["files"]
+    assert scope["stack"]["ranges"][0]["components"]["."] == ["app.py", "art.mp4"]
+
+
+def test_review_scope_keeps_every_size_and_existing_finding_expanded(tmp_path):
+    GitRepo()._run_ci(tmp_path, config="packs: [quality]\n", files={"prior-file.js": "start()\n"})
+    commit(
+        tmp_path, {"prior-file.js": "end()\n", **{f"item{i}.js": "run()\n" * 210 for i in range(7)}}
+    )
+    text = CliRunner().invoke(
+        main, ["ci", "--project-dir", str(tmp_path), "--diff", "HEAD^...HEAD", "--review-scope"]
+    )
+    assert text.exit_code == 0, text.output
+    assert "prior-file.js" in text.output and "collapsed" not in text.output
+    assert all(f"item{i}.js" in text.output for i in range(7))
+    assert "tip vs first parent" in text.output and "8 paths" in text.output
+
+
 def test_stack_uses_immediate_target_and_recomputes_after_retarget(root):
     commit(
         root,

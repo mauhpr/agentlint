@@ -3,12 +3,61 @@
 from __future__ import annotations
 
 import re
+from collections import defaultdict
 
 from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.frontend._helpers import _WRITE_TOOLS, is_frontend_file
+from agentlint.packs.frontend.markup import Markup, _style
 
-_HEADING_RE = re.compile(r"<h([1-6])\b", re.IGNORECASE)
+
+def _jsx_context(node):
+    """Different returns and opposite arms of a conditional cannot render together."""
+    choices = []
+    while node is not None and node.parent is not None:
+        parent = node.parent
+        if parent.type in {"return_statement", "arrow_function"}:
+            return parent.start_byte, tuple(choices)
+        if parent.type == "ternary_expression":
+            choices.append((parent.start_byte, node.start_byte))
+        node = parent
+    return None, tuple(choices)
+
+
+class _Headings(Markup):
+    def __init__(self):
+        super().__init__()
+
+        self.outlines = defaultdict(dict)
+        self.headings = []
+
+    def hidden(self, tag, attrs):
+        # Inactive screens still get a complete, independent outline.
+        return (
+            tag == "template"
+            or tag == "dialog"
+            and "open" not in attrs
+            or attrs.get("aria-hidden", "").lower() == "true"
+            or super().hidden(tag, attrs)
+            or _style(attrs).get("visibility") == "hidden"
+        )
+
+    def visit(self, tag, attrs, line, node, scope):
+        if not re.fullmatch(r"h[1-6]", tag):
+            return
+        component, choices = _jsx_context(node)
+        outline = self.outlines[scope, component]
+        active = dict(choices)
+        compatible = [
+            value
+            for path, value in outline.items()
+            if all(active.get(key, branch) == branch for key, branch in path)
+        ]
+        level = int(tag[1])
+        count = max((entry[2] for entry in compatible), default=0) + (level == 1)
+        previous = max(compatible)[1] if compatible else None
+        self.headings.append((level, line, count, previous))
+        outline[choices] = (len(self.headings), level, count)
 
 
 class A11yHeadingHierarchy(Rule):
@@ -33,17 +82,10 @@ class A11yHeadingHierarchy(Rule):
 
         max_h1 = get_rule_setting(context.config, self.id, "max_h1", 1)
         violations: list[Violation] = []
-        headings: list[tuple[int, int]] = []  # (level, line_num)
-
-        for line_num, line in enumerate(content.splitlines(), start=1):
-            for match in _HEADING_RE.finditer(line):
-                level = int(match.group(1))
-                headings.append((level, line_num))
-
-        # Check multiple h1
-        h1_lines = [ln for lvl, ln in headings if lvl == 1]
-        if len(h1_lines) > max_h1:
-            for ln in h1_lines[max_h1:]:
+        parser = _Headings()
+        parser.read(content, context.file_path)
+        for level, ln, count, previous in parser.headings:
+            if level == 1 and count > max_h1:
                 violations.append(
                     Violation(
                         rule_id=self.id,
@@ -51,23 +93,18 @@ class A11yHeadingHierarchy(Rule):
                         severity=self.severity,
                         file_path=context.file_path,
                         line=ln,
-                        suggestion="Use only one <h1> per page for proper document outline.",
+                        suggestion="Use only one <h1> per visible screen.",
                     )
                 )
-
-        # Check skipped heading levels
-        for i in range(1, len(headings)):
-            prev_level = headings[i - 1][0]
-            curr_level, curr_line = headings[i]
-            if curr_level > prev_level + 1:
+            if previous and level > previous + 1:
                 violations.append(
                     Violation(
                         rule_id=self.id,
-                        message=f"Skipped heading level: h{prev_level} to h{curr_level}",
+                        message=f"Skipped heading level: h{previous} to h{level}",
                         severity=self.severity,
                         file_path=context.file_path,
-                        line=curr_line,
-                        suggestion=f"Add an <h{prev_level + 1}> between <h{prev_level}> and <h{curr_level}>.",
+                        line=ln,
+                        suggestion=f"Add an <h{previous + 1}> between <h{previous}> and <h{level}>.",
                     )
                 )
 

@@ -147,13 +147,25 @@ commands as literal argument prefixes. Include the interpreter when you use one.
 
 ```yaml
 evidence:
-  test_commands: ["mobile/check.py", "python mobile/check.py"]
+  test_commands: ["mobile/check.py", "python mobile/check.py", "uv run --frozen python smoke.py"]
 ```
 
-Only a confirmed pass can write a test receipt or clear a reminder. Collection,
+Literal `uv run`, environment assignments and single shell wrappers such as
+`bash -lc 'uv run --frozen python -m pytest -q'` work with standard runners.
+The parser also recognizes `python -m unittest`, `npx playwright test` and
+`npx cypress run`. Register custom browser scripts explicitly. A name like
+`smoke.py` or `make smoke` alone gives a configuration hint. A registered
+suite still requires its exact command, including the launcher.
+
+Only a confirmed pass can write a test receipt or clear the commit reminder. Collection,
 listing and dry runs are excluded. Display commands, background jobs, recovery
 such as `pytest || true` and pipelines without verified pipefail cannot prove
 success. A host reporting only completion leaves the result unknown.
+An unambiguous passing summary from pytest, unittest or Playwright counts
+as observed activity for the unscoped mid-session nudge. Text alone cannot
+verify a suite. The [session report](session-review.md) shows the distinction.
+When a test invocation includes an inline environment assignment, its receipt
+uses a command fingerprint and a redacted display value.
 
 You can save the runner's exit code immediately, show the end of a log,
 and return that exact code from a shell script.
@@ -188,6 +200,29 @@ Native agent IDs take precedence over the optional `AGENTLINT_AGENT_ID`
 fallback. Without an ID, attribution remains unknown. A literal `cd`, Git
 `-C`, a tool working directory or a package-manager directory option can
 select another worktree.
+
+The latest observation for each actor is in `session_last_tests`. It includes
+the matched worktree, observed revision, command label, fingerprint, shell
+exit code and result. Ordinary runner flags are visible. Other arguments
+and selectors are redacted. An unknown exit code stays unknown. A run in
+another checkout can explain a missing match without sharing its files or
+transferring credit.
+
+A single group such as `(cd api && uv run pytest -q) >run.log 2>&1`
+preserves the runner's status. If a log reader follows, return the saved
+status to the host.
+
+```sh
+(cd api && uv run pytest -q) >run.log 2>&1
+rc=$?
+tail -n 10 run.log
+exit "$rc"
+```
+
+Run each suite in its own invocation. When multiple groups share an exit
+status or a later command masks the result, the first recognized group
+can explain an unknown observation. It earns no receipt. A subsequent
+status read cannot complete or replace the test.
 
 A passing receipt must match the session, agent, worktree and current commit
 and be newer than the last edit to satisfy the drift check. Sessionless external

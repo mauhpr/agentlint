@@ -179,7 +179,7 @@ def impact(
         working = ProjectChanges(root, settings)
         working.checkout()
         aligned = selected.files == working.files
-    scope = review.report([]) if review else {}
+    scope = review.report(None) if review else {}
     _stack(scope, rules)
     suites = proof.suites()
     requirements = _requirements(rules, paths, suites, proof)
@@ -335,6 +335,15 @@ def render(report: dict) -> str:
     else:
         lines.append("Expected CI unknown. Supply --forecast with selector JSON.")
     scope = report["review_scope"]
+    if rows := scope.get("component_reviews"):
+        lines.append("Component reviews · confirm build and deployment boundaries")
+        for row in rows:
+            note = " · includes source and tests" if row["includes_source_and_tests"] else ""
+            lines.append(f"  {row['component']!r} · {row['file_count']} paths{note}")
+    if (parent := scope.get("immediate_parent")) and parent["status"] == "complete":
+        lines.append(
+            f"Tip vs first parent · {parent['file_count']} paths (+{parent['added']} -{parent['removed']})"
+        )
     if stack := scope.get("stack"):
         lines.append(f"{len(stack['ranges'])} reviews · {len(stack['shared_files'])} shared paths")
         lines.append(scope["recommendation"])

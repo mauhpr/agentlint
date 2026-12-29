@@ -13,6 +13,11 @@ Check the rule ID, severity, operation, and policy source.
 Under standard severity, an ERROR can deny a pre-tool action; a WARNING provides advice.
 A post-tool finding reports on work that has already happened.
 
+Use `agentlint report --summary --last` to find a recent decision ID.
+`agentlint feedback ID --outcome false-positive --last` records your
+assessment in the [local session review](../session-review.md). It leaves
+the rule and approval policy in force.
+
 ```bash
 agentlint status
 agentlint doctor
@@ -22,7 +27,29 @@ agentlint doctor
 If a workspace or organization policy owns the finding, review it with the person who maintains that policy.
 Local approvals and exceptions cannot relax required or organization rules.
 
+For a credential assignment, check the redacted span. The start is the
+first character in the match and the end is the first character after it.
+Lines and columns start at one. The source identifies a shell input, edit
+fragment or file. A Python Boolean keyword such as `hide_password=False`
+alone is an option. Sending a URL rendered that way to standard output or
+a logger can expose credentials. Keep redaction enabled for output.
+The check covers direct calls and simple local assignments. It cannot trace
+every transformation or custom logging wrapper.
+
 ## 2. Check whether the suggested correction fits
+
+For literal Python stdin, quote the delimiter and put its terminator on
+a separate line. AgentLint checks the following shell operations
+independently. A segment number and line can identify a later copy or an
+unresolved destination without printing the program. Use a literal scratch
+path for temporary output. Import a maintained video, font or image through
+the project's reviewed binary workflow or trusted renderer.
+
+The form-label rule ignores controls inside a statically hidden ancestor,
+including `hidden` and inline `display: none`. Negative tab order or
+`aria-hidden` alone can still leave an interactive field. Give a visible
+control a name. Keep controls in templates and dialogs labeled for when
+they become visible.
 
 For example, `max-file-size` may be right about a source module that has grown too large.
 Splitting that module can be a better response than changing the limit.

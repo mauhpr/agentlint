@@ -169,15 +169,17 @@ def test_policy_and_exemptions(suffix):
 def test_module_naming_policy(suffix):
     rule = NamingConventions()
     filename = "format-rate." + suffix
-    [notice] = rule.evaluate(write(filename))
+    [notice] = rule.evaluate(write(filename, before=None))
     assert "formatRate." + suffix in notice.suggestion
-    assert not rule.evaluate(write(filename, config={rule.id: {"typescript": "kebab-case"}}))
-    assert not rule.evaluate(write("format-rate.test." + suffix))
+    assert not rule.evaluate(
+        write(filename, before=None, config={rule.id: {"typescript": "kebab-case"}})
+    )
+    assert not rule.evaluate(write("format-rate.test." + suffix, before=None))
     assert not rule.evaluate(write("migrations/" + filename))
     config = {rule.id: {"typescript": "kebab-case"}}
-    [notice] = rule.evaluate(write("formatRate." + suffix, config=config))
+    [notice] = rule.evaluate(write("formatRate." + suffix, before=None, config=config))
     assert filename in notice.suggestion
-    [notice] = rule.evaluate(write("---." + suffix))
+    [notice] = rule.evaluate(write("---." + suffix, before=None))
     assert "example." + suffix in notice.suggestion
 
 
@@ -246,6 +248,52 @@ def test_source_checks_use_the_same_module_families(tmp_path, ext):
     ctx.config.clear()
     drift.evaluate(ctx)
     assert ctx.session_state["edited_files"] == [str(path)]
+
+
+@pytest.mark.parametrize("ext", MODULES)
+@pytest.mark.parametrize(
+    "expr,used",
+    [
+        ('{ util: "x" }', False),
+        ("row.util", False),
+        ("row?.util", False),
+        ("1", False),
+        ("'util'", False),
+        ("1 // util", False),
+        ("name=>util(name)", True),
+        ("`id ${util}`", True),
+        ('{[util]: "x"}', True),
+        ("{util}", True),
+        ("{util(){return 1}}", False),
+        ("util.value", True),
+        ("row?.[util]", True),
+        ("`util ${row.util}`", False),
+    ],
+)
+def test_property_names_are_not_local_references(ext, expr, used):
+    source = "import { util } from './lib';\nexport const label=" + expr + "\n"
+    assert _find_unused("label." + ext, source) == ([] if used else ["util"])
+
+
+@pytest.mark.parametrize(
+    "expr,expected",
+    [
+        ("export {other as data}", ["data"]),
+        ("export {data as renamed}", []),
+        ("export {data} from './other'", ["data"]),
+        ("export const x=<div data={item} />", ["data"]),
+        ("export const x=<span>{data}</span>", []),
+    ],
+)
+def test_import_alias_reference_context(expr, expected):
+    assert _find_unused("view.tsx", "import { value as data } from './lib'; " + expr) == expected
+
+
+def test_incomplete_module_does_not_claim_success():
+    ctx = write("logic.mjs", after="import { item } from 'm';\nconst v = (")
+    assert not NoDeadImports().evaluate(ctx)
+    [issue] = ctx.analysis.diagnostics
+    assert issue.status == "skipped" and issue.line == 2 and issue.rule_id == "no-dead-imports"
 
 
 def test_python_explicit_reexports_only_apply_at_module_scope():

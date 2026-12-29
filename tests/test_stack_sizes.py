@@ -126,6 +126,15 @@ def test_review_compares_range_to_tip_commit_without_guessing_stack_boundaries(t
         "status": "complete",
         "base_sha": revision(tmp_path, "parent"),
         "tip_sha": tip,
+        "paths": [path],
+        "file_count": 1,
+        "added": 3,
+        "removed": 0,
+        "binary": 0,
+        "deleted": 0,
+        "unreadable": 0,
+        "renames": {},
+        "components": {".": [path]},
         "files": {
             path: {"range": {"added": 218, "removed": 0}, "commit": {"added": 3, "removed": 0}},
             "older.kt": {

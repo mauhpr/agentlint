@@ -12,6 +12,11 @@ from fnmatch import fnmatch
 
 from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
+from agentlint.packs.universal.credential_inputs import (
+    generated_keys,
+    redacted_span,
+    url_diagnostics,
+)
 from agentlint.utils.shell import VARIABLE_REF, Operation, split_operations
 
 _WRITE_TOOLS = {"Write", "Edit"}
@@ -76,11 +81,7 @@ _SHELL_KEY = re.compile(r"\b([a-zA-Z_]\w*)[ \t]*=[ \t]*")
 _SHELL_VALUE = re.compile(
     r"""(?:"?\$\([^()\n]*\)"?|"(?:\\.|[^"\\\n])*"|'[^'\n]*'|[^\s;&|'"]+)[^\s;&|]*"""
 )
-_NODE_RANDOM = re.compile(
-    rb"""require\(\s*(['"])(?:node:)?crypto\1\s*\)\s*\.\s*"""
-    rb"""(?:randomUUID\(\s*\)|randomBytes\(\s*[1-9][0-9]{0,5}\s*\)"""
-    rb"""\s*\.\s*toString\(\s*(['"])(?:hex|base64|base64url)\2\s*\))"""
-)
+
 _SYMBOLIC_TOKEN_RE = re.compile(r"[A-Z][a-z]+(?:[A-Z][a-z]+)+")
 _NPM_AUTH_RE = re.compile(r"\b_authToken\s*=\s*['\"]?([A-Za-z0-9_-]{10,})")
 
@@ -138,45 +139,6 @@ def _is_placeholder(value: str) -> bool:
 def _has_env_ref(value: str) -> bool:
     """Return True if *value* references an environment variable."""
     return any(ref in value for ref in _ENV_REF_PATTERNS)
-
-
-def _generated_keys(command: str) -> set[int]:
-    """Identify complete Node crypto initializers, never exempt an entire program."""
-    if "require(" not in command or "random" not in command or len(command) > 65536:
-        return set()
-    from tree_sitter import Parser
-
-    from agentlint.utils.syntax import language
-
-    positions = set()
-    for op in split_operations(command) or ():
-        if op.binary != "node" or len(op.words) != 3 or op.words[1] not in {"-e", "--eval"}:
-            continue
-        source = op.words[2]
-        # Map only a verbatim program to the original shell text. Escaping or
-        # ambiguous occurrences cannot justify skipping a particular finding.
-        if not source or op.source.count(source) != 1:
-            continue
-        start = op.offset + op.source.index(source)
-        encoded = source.encode()
-        tree = Parser(language(".js")).parse(encoded)
-        # A local binding for require could change which generator is called.
-        if tree.root_node.has_error or len(re.findall(rb"\brequire\b", encoded)) != 1:
-            continue
-        for statement in tree.root_node.named_children:
-            if statement.type not in {"lexical_declaration", "variable_declaration"}:
-                continue
-            for decl in statement.named_children:
-                name = decl.child_by_field_name("name")
-                value = decl.child_by_field_name("value")
-                if (
-                    name
-                    and name.type == "identifier"
-                    and value
-                    and _NODE_RANDOM.fullmatch(value.text)
-                ):
-                    positions.add(start + len(encoded[: name.start_byte].decode()))
-    return positions
 
 
 def _env_file_read(operations: list[Operation]) -> bool:
@@ -240,16 +202,16 @@ def _runtime_lookup(value: str) -> bool:
     return bool(_SECRETS_MANAGER_START_RE.match(op.source))
 
 
-def _assignments(content: str, *, shell: bool):
+def _assignments(content: str, *, shell: bool, flags: set[int]):
     if not shell:
         for match in _KEY_VALUE_RE.finditer(content):
             if _SECRET_KEY_RE.search(match[1]) and not _has_env_ref(match[2]):
-                yield match[1], match[2], match.start()
+                yield match[1], match[2], match.start(), match.span(2)
         return
 
     # Search keys independently so a nested assignment never disappears
     # inside a command substitution. Only a complete lookup is exempt.
-    generated = _generated_keys(content)
+    generated = generated_keys(content) | flags
     for key in _SHELL_KEY.finditer(content):
         if key.start() in generated or not _SECRET_KEY_RE.search(key[1]):
             continue
@@ -262,7 +224,7 @@ def _assignments(content: str, *, shell: bool):
             continue
         if not raw.startswith("'") and _runtime_lookup(value):
             continue
-        yield key[1], value, key.start()
+        yield key[1], value, key.start(), word.span()
 
 
 def _is_db_placeholder(password: str) -> bool:
@@ -314,16 +276,26 @@ class NoSecrets(Rule):
             content = context.content_or_fragment
             file_path = context.file_path
 
-        def report(message: str, evidence: str, offset: int, suggestion: str) -> None:
+        def report(
+            message: str,
+            evidence: str,
+            offset: int,
+            suggestion: str,
+            *,
+            severity: Severity = self.severity,
+            expression: str = "credential pattern",
+            span: tuple[int, int] | None = None,
+        ) -> None:
             identity = hashlib.sha256((self.id + "\0" + evidence).encode()).hexdigest()
             violations.append(
                 Violation(
                     rule_id=self.id,
                     message=message,
-                    severity=self.severity,
+                    severity=severity,
                     file_path=file_path,
                     line=content.count("\n", 0, offset) + 1,
                     finding_id=identity,
+                    operation=redacted_span(context, content, expression, span) if span else None,
                     suggestion=suggestion,
                 )
             )
@@ -384,10 +356,25 @@ class NoSecrets(Rule):
                     match.group(),
                     match.start(),
                     "Use environment variables instead of hard-coded secrets.",
+                    expression="prefixed token",
+                    span=match.span(),
+                )
+
+        shell = context.tool_name in _BASH_TOOLS
+        flags = set()
+        if shell or (file_path and file_path.endswith((".py", ".pyw"))):
+            flags, logged = url_diagnostics(content, shell=shell)
+            for offset, call in logged:
+                report(
+                    "Unredacted database URL may expose credentials in logs",
+                    "url-log\0" + call,
+                    offset,
+                    "Keep password hiding enabled for output. Pass the full URL only to the database client.",
+                    severity=Severity.WARNING,
                 )
 
         # Check key=value secret assignments.
-        for key, value, offset in _assignments(content, shell=context.tool_name in _BASH_TOOLS):
+        for key, value, offset, span in _assignments(content, shell=shell, flags=flags):
             # Constant lexical tokens can name public symbols, such as XBRL axes.
             # Known credential prefixes remain independently checked above.
             symbolic = (
@@ -407,6 +394,8 @@ class NoSecrets(Rule):
                 "Use the tool's environment-file option or an existing environment variable."
                 if context.tool_name in _BASH_TOOLS
                 else "Use environment variables instead of hard-coded secrets.",
+                expression="dynamic lookup" if dynamic else "literal assignment",
+                span=span,
             )
 
         for match in _NPM_AUTH_RE.finditer(content):

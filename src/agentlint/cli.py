@@ -23,7 +23,7 @@ from typing import Any
 import click
 import yaml
 
-from agentlint import __version__
+from agentlint import __version__, review_store
 from agentlint import trial as review_trial
 from agentlint.adapters import get_adapter
 from agentlint.adapters._utils import resolve_command
@@ -62,7 +62,15 @@ from agentlint.packs import (
 )
 from agentlint.packs.file_patterns import JS_TS_EXTENSIONS, NATIVE_HANDLERS
 from agentlint.reporter import Reporter
-from agentlint.session import cleanup_session, load_session, save_session
+from agentlint.session import (
+    cleanup_session,
+    load_session,
+    save_session,
+    storage_full,
+    storage_guidance,
+)
+from agentlint.session_review import OUTCOMES as FEEDBACK_OUTCOMES
+from agentlint.session_review import summarize as session_summary
 from agentlint.utils.git import get_changed_files
 
 logger = logging.getLogger("agentlint")
@@ -553,7 +561,7 @@ def _edit_preview(tool_input: dict, before: str | None) -> str | None:
     return None
 
 
-def _evaluate_tool_context(context, config, rules):
+def _evaluate_tool_context(context, config, rules, *, file_checks=None):
     """Evaluate one translated tool context, retaining file evidence and exceptions."""
     session_state = context.session_state
     project_dir = context.project_dir
@@ -636,6 +644,17 @@ def _evaluate_tool_context(context, config, rules):
     start_time = time.time()
     result = engine.evaluate(context)
     elapsed_ms = (time.time() - start_time) * 1000
+    if not isinstance(result, EvaluationResult):
+        raise RuntimeError("Missing hook decision")
+    if file_checks is not None and context.file_path and context.tool_name in {"Write", "Edit"}:
+        # Capture before inline filtering. Ignored or incomplete analysis
+        # cannot count as a clean recheck of a previous recommendation.
+        completed = set(result.rule_ids_evaluated) - {
+            d.rule_id for d in result.analysis_diagnostics
+        }
+        completed.difference_update(context.analysis.skipped_rules)
+        completed.difference_update(session_state.get("suppressed_rules", []))
+        file_checks.append((context, completed, {v.rule_id for v in result.violations}))
     if preview_pending or (
         native_edit and hook_event == HookEvent.POST_TOOL_USE and context.file_content is None
     ):
@@ -695,7 +714,7 @@ def _evaluate_tool_context(context, config, rules):
     return result, elapsed_ms
 
 
-def _record_test_evidence(context) -> None:
+def _record_test_evidence(context):
     """Write a test-run receipt when a recognized test command finished."""
     if context.tool_name != "Bash" or context.event not in (
         HookEvent.POST_TOOL_USE,
@@ -703,16 +722,14 @@ def _record_test_evidence(context) -> None:
     ):
         return
     try:
-        from agentlint.evidence import assess_test, exit_status, observe_gap, write_receipt
+        from agentlint.evidence import assess_test_run, exit_status, observe_gap, write_receipt
         from agentlint.session import operation_workspace
 
         run = context.scoped_run
-        assessment = (
-            (run.assessment.command, run.assessment.result) if run else assess_test(context)
-        )
+        assessment = run.assessment if run else assess_test_run(context)
         if not assessment:
             return
-        command, result = assessment
+        command, result = assessment.command, assessment.result
         repo = operation_workspace(context, command)
         if repo and result != "passed" and run and run.projects:
             observe_gap(repo, command, run.gap, context.agent_id, run.revision)
@@ -726,7 +743,11 @@ def _record_test_evidence(context) -> None:
                 result="passed",
                 scoped_run=run,
             )
-    except Exception:
+        if repo:
+            return repo, assessment
+    except Exception as exc:
+        if storage_full(exc):
+            raise
         logger.debug("Failed to record test evidence", exc_info=True)
 
 
@@ -744,7 +765,7 @@ def _patch_violation(exc) -> Violation:
     )
 
 
-def _evaluate_tool_call(context, config, rules, *, patch: bool):
+def _evaluate_tool_call(context, config, rules, *, patch: bool, file_checks=None):
     """Evaluate a tool call, expanding apply_patch into per-file contexts when enabled.
 
     Shared by the live hook (`check`) and the read-only preview (`check-patch`)
@@ -762,7 +783,9 @@ def _evaluate_tool_call(context, config, rules, *, patch: bool):
             contexts = []
             result.violations.append(_patch_violation(exc))
     for file_context in contexts:
-        evaluated, elapsed = _evaluate_tool_context(file_context, config, rules)
+        evaluated, elapsed = _evaluate_tool_context(
+            file_context, config, rules, file_checks=file_checks
+        )
         result.violations.extend(evaluated.violations)
         result.analysis_diagnostics.extend(evaluated.analysis_diagnostics)
         result.rules_evaluated += evaluated.rules_evaluated
@@ -810,6 +833,7 @@ def check(
     replay_sample: bool,
 ):
     """Evaluate rules against a tool call from stdin."""
+    started = time.perf_counter()
     if replay_sample and not diagnostic_bundle:
         raise click.UsageError("--replay-sample requires --diagnostic-bundle PATH")
     adapter_obj = _resolve_adapter(adapter)
@@ -862,6 +886,7 @@ def check(
     if adapter_obj.platform_name in {"claude", "codex"}:
         _bind_native_session(native, adapter_obj.platform_name)
 
+    storage_error = None
     # Prove coverage: record that this agent's hook really reached AgentLint.
     try:
         from agentlint.coverage import record_heartbeat
@@ -873,8 +898,11 @@ def check(
             project_dir=project_dir,
             version=__version__,
         )
-    except Exception:
-        logger.debug("Failed to record hook heartbeat", exc_info=True)
+    except Exception as exc:
+        if storage_full(exc):
+            storage_error = exc
+        else:
+            logger.debug("Failed to record hook heartbeat", exc_info=True)
 
     try:
         config = load_config(project_dir)
@@ -897,13 +925,17 @@ def check(
 
     rules_config = config.hook_rules
 
-    # Load persisted session state
-    session_state = load_session()
-
     from agentlint.session import agent_drift_key
 
     agent_id = native.get("agent_id")
     drift_key = agent_drift_key(agent_id) if isinstance(agent_id, str) and agent_id else None
+    read_error = None
+    try:
+        session_state = load_session(strict=True)
+        drift_state = load_session(drift_key, strict=True) if drift_key else None
+    except OSError as exc:
+        read_error = exc
+        session_state, drift_state = {}, None
     tool_name, tool_input = native["tool_name"], native["tool_input"]
     context = RuleContext(
         event=hook_event,
@@ -921,7 +953,7 @@ def check(
         agent_transcript_path=raw.get("agent_transcript_path"),
         agent_type=raw.get("agent_type"),
         agent_id=agent_id,
-        drift_state=load_session(drift_key) if drift_key else None,
+        drift_state=drift_state,
         agent_platform=adapter_obj.platform_name,
         working_directory=working_directory,
         tool_response=native.get("tool_response")
@@ -929,14 +961,46 @@ def check(
         else None,
     )
 
-    if tool_name == "Bash" and (config.projects or config.evidence.get("suites")):
-        from agentlint.verification import observe_run
+    file_checks = []
+    evaluated = False
+    try:
+        if read_error:
+            raise read_error
+        if tool_name == "Bash" and (config.projects or config.evidence.get("suites")):
+            from agentlint.verification import observe_run
 
-        context.scoped_run = observe_run(context, native.get("tool_use_id"))
-
-    result, elapsed_ms = _evaluate_tool_call(
-        context, config, rules, patch=adapter_obj.platform_name == "codex"
-    )
+            context.scoped_run = observe_run(context, native.get("tool_use_id"))
+        evaluation = _evaluate_tool_call(
+            context,
+            config,
+            rules,
+            patch=adapter_obj.platform_name == "codex",
+            file_checks=file_checks,
+        )
+        if not evaluation or not isinstance(evaluation[0], EvaluationResult):
+            raise RuntimeError("Missing hook decision")
+        result, elapsed_ms = evaluation
+        evaluated = True
+    except (OSError, sqlite3.Error, RuntimeError) as exc:
+        # A missing decision must use the adapter's denial protocol. Never
+        # replace the last good state with a partial or failed evaluation.
+        elapsed_ms = 0.0
+        file_checks.clear()
+        action = (
+            storage_guidance(exc)
+            if read_error or storage_full(exc)
+            else "Run agentlint doctor and retry."
+        )
+        result = EvaluationResult(
+            violations=[
+                Violation(
+                    rule_id="hook-evaluation",
+                    severity=Severity.ERROR,
+                    message="Safety checks could not complete. No approval issued.",
+                    suggestion=action,
+                )
+            ]
+        )
     try:
         adapter_obj.observe_activity(
             agent_event,
@@ -946,9 +1010,17 @@ def check(
                 v.rule_id for v in result.violations if v.severity == Severity.ERROR
             ),
         )
-    except (OSError, ValueError, TypeError, sqlite3.Error):
-        logger.warning("Activity observation unavailable; host state unknown")
-    _record_test_evidence(context)
+    except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
+        if storage_full(exc):
+            storage_error = exc
+        else:
+            logger.warning("Activity observation unavailable; host state unknown")
+    test_run = None
+    if evaluated:
+        try:
+            test_run = _record_test_evidence(context)
+        except (OSError, sqlite3.Error) as exc:
+            storage_error = exc
     timing = session_state.setdefault("_hook_timing", {"total_ms": 0.0, "count": 0})
     timing["total_ms"] += elapsed_ms
     timing["count"] += 1
@@ -1022,13 +1094,57 @@ def check(
 
                 enqueue_event(recording_event, session_key=session_key, config=config)
                 trigger_background_flush(config=config)
-    except Exception:
-        logger.warning("Failed to write recording event", exc_info=True)
+    except Exception as exc:
+        if storage_full(exc):
+            storage_error = exc
+        else:
+            logger.warning("Failed to write recording event", exc_info=True)
 
     # Persist session state after evaluation (rules may have mutated it)
-    save_session(session_state)
-    if drift_key and context.drift_state:
-        save_session(context.drift_state, drift_key)
+    if evaluated:
+        try:
+            save_session(session_state)
+            if drift_key and context.drift_state:
+                save_session(context.drift_state, drift_key)
+        except OSError as exc:
+            storage_error = exc
+    decision_id = None
+    if result.is_blocking or diagnostic_bundle:
+        from uuid import uuid4
+
+        decision_id = uuid4().hex[:12]
+    try:
+        from agentlint.session_review import record
+
+        decision_id = (
+            record(
+                context,
+                result,
+                rules,
+                file_checks,
+                started=started,
+                decision_id=decision_id,
+                call_id=native.get("tool_use_id"),
+                test_run=test_run,
+            )
+            or decision_id
+        )
+    except Exception as exc:
+        # Diagnostics must never change a policy result or corrupt hook JSON.
+        if storage_full(exc):
+            storage_error = exc
+        else:
+            logger.debug("Session review unavailable", exc_info=True)
+
+    if storage_error and evaluated:
+        result.violations.append(
+            Violation(
+                rule_id="session-storage",
+                severity=Severity.INFO,
+                message="Could not save all session activity. Recent history may be incomplete.",
+                suggestion=storage_guidance(storage_error),
+            )
+        )
 
     # Determine formatter: adapter default or explicit --format override
     formatter = adapter_obj.formatter
@@ -1064,15 +1180,11 @@ def check(
         )
         if pending:
             output = formatter.add_activity_context(output, agent_event, pending)
-    decision_id = None
-    if result.is_blocking or diagnostic_bundle:
-        from uuid import uuid4
 
-        decision_id = uuid4().hex[:12]
-        if result.is_blocking and output:
-            from agentlint.diagnostics import label_denial
+    if result.is_blocking and output:
+        from agentlint.diagnostics import label_denial
 
-            output = label_denial(output, adapter_obj.platform_name, __version__, decision_id)
+        output = label_denial(output, adapter_obj.platform_name, __version__, decision_id)
     if adapter_obj.platform_name == "codex" and output_format is None:
         from agentlint.diagnostics import validate_codex_output
 
@@ -1171,6 +1283,17 @@ def check_patch(patch_file, project_dir: str | None, cwd: str | None, as_json: b
             for line in PlainJsonFormatter()._format_violation_lines(result.violations):
                 click.echo(f"  {line}")
     sys.exit(1 if blocked else 0)
+
+
+def _print_last_test(group: dict):
+    from agentlint.session import test_description
+
+    if last := group.get("last_test"):
+        click.echo(
+            f"  Last test · {group['agent_id'] or 'unknown agent'} · {test_description(last)}"
+        )
+    if group.get("other_checkout_tests"):
+        click.echo("  Tests observed in a different checkout cannot verify this worktree.")
 
 
 def _print_test_reasons(reasons: dict) -> None:
@@ -1353,6 +1476,12 @@ def evidence(
     )
     groups = drift_diagnostics(project_dir, session_id, None)
     metadata = _provenance(config)
+    metadata["session_last_tests"] = [
+        dict(group["last_test"], worktree=group["worktree"], agent_id=group["agent_id"])
+        for group in groups
+        if group["last_test"]
+    ]
+    metadata["other_checkout_tests"] = any(group["other_checkout_tests"] for group in groups)
     metadata["evidence_sources"] = evidence_sources(config.evidence.get("receipts_dirs"))
     if explain:
         metadata["suites"] = []
@@ -1412,6 +1541,8 @@ def evidence(
     )
     click.echo("  Session test runs " + ", ".join(f"{v} {k}" for k, v in totals.items()))
     _print_test_reasons(reasons)
+    for group in groups:
+        _print_last_test(group)
     _print_project_verification(metadata)
     if "command_scope" in metadata:
         click.echo("  Command · " + metadata["command_scope"]["explanation"])
@@ -1650,6 +1781,16 @@ def approve_revoke(grant_id):
 @click.option("--staged", is_flag=True, help="Scan only the Git index against HEAD")
 @click.option("--show-existing", is_flag=True, help="Expand unchanged findings in text output")
 @click.option(
+    "--show-all", is_flag=True, help="Expand unchanged findings and repeated size warnings"
+)
+@click.option("--session-id", help="Show checkout findings relative to a host session.")
+@click.option(
+    "--last", is_flag=True, help="Use the latest session in this worktree as checkout context."
+)
+@click.option(
+    "--adapter", type=click.Choice(_SUPPORTED_ADAPTERS), help="Disambiguate a host session ID."
+)
+@click.option(
     "--stack-parent",
     multiple=True,
     metavar="REF",
@@ -1672,6 +1813,10 @@ def ci(
     diff: str | None,
     staged: bool,
     show_existing: bool,
+    show_all: bool,
+    session_id: str | None,
+    last: bool,
+    adapter: str | None,
     rule_coverage: bool,
     review_scope: bool,
     stack_parent: tuple[str, ...],
@@ -1684,6 +1829,15 @@ def ci(
 
     if staged and diff:
         raise click.UsageError("--staged and --diff are mutually exclusive")
+    session_scope = None
+    show_all = show_all or review_scope or bool(stack_parent)
+    show_existing = show_existing or show_all
+    if last or session_id:
+        if staged or diff not in {None, "HEAD"}:
+            raise click.UsageError("Session context requires a checkout scan against HEAD.")
+        session_scope, _ = _read_review(
+            project_dir, session_id=session_id, last=last, adapter=adapter
+        )
     review_scope = review_scope or bool(stack_parent)
     if review_scope and not re.fullmatch(r"[^-\s]\S*?\.\.\.[^-\s]\S*", diff or ""):
         option = "--stack-parent" if stack_parent else "--review-scope"
@@ -1852,7 +2006,11 @@ def ci(
                 context = RuleContext(
                     event=event,
                     tool_name=change.tool,
-                    tool_input={"file_path": file_path, "content": content},
+                    tool_input={
+                        "file_path": file_path,
+                        "content": content,
+                        **({"previous_path": change.previous_path} if change.previous_path else {}),
+                    },
                     project_dir=project_dir,
                     file_content=content,
                     file_content_before=change.before,
@@ -1908,12 +2066,18 @@ def ci(
 
         diagnostics = python_guidance(diagnostics, project_dir, scan, previous_paths)
     scanned = counts["files_evaluated"]
+    # Stable ordering within Git status. Reports always retain every finding,
+    # including errors on an inherited path.
+    severity_order = {severity: i for i, severity in enumerate(Severity)}
+    all_violations.sort(key=lambda v: severity_order[v.severity])
     new = [v for v in all_violations if v.status == "new"]
     existing = [v for v in all_violations if v.status == "existing"]
     current = [v for v in all_violations if v.status not in {"new", "existing"}]
     for v in current:
         v.status = "current"
     all_violations = new + current + existing
+    if session_scope:
+        metadata["session_scope"] = session_scope.counts()
     metadata.update(
         analysis_diagnostics=[asdict(d) for d in diagnostics],
         new_findings=len(new),
@@ -1939,7 +2103,12 @@ def ci(
             json.dumps(
                 {
                     **metadata,
-                    "violations": [v.to_dict() for v in all_violations],
+                    "violations": [
+                        dict(v.to_dict(), session_origin=session_scope.label(v.file_path))
+                        if session_scope
+                        else v.to_dict()
+                        for v in all_violations
+                    ],
                     "files_scanned": scanned,
                     **counts,
                     "rules_evaluated": total_evaluated,
@@ -1956,6 +2125,13 @@ def ci(
             f"{counts['files_unreadable']} unreadable (+{counts['lines_added']} -{counts['lines_removed']})"
         )
         _print_project_verification(metadata)
+        if session_scope:
+            context_counts = metadata["session_scope"]
+            click.echo(
+                f"Checkout · {context_counts['session']} observed here · "
+                f"{context_counts['preexisting']} pre-existing · "
+                f"{context_counts['unattributed']} unattributed · baseline {context_counts['baseline']}"
+            )
         if rule_coverage:
             click.echo("Quality checks by suffix (completed / evaluated files)")
             for suffix, row in metadata["rule_coverage"].items():
@@ -1970,30 +2146,45 @@ def ci(
                 click.echo(f"  {suffix!r} · {', '.join(details)}")
         if review:
             summary = metadata["review_scope"]
-            click.echo(f"Review scope · {review.base}...{review.tip} · files by component")
-            for component, categories in summary["components"].items():
+            click.echo(
+                f"Review scope · {review.base}...{review.tip} · {summary['total_count']} paths (+{counts['lines_added']} -{counts['lines_removed']}) · files by component"
+            )
+            for row in summary["component_reviews"]:
+                component = row["component"]
+                categories = summary["components"][component]
                 totals = ", ".join(
                     f"{key} {row['files']}" for key, row in sorted(categories.items())
                 )
-                click.echo(f"  {component} · {totals}")
+                click.echo(
+                    f"  {component} · {totals} · {row['finding_count']} findings · {row['source']}"
+                )
+            if len(summary["component_reviews"]) > 1:
+                click.echo(
+                    "  Review components with source and tests first. Confirm build and deployment independence before splitting."
+                )
             click.echo(
-                f"  {summary['grouped_count']} of {summary['total_count']} paths grouped, "
-                f"{len(summary['ungrouped_files'])} ungrouped"
+                f"  Across components · {summary['grouped_count']} of {summary['total_count']} paths grouped, "
+                f"{len(summary['ungrouped_files'])} ungrouped by feature"
             )
             if summary["advisory"]:
                 click.echo("  INFO  " + summary["advisory"]["message"])
                 for name, group in list(summary["groups"].items())[:4]:
                     files = group["files"]
                     click.echo(f"    {name} · {group['evidence']} · {files[0]!r}, {files[-1]!r}")
-            click.echo("  Use --format json for groups, supporting paths and ungrouped_files.")
+            click.echo(
+                "  Use --format json for component_reviews, groups, supporting paths and ungrouped_files."
+            )
             if parent := summary.get("immediate_parent"):
                 if parent["status"] == "unavailable":
-                    click.echo("Large files · first parent comparison unavailable")
+                    click.echo("Tip vs first parent comparison unavailable")
                 else:
                     click.echo(
-                        f"Large files · {review.base}...{review.tip} · tip vs first parent "
+                        f"Review · {review.base}...{review.tip} · tip vs first parent "
                         f"{parent['base_sha'][:8]}..{parent['tip_sha'][:8]}"
+                        f" · {parent['file_count']} paths (+{parent['added']} -{parent['removed']})"
                     )
+                    for component, paths in parent["components"].items():
+                        click.echo(f"  {component} · {len(paths)} paths in tip")
                     for name, counts in parent["files"].items():
                         total, last = counts["range"], counts["commit"]
                         change = f"+{last['added']} -{last['removed']}" if last else "unavailable"
@@ -2055,13 +2246,34 @@ def ci(
         elif not all_violations:
             click.echo(f"Clean — {scanned} files scanned, {total_evaluated} rules evaluated.")
         else:
-            _print_ci_findings("New findings", new)
-            _print_ci_findings("Current findings without a baseline", current)
-            visible = [v for v in existing if show_existing or v.severity == Severity.ERROR]
-            _print_ci_findings("Existing findings", visible)
-            if len(existing) > len(visible):
+            groups = [
+                ("New findings", new),
+                ("Current findings without a baseline", current),
+                ("Existing findings", existing),
+            ]
+            collapsed = 0
+            for heading, group in groups:
+                _print_ci_findings(
+                    heading + " · errors", [v for v in group if v.severity == Severity.ERROR]
+                )
+            for heading, group in groups:
+                visible = []
+                for v in group:
+                    if v.severity == Severity.ERROR:
+                        continue
+                    inherited = session_scope and session_scope.label(v.file_path) == "preexisting"
+                    if (
+                        not show_existing
+                        and (v.status == "existing" or inherited)
+                        and v.rule_id not in config.required_rules
+                    ):
+                        collapsed += 1
+                    else:
+                        visible.append(v)
+                _print_ci_findings(heading, visible, expand=show_all)
+            if collapsed:
                 click.echo(
-                    f"{len(existing) - len(visible)} unchanged finding(s) collapsed. "
+                    f"{collapsed} unchanged finding(s) collapsed. "
                     "Use --show-existing to expand them."
                 )
             click.echo(
@@ -2073,10 +2285,22 @@ def ci(
     sys.exit(1 if has_errors else 0)
 
 
-def _print_ci_findings(heading: str, findings: list[Violation]) -> None:
+def _print_ci_findings(heading: str, findings: list[Violation], *, expand: bool = False) -> None:
     if not findings:
         return
     click.echo(f"{heading} ({len(findings)})")
+    if not expand:
+        for name in ("no-large-diff", "max-file-size"):
+            repeated = [v for v in findings if v.rule_id == name and v.severity != Severity.ERROR]
+            if len(repeated) > 5:
+                examples = ", ".join(repr(v.file_path) for v in repeated[:3])
+                click.echo(
+                    f"  [{name}] {repeated[0].severity.value.upper()} × {len(repeated)} · {examples} …"
+                )
+                click.echo("  Use --show-all for every size finding and suggestion.")
+                findings = [
+                    v for v in findings if v.rule_id != name or v.severity == Severity.ERROR
+                ]
     for group in _group_ci_violations(findings):
         if len(group) == 1:
             v = group[0]
@@ -2085,6 +2309,8 @@ def _print_ci_findings(heading: str, findings: list[Violation]) -> None:
             if v.line is not None:
                 loc = f"{loc}:{v.line}"
             click.echo(f"{loc}  [{v.rule_id}] {sev}  {v.message}")
+            if v.rule_id == "no-secrets" and v.operation:
+                click.echo(f"  {v.operation}")
             if v.suggestion:
                 click.echo(f"  → {v.suggestion}")
             click.echo()
@@ -2098,6 +2324,8 @@ def _print_ci_findings(heading: str, findings: list[Violation]) -> None:
         for v in group:
             line = f"line {v.line}: " if v.line is not None else ""
             click.echo(f"  - {line}{v.message}")
+            if v.rule_id == "no-secrets" and v.operation:
+                click.echo(f"    {v.operation}")
             if len(suggestions) > 1 and v.review_sites and v.suggestion:
                 click.echo(f"    → {v.suggestion}")
         if len(suggestions) == 1:
@@ -2181,9 +2409,57 @@ agentchute:
         click.echo("export AGENTCHUTE_ENABLED=true")
 
 
+def _read_review(project_dir, *, session_id=None, last=False, adapter=None):
+    if last and session_id:
+        raise click.UsageError("Choose either --last or --session-id.")
+    try:
+        review = review_store.read(project_dir, session_id=session_id, last=last, platform=adapter)
+    except (OSError, ValueError, sqlite3.Error, KeyError, TypeError) as exc:
+        if last or session_id:
+            raise click.ClickException(f"Session review unavailable. {exc}") from exc
+        logger.debug("Session review unavailable", exc_info=True)
+        return None
+    if not review and (last or session_id):
+        raise click.ClickException("No matching session review for this worktree.")
+    return review
+
+
+@main.command()
+@click.argument("identifier")
+@click.option("--outcome", type=click.Choice(FEEDBACK_OUTCOMES), required=True)
+@click.option(
+    "--seconds", type=click.IntRange(min=0), help="Additional handling time, excluding hook time."
+)
+@click.option("--last", is_flag=True, help="Use the latest session in this worktree.")
+@click.option("--session-id", help="Select a host session in this worktree.")
+@click.option("--adapter", type=click.Choice(_SUPPORTED_ADAPTERS))
+@click.option("--project-dir", default=None, help="Project directory")
+def feedback(identifier, outcome, seconds, last, session_id, adapter, project_dir):
+    """Label a local intervention by ID. This never changes policy or grants approval."""
+    if last and session_id:
+        raise click.UsageError("Choose either --last or --session-id.")
+    try:
+        review_store.feedback(
+            _resolve_project_dir(project_dir),
+            identifier,
+            outcome,
+            seconds,
+            last=last,
+            session_id=session_id,
+            platform=adapter,
+        )
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"Recorded {outcome} for {identifier} locally.")
+
+
 @main.command()
 @click.option("--project-dir", default=None, help="Project directory")
 @click.option("--summary", is_flag=True, help="Show cumulative session summary dashboard")
+@click.option(
+    "--last", is_flag=True, help="With --summary, show the latest session in this worktree."
+)
+@click.option("--session-id", help="With --summary, select a host session in this worktree.")
 @click.option(
     "--format",
     "output_format",
@@ -2197,8 +2473,17 @@ agentchute:
     help="Agent adapter (claude, codex, cursor, gemini, continue, kimi, grok, generic, ...). "
     "Auto-detected if not set.",
 )
-def report(project_dir: str | None, summary: bool, output_format: str, adapter: str | None):
+def report(
+    project_dir: str | None,
+    summary: bool,
+    output_format: str,
+    adapter: str | None,
+    last: bool,
+    session_id: str | None,
+):
     """Generate session summary report (for Stop event)."""
+    if (last or session_id) and not summary:
+        raise click.UsageError("Session selection requires --summary.")
     explicit_project_dir = project_dir
     project_dir = _resolve_project_dir(project_dir)
     adapter_obj = _resolve_adapter(adapter)
@@ -2221,23 +2506,45 @@ def report(project_dir: str | None, summary: bool, output_format: str, adapter: 
                 cwd if isinstance(cwd, str) and cwd else project_dir
             )
 
-    # Load session and populate changed_files
-    # Combine: files tracked during the session + git diff (for any we missed)
-    session_state = load_session()
-    git_files = set(get_changed_files(project_dir))
-    session_files = set(session_state.get("files_touched", []))
-    changed_files = sorted(git_files | session_files)
+    review = _read_review(project_dir, session_id=session_id, last=last, adapter=adapter)
+    selected = bool(last or session_id)
+    session_state = {} if selected else load_session()
+    details = None
+    if review:
+        scope, data = review
+        details = session_summary(scope, data)
+        changed_files = scope.completed_paths(session_state.get("files_touched", []))
+        if scope.status != "unavailable":
+            session_state["_session_changed_files"] = [
+                path
+                for path in changed_files
+                if scope.label(path) == "session" or path not in scope.files
+            ]
+        else:
+            changed_files = sorted(set(changed_files) | set(get_changed_files(project_dir)))
+    else:
+        # Legacy sessions have no completed-write ledger.
+        changed_files = sorted(
+            set(get_changed_files(project_dir)) | set(session_state.get("files_touched", []))
+        )
     session_state["changed_files"] = changed_files
 
-    # --summary: show cumulative dashboard and exit
     if summary:
         reporter = Reporter(violations=[], rules_evaluated=0)
-        click.echo(
-            reporter.format_session_summary(
-                session_state=session_state,
-                output_format=output_format,
-            )
+        legacy = reporter.format_session_summary(
+            session_state=session_state, output_format=output_format
         )
+        if not details:
+            click.echo(legacy)
+        elif output_format == "json":
+            base = {} if selected else json.loads(legacy)
+            click.echo(json.dumps({**base, "session_review": details}))
+        else:
+            click.echo(
+                ("AgentLint Session Summary" if selected else legacy)
+                + "\n"
+                + reporter.format_review(details)
+            )
         return
 
     # Evaluate Stop rules to collect end-of-session violations
@@ -2259,10 +2566,12 @@ def report(project_dir: str | None, summary: bool, output_format: str, adapter: 
     reporter = Reporter(violations=result.violations, rules_evaluated=result.rules_evaluated)
     cb_state = session_state.get("circuit_breaker", {})
     report_text = reporter.format_session_report(
-        files_changed=len(changed_files),
+        files_changed=len(session_state.get("_session_changed_files", changed_files)),
         cb_state=cb_state,
         session_state=session_state,
     )
+    if details:
+        report_text += "\n" + reporter.format_review(details, compact=True)
     output = json.dumps({"systemMessage": report_text, "continue": True})
     click.echo(output)
 
@@ -3438,6 +3747,7 @@ def status(
                 "  Test runs " + ", ".join(f"{v} {k}" for k, v in group["test_results"].items())
             )
             _print_test_reasons(group["test_reasons"])
+            _print_last_test(group)
             for path in group["edited_files"]:
                 click.echo(f"    {path}")
         for note in cloud["notes"]:

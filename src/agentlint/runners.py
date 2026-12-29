@@ -4,90 +4,11 @@ from __future__ import annotations
 
 import re
 import shlex
-from dataclasses import replace
 
-from agentlint.utils.shell import VARIABLE_REF, Operation, split_operations, unwrap_simple_command
-
-# Only a literal, immediate capture followed by optional log display and
-# exit with that same variable preserves the runner's status. Other shell
-# programs stay on the ordinary, conservative parser.
-_END = r"(?:;[ \t]*\n?|\n)[ \t]*"
-_LOG_PATH = rf"""(?:[\w./-]+|'[\w ./-]+'|"(?:[\w ./-]+|{VARIABLE_REF.pattern})")"""
-_SAVED_EXIT = re.compile(
-    _END
-    # The shell rewrites $_ after every command, including tail.
-    + r"(?P<name>(?!_=)[a-z_][a-zA-Z0-9_]*|RC|STATUS|CODE|EXIT_CODE|TEST_STATUS)"
-    + r'=(?:"\$\?"|\$\?)'
-    + _END
-    + r"(?:(?:/usr/bin/)?tail(?:[ \t]+-(?:n[ \t]*)?\d+)?[ \t]+"
-    + _LOG_PATH
-    + _END
-    + r')?exit[ \t]+(?P<quote>"?)\$(?:(?P=name)|\{(?P=name)\})(?P=quote)[ \t]*;?\Z'
-)
-_LOG_VARIABLE = re.compile(
-    r'[ \t]+(?:[12]?>>?|&>>?)[ \t]*"' + VARIABLE_REF.pattern + r'"(?:[ \t]+2>&1)?\Z'
-)
-_GROUP_LOG = re.compile(r"(?:[12]?>>?|&>>?)[ \t]*" + _LOG_PATH + r"(?:[ \t]+2>&1)?")
-
-
-def _group_body(source: str) -> str:
-    """Unwrap one complete group with only optional output logging.
-
-    The body still goes through the strict runner parser. File-guard tokenization
-    accepts more syntax and cannot establish what the shell actually executed.
-    """
-    if not source.startswith(("(", "{")):
-        return source
-    braces = source[0] == "{"
-    body, closing, rest = source[1:].rpartition("}" if braces else ")")
-    if not closing or (rest.strip() and not _GROUP_LOG.fullmatch(rest.strip())):
-        return source
-    if braces:
-        body = body.rstrip(" \t")
-        if not body[:1].isspace() or not body.endswith((";", "\n")):
-            return source
-        body = body[:-1]
-    return body.strip()
-
-
-def runner_operations(command: str, suites=()) -> list[Operation] | None:
-    """Use the same literal invocation for discovery, attribution and receipts."""
-    source = command.strip()
-    operations = split_operations(source)
-    if operations is None:
-        if saved := _SAVED_EXIT.search(source):
-            source = source[: saved.start()].rstrip()
-        # A quoted log path is data. No expansion in a command name, option
-        # or test selector is accepted as evidence.
-        source = _group_body(_LOG_VARIABLE.sub("", source))
-        if not saved and source == command.strip():
-            return None
-        operations = split_operations(source)
-        if not operations or not source.endswith(operations[-1].source):
-            return None
-    if not operations or len(operations) != 1 or not suites:
-        return operations
-    op = operations[0]
-    # Bind the configured command to the tested argv, never to a filter,
-    # another command, a changed stdin, or the path of a log file.
-    if (
-        op.source == source
-        and op.redirects
-        and all(
-            re.fullmatch(r"(?:[12]?>>?|&>>?|2>&)", operator)
-            and (operator != "2>&" or target == "1")
-            for operator, target in op.redirects
-        )
-    ):
-        for suite in suites:
-            exact = suite["command"]
-            if source.startswith(exact) and tuple(shlex.split(exact)) == op.words:
-                return [replace(op, source=exact)]
-    return operations
-
+from agentlint.runner_shell import runner_operations, shell_reliable
+from agentlint.utils.shell import executable_words, invocation_words
 
 _RUN_WRAPPERS = {
-    ("uv", "run"),
     ("poetry", "run"),
     ("pipenv", "run"),
     ("pdm", "run"),
@@ -134,7 +55,11 @@ def _skip_options(words: list[str]) -> list[str]:
 
 
 def _strip_wrappers(words: list[str]) -> list[str]:
-    words = unwrap_simple_command(words) or words
+    words = invocation_words(words)
+    if not words:
+        return []
+    if words[0].rsplit("/", 1)[-1] == "uv":
+        return executable_words(words) or []
     for wrapper in _RUN_WRAPPERS:
         if tuple(words[: len(wrapper)]) == wrapper:
             return _skip_options(words[len(wrapper) :])
@@ -269,6 +194,10 @@ def identify_runner(words: list[str], commands: tuple[str, ...] = ()) -> str | N
     """Identify actual test invocations. No shell text or substring matching."""
     if any(w.split("=", 1)[0] in _NON_EXECUTION for w in words):
         return None
+    if any(w.startswith("PYTEST_ADDOPTS=") for w in words):
+        # An override can turn an ordinary invocation into collection only.
+        return None
+    original = words
     words = _strip_wrappers(words)
     if not words:
         return None
@@ -325,8 +254,13 @@ def identify_runner(words: list[str], commands: tuple[str, ...] = ()) -> str | N
         return binary
     if binary in {"pytest", "py.test", "vitest", "jest", "tox", "nox"}:
         return binary
-    if re.fullmatch(r"python(3(\.\d+)?)?", binary) and args[:2] == ["-m", "pytest"]:
-        return "pytest"
+    if re.fullmatch(r"python(3(\.\d+)?)?", binary) and args[:1] == ["-m"]:
+        if args[1:2] in (["pytest"], ["unittest"]):
+            return args[1]
+        if args[1:3] == ["playwright", "test"]:
+            return "playwright"
+    if binary == "cypress" and args[:1] == ["run"]:
+        return "cypress"
     if binary == "make":
         if any(
             a in {"--just-print", "--recon", "--question", "--touch"}
@@ -351,12 +285,75 @@ def identify_runner(words: list[str], commands: tuple[str, ...] = ()) -> str | N
             prefix = shlex.split(command)
         except ValueError:
             continue
-        if prefix and words[: len(prefix)] == prefix:
+        if prefix and (original[: len(prefix)] == prefix or words[: len(prefix)] == prefix):
             return "project"
+    # A conventional name is a useful hint, never a contract for what the
+    # script executes. Only an explicit project command can vouch for it.
+    if args and (
+        (binary == "make" and args[0] == "smoke")
+        or (
+            re.fullmatch(r"python(3(\.\d+)?)?", binary)
+            and re.fullmatch(r"smoke(?:[_-][\w.-]+)?\.py", args[0].rsplit("/", 1)[-1])
+        )
+    ):
+        return "candidate"
     return None
 
 
 _LEGACY_TEST_RUNNERS = ("pytest", "vitest", "jest", "npm test", "make test")
+
+
+def runner_label(command: str) -> str:
+    """Show a known runner and ordinary switches, never test data or paths."""
+    from agentlint.utils.shell import split_operations
+
+    ops = split_operations(command)
+    if not ops or len(ops) != 1:
+        return "[test command redacted]"
+    words = list(ops[0].words)
+    runner = identify_runner(words)
+    if not runner:
+        return "[project command redacted]"
+    safe = {
+        "uv",
+        "run",
+        "--no-sync",
+        "--frozen",
+        "--locked",
+        "python",
+        "python3",
+        "-m",
+        "npm",
+        "bun",
+        "npx",
+        "pnpm",
+        "yarn",
+        "test",
+        "test:browser",
+        "test:unit",
+        "test:e2e",
+        "playwright",
+        "pytest",
+        "py.test",
+        "unittest",
+        "cypress",
+        "node",
+        "--test",
+        "make",
+        "check",
+        "swift",
+        "cargo",
+        "go",
+        "jest",
+        "vitest",
+        "-q",
+        "-v",
+        "-x",
+        "--quiet",
+    }
+    if all(word in safe for word in words) and len(words) <= 10:
+        return " ".join(words)
+    return f"{runner} [arguments redacted]"
 
 
 def find_test_command(command: str, commands: tuple[str, ...] = ()) -> str | None:
@@ -380,62 +377,5 @@ def test_result_is_reliable(command: str, commands: tuple[str, ...] = ()) -> boo
     operations = runner_operations(command) or []
     runners = [identify_runner(list(op.words), commands) for op in operations]
     return shell_reliable(operations, runners) and not any(
-        r in {"instrumentation", "connected"} for r in runners
+        r in {"instrumentation", "connected", "candidate"} for r in runners
     )
-
-
-def shell_reliable(operations: list[Operation], runners: list[str | None]) -> bool:
-    """Whether the shell's exit status can stand for the recognized test run.
-
-    Recognizing a runner is weaker than observing its result. Background jobs,
-    failure recovery, and later independent commands can hide failure. Pipelines
-    qualify only after a literal, successful `set -o pipefail &&` in this call.
-    """
-    if sum(bool(r) for r in runners) != 1 or any(op.separator in {"&", "||"} for op in operations):
-        return False
-    pipefail = False
-    test_index = None
-    for index, op in enumerate(operations):
-        words = list(op.words)
-        # An earlier command can return success without ever reaching the
-        # runner. A group preserves that status just like a command list.
-        prefix = unwrap_simple_command(words) or words
-        binary = prefix[0].rsplit("/", 1)[-1]
-        if binary in {
-            "eval",
-            "source",
-            ".",
-            "exit",
-            "return",
-            "exec",
-            "builtin",
-            "break",
-            "continue",
-        }:
-            return False
-        if binary == "set" and any(
-            arg == "noexec" or (arg.startswith("-") and "n" in arg) for arg in prefix[1:]
-        ):
-            return False
-        if op.binary == "set" and len(words) == 3 and words[2] == "pipefail":
-            flag = words[1]
-            if flag.startswith("+") and "o" in flag:
-                pipefail = False
-            elif flag.startswith("-") and flag.endswith("o"):
-                pipefail = op.separator == "&&"
-        if runners[index]:
-            test_index = index
-            break
-    assert test_index is not None
-    if test_index and operations[test_index - 1].separator == "|":
-        return False
-    for index in range(test_index, len(operations)):
-        separator = operations[index].separator
-        if separator == "|" and not pipefail:
-            return False
-        if index < len(operations) - 1 and separator not in {"&&", "|"}:
-            return False
-        # A later set could disable pipefail before a later pipeline.
-        if index > test_index and operations[index].binary == "set":
-            return False
-    return True

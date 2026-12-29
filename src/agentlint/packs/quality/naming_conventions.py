@@ -109,6 +109,8 @@ class NamingConventions(Rule):
         convention_name = None
         if ext in ("py",) and "python" in rule_config:
             convention_name = rule_config["python"]
+        elif ext in {"js", "mjs", "cjs"} and "javascript" in rule_config:
+            convention_name = rule_config["javascript"]
         elif p.suffix in SCRIPT_EXTENSIONS:
             convention_name = rule_config.get("typescript", "camelCase")
         elif ext in ("tsx", "jsx") and "react_components" in rule_config:
@@ -128,10 +130,34 @@ class NamingConventions(Rule):
             return []
 
         # Check alternative conventions (e.g., kebab-case for TSX/JSX)
-        for alt_name in _ALTERNATIVE_CONVENTIONS.get(ext, []):
+        for alt_name in (
+            () if "react_components" in rule_config else _ALTERNATIVE_CONVENTIONS.get(ext, [])
+        ):
             alt_pattern = _CONVENTION_RE.get(alt_name)
             if alt_pattern and alt_pattern.match(stem):
                 return []
+
+        # A directory move can preserve an established basename. Use the Git
+        # snapshot or inspected patch, never a lookup against the live checkout.
+        if context.file_move:
+            inherited = PurePath(context.file_move.source).name == p.name
+        elif context.ci_scan is not None:
+            previous = context.tool_input.get("previous_path")
+            inherited = (
+                PurePath(previous).name == p.name if previous else context.tool_name == "Edit"
+            )
+        else:
+            inherited = context.file_content_before is not None or context.tool_name == "Edit"
+        if inherited:
+            return [
+                Violation(
+                    rule_id=self.id,
+                    message=f"Existing filename '{p.name}' predates this change ({convention_name} convention)",
+                    severity=self.severity,
+                    file_path=file_path,
+                    status="existing",
+                )
+            ]
 
         return [
             Violation(
@@ -139,6 +165,7 @@ class NamingConventions(Rule):
                 message=f"File '{p.name}' doesn't follow {convention_name} convention",
                 severity=self.severity,
                 file_path=file_path,
+                status="new",
                 suggestion=f"Rename to {convention_name} format (e.g., {self._suggest_name(stem, convention_name, ext)})",
             )
         ]

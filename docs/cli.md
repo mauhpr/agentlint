@@ -25,6 +25,7 @@ Run `agentlint <command> --help` for the same text in your terminal.
 - [`agentlint env remove`](#agentlint-env-remove) — Remove the managed AgentChute env block from the shell profile.
 - [`agentlint env show`](#agentlint-env-show) — Show AgentChute env status without revealing secrets.
 - [`agentlint evidence`](#agentlint-evidence) — Show verification evidence (test runs, reviews, verified deploys) for this repo.
+- [`agentlint feedback`](#agentlint-feedback) — Label a local intervention by ID.
 - [`agentlint impact`](#agentlint-impact) — Preview changed components, remaining proof and expected CI without starting jobs.
 - [`agentlint import-agents-md`](#agentlint-import-agents-md) — Import conventions from AGENTS.md into AgentLint config.
 - [`agentlint init`](#agentlint-init) — Initialize AgentLint config in the project.
@@ -233,18 +234,25 @@ Usage: agentlint ci [OPTIONS]
   Scan changed files and report violations for CI pipelines.
 
 Options:
-  --diff TEXT           Git revision or range (e.g., origin/main...HEAD)
-  --staged              Scan only the Git index against HEAD
-  --show-existing       Expand unchanged findings in text output
-  --stack-parent REF    Include review scope and compare explicit intermediate PR tips,
-                        in base-to-tip order.
-  --rule-coverage       Show completed and skipped quality checks by file suffix
-  --review-scope        Summarize a PR against its immediate target using --diff
-                        TARGET...HEAD
-  --require-complete    Fail CI on incomplete analysis or external checks
-  --project-dir TEXT    Project directory
+  --diff TEXT                     Git revision or range (e.g., origin/main...HEAD)
+  --staged                        Scan only the Git index against HEAD
+  --show-existing                 Expand unchanged findings in text output
+  --show-all                      Expand unchanged findings and repeated size warnings
+  --session-id TEXT               Show checkout findings relative to a host session.
+  --last                          Use the latest session in this worktree as checkout
+                                  context.
+  --adapter [claude|cursor|kimi|grok|gemini|codex|continue|openai|mcp|generic]
+                                  Disambiguate a host session ID.
+  --stack-parent REF              Include review scope and compare explicit intermediate
+                                  PR tips, in base-to-tip order.
+  --rule-coverage                 Show completed and skipped quality checks by file
+                                  suffix
+  --review-scope                  Summarize a PR against its immediate target using
+                                  --diff TARGET...HEAD
+  --require-complete              Fail CI on incomplete analysis or external checks
+  --project-dir TEXT              Project directory
   --format [text|json]
-  --help                Show this message and exit.
+  --help                          Show this message and exit.
 ```
 
 ## agentlint ci-setup
@@ -355,6 +363,24 @@ Options:
   --command TEXT      With --explain, inspect a test command without running it.
   --explain           Explain each exact suite, including on a clean commit.
   --help              Show this message and exit.
+```
+
+## agentlint feedback
+
+```text
+Usage: agentlint feedback [OPTIONS] IDENTIFIER
+
+  Label a local intervention by ID. This never changes policy or grants approval.
+
+Options:
+  --outcome [unreviewed|prevented|applied|false-positive|useful]
+                                  [required]
+  --seconds INTEGER RANGE         Additional handling time, excluding hook time.  [x>=0]
+  --last                          Use the latest session in this worktree.
+  --session-id TEXT               Select a host session in this worktree.
+  --adapter [claude|cursor|kimi|grok|gemini|codex|continue|openai|mcp|generic]
+  --project-dir TEXT              Project directory
+  --help                          Show this message and exit.
 ```
 
 ## agentlint impact
@@ -663,6 +689,8 @@ Usage: agentlint report [OPTIONS]
 Options:
   --project-dir TEXT    Project directory
   --summary             Show cumulative session summary dashboard
+  --last                With --summary, show the latest session in this worktree.
+  --session-id TEXT     With --summary, select a host session in this worktree.
   --format [text|json]  Output format (only applies with --summary)
   --adapter TEXT        Agent adapter (claude, codex, cursor, gemini, continue, kimi,
                         grok, generic, ...). Auto-detected if not set.

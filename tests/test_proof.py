@@ -79,6 +79,37 @@ def test_plain_terminal_entry_and_input_binding(repo):
     assert explain(repo)["reason"] == "stale_commit"
 
 
+def test_pending_result_preserves_inputs_for_final_host_completion(repo):
+    hook(repo, UNIT, event="PreToolUse", call="poll")
+    hook(repo, UNIT, call="poll", report={"session_id": 112})
+    assert explain(repo, UNIT)["status"] != "verified"
+    hook(repo, UNIT, call="poll", result=0)
+    assert explain(repo, UNIT)["status"] == "verified"
+    hook(repo, UNIT, event="PreToolUse", call="next")
+    hook(repo, UNIT, call="next", report={"status": "running"})
+    (repo / "api/test.py").write_text("changed=1\n")
+    hook(repo, UNIT, call="next", result=0)
+    assert explain(repo, UNIT)["status"] != "verified"
+
+
+def test_exact_redacted_suite_keeps_input_and_invalidation_checks(repo):
+    cmd = "env MODE=local uv run --frozen python smoke_browser.py"
+    path = repo / "agentlint.yml"
+    path.write_text(path.read_text().replace(CHECK, cmd))
+    (repo / "api/test.py").write_text("updated=True\n")
+    hook(repo, cmd, event="PreToolUse", call="a")
+    hook(repo, cmd, call="a")
+    assert explain(repo, cmd)["status"] == "verified"
+    [receipt] = find_receipts(str(repo))
+    assert receipt["command"] == "[redacted]"
+    assert "MODE=local" not in json.dumps(receipt)
+    scan = json.loads(invoke(repo, "ci", "--format", "json"))
+    assert "MODE=local" not in json.dumps(scan["project_verification"])
+    hook(repo, cmd, call="b", result=1)
+    assert not find_receipts(str(repo))
+    assert explain(repo, cmd)["reason"] == "failed"
+
+
 def test_expiry_session_and_worktree_are_explanations_only(repo):
     hook(repo, UNIT, event="PreToolUse")
     hook(repo, UNIT)

@@ -145,10 +145,14 @@ agentlint ci --staged                   # check only what is staged for commit
 agentlint ci --diff origin/main...HEAD   # check the pull request's file changes
 agentlint impact                         # preview local changes and missing checks
 agentlint evidence --explain             # see why a suite still needs proof
+agentlint report --summary --last        # review observed edits, tests and interventions
+agentlint ci --last                      # focus on changes since that session began
 agentlint uninstall claude              # remove Claude Code's native hooks
 ```
 
-CI shows new findings first. Use `--show-existing` to expand unchanged findings or `--format json` for the full result. The report identifies the engine, its Python version, policy sources, and any incomplete analysis. Run AgentLint with the same Python version locally and in CI so both can parse your project.
+CI shows errors first, then new advice. Use `--show-all` to expand unchanged findings and repeated size warnings or `--format json` for the full result. The report identifies the engine, its Python version, policy sources, and any incomplete analysis. Run AgentLint with the same Python version locally and in CI so both can parse your project.
+
+When several agents share a checkout, use `--session-id SESSION` in place of `--last`. The [session review](https://mauhpr.github.io/agentlint/session-review/) separates pre-existing changes, observed writes and unattributed edits. Label useful interventions or false positives with `agentlint feedback`. The labels stay local and never change enforcement.
 
 Use `{file.snapshot}` for the exact staged or committed file. Commands using `{file.path}` read the checkout. [CI setup](https://mauhpr.github.io/agentlint/ci/) · [CLI reference](https://mauhpr.github.io/agentlint/cli/)
 

@@ -1,0 +1,230 @@
+"""Classify generated values, Boolean options and direct credential output."""
+
+from __future__ import annotations
+
+import ast
+import re
+import shlex
+
+from agentlint import __version__
+from agentlint.utils.shell import split_operations
+from agentlint.utils.shell_input import python_inline, stdin_heredoc
+
+_NODE_RANDOM = re.compile(
+    rb"""require\(\s*(['"])(?:node:)?crypto\1\s*\)\s*\.\s*"""
+    rb"""(?:randomUUID\(\s*\)|randomBytes\(\s*[1-9][0-9]{0,5}\s*\)"""
+    rb"""\s*\.\s*toString\(\s*(['"])(?:hex|base64|base64url)\2\s*\))"""
+)
+
+
+def generated_keys(command: str) -> set[int]:
+    """Identify complete Node crypto initializers, never exempt an entire program."""
+    if "require(" not in command or "random" not in command or len(command) > 65536:
+        return set()
+    from tree_sitter import Parser
+
+    from agentlint.utils.syntax import language
+
+    positions = set()
+    for op in split_operations(command) or ():
+        if op.binary != "node" or len(op.words) != 3 or op.words[1] not in {"-e", "--eval"}:
+            continue
+        source = op.words[2]
+        # Map only a verbatim program to the original shell text. Escaping or
+        # ambiguous occurrences cannot justify skipping a particular finding.
+        if not source or op.source.count(source) != 1:
+            continue
+        start = op.offset + op.source.index(source)
+        encoded = source.encode()
+        tree = Parser(language(".js")).parse(encoded)
+        # A local binding for require could change which generator is called.
+        if tree.root_node.has_error or len(re.findall(rb"\brequire\b", encoded)) != 1:
+            continue
+        for statement in tree.root_node.named_children:
+            if statement.type not in {"lexical_declaration", "variable_declaration"}:
+                continue
+            for decl in statement.named_children:
+                name = decl.child_by_field_name("name")
+                value = decl.child_by_field_name("value")
+                if (
+                    name
+                    and name.type == "identifier"
+                    and value
+                    and _NODE_RANDOM.fullmatch(value.text)
+                ):
+                    positions.add(start + len(encoded[: name.start_byte].decode()))
+    return positions
+
+
+def redacted_span(context, content, expression, span):
+    """One-based character positions with an exclusive end. Never emit source text."""
+    source = (
+        "shell input"
+        if context.tool_name == "Bash"
+        else ("edit fragment" if context.proposed_content is None else "file content")
+    )
+
+    def position(offset):
+        line = content.count("\n", 0, offset) + 1
+        column = offset - content.rfind("\n", 0, offset)
+        return f"L{line}:C{column}"
+
+    return (
+        f"{expression} in {source} · redacted span "
+        f"{position(span[0])}–{position(span[1])} · no-secrets v{__version__}"
+    )
+
+
+def _programs(command):
+    # Positions must correspond to the original shell input. Do not grant an
+    # exception for a different argument, a runtime expansion or a second key.
+    if doc := stdin_heredoc(command):
+        if doc.quoted and doc.is_python:
+            yield doc.source, command.index("\n") + 1, False
+        return
+    for op in split_operations(command) or ():
+        source = python_inline(op)
+        if not source or "hide_password" not in source:
+            continue
+        if op.source.count(source) == 1:
+            yield source, op.offset + op.source.index(source), False
+        elif op.source.count(quoted := shlex.quote(source)) == 1 and quoted.startswith("'"):
+            yield source, op.offset + op.source.index(quoted) + 1, True
+
+
+def _sink(func):
+    if isinstance(func, ast.Name):
+        return func.id == "print"
+    if not isinstance(func, ast.Attribute) or func.attr not in {
+        "log",
+        "debug",
+        "info",
+        "warning",
+        "warn",
+        "error",
+        "exception",
+        "critical",
+        "fatal",
+    }:
+        return False
+    owner = func.value
+    base = owner.id if isinstance(owner, ast.Name) else getattr(owner, "attr", "")
+    return base.lower().strip("_") in {"log", "logger", "logging"}
+
+
+def _unredacted(expr, names):
+    """Follow direct values and formatting only, not arbitrary calls or predicates."""
+    if isinstance(expr, ast.Name):
+        return expr.id in names
+    if isinstance(expr, ast.Call):
+        func = expr.func
+        if isinstance(func, ast.Attribute):
+            if func.attr == "render_as_string":
+                return any(
+                    k.arg == "hide_password"
+                    and isinstance(k.value, ast.Constant)
+                    and k.value.value is False
+                    for k in expr.keywords
+                )
+            if func.attr in {"replace", "strip", "lstrip", "rstrip"}:
+                return _unredacted(func.value, names)
+            if func.attr == "format":
+                return any(_unredacted(arg, names) for arg in expr.args)
+        if isinstance(func, ast.Name) and func.id in {"str", "repr"} and expr.args:
+            return _unredacted(expr.args[0], names)
+    if isinstance(expr, ast.JoinedStr):
+        return any(
+            isinstance(v, ast.FormattedValue) and _unredacted(v.value, names) for v in expr.values
+        )
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Mod)):
+        return _unredacted(expr.left, names) or _unredacted(expr.right, names)
+    return False
+
+
+class _Outputs(ast.NodeVisitor):
+    """Track direct local bindings in source order, never across functions."""
+
+    def __init__(self):
+        self.names = set()
+        self.sinks = []
+
+    def visit_FunctionDef(self, node):
+        outer, self.names = self.names, set()
+        self.generic_visit(node)
+        self.names = outer
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+    visit_ClassDef = visit_FunctionDef
+    visit_Lambda = visit_FunctionDef
+
+    def visit_Assign(self, node):
+        self.generic_visit(node)
+        exposed = _unredacted(node.value, self.names)
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        for target in targets:
+            if isinstance(target, ast.Name):
+                if exposed:
+                    self.names.add(target.id)
+                else:
+                    self.names.discard(target.id)
+
+    visit_AnnAssign = visit_Assign
+
+    def visit_Call(self, node):
+        if _sink(node.func) and any(
+            _unredacted(arg, self.names)
+            for arg in [*node.args, *(kw.value for kw in node.keywords)]
+        ):
+            self.sinks.append(node)
+        self.generic_visit(node)
+
+
+def url_diagnostics(content, *, shell):
+    """Return exact Boolean keyword offsets and located output calls."""
+    flags = set()
+    logged = []
+    if "hide_password" not in content:
+        return flags, logged
+    programs = _programs(content) if shell else [(content, 0, False)]
+    for source, start, escaped in programs:
+        if shell and len(source) > 65536:
+            continue
+        try:
+            tree = ast.parse(source)
+            outputs = _Outputs()
+            outputs.visit(tree)
+        except (SyntaxError, ValueError, RecursionError):
+            continue
+        positions, calls = _collect(source, start, escaped, tree, outputs, shell)
+        flags.update(offset for offset in positions if content.startswith("hide_password", offset))
+        logged.extend(calls)
+    return flags, logged
+
+
+def _collect(source, start, escaped, tree, outputs, shell):
+    flags = set()
+    logged = []
+    lines = source.split("\n")
+    offsets = [0]
+    for line in lines:
+        offsets.append(offsets[-1] + len(line) + 1)
+
+    def position(node):
+        # CPython reports UTF-8 byte columns. shlex.quote represents an
+        # embedded apostrophe as five characters in the original command.
+        col = len(lines[node.lineno - 1].encode()[: node.col_offset].decode())
+        offset = offsets[node.lineno - 1] + col
+        return start + offset + (4 * source.count("'", 0, offset) if escaped else 0)
+
+    if shell:
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.keyword)
+                and node.arg == "hide_password"
+                and isinstance(node.value, ast.Constant)
+                and type(node.value.value) is bool
+            ):
+                flags.add(position(node))
+    for call in outputs.sinks:
+        logged.append((position(call), ast.dump(call)))
+    return flags, logged

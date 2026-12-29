@@ -229,6 +229,23 @@ class Engine:
                     if projected_rule and rule.id != "cross-account-guard"
                     else context
                 )
+                # Limit optional end-of-session advice to observed work. Keep
+                # the complete checkout for strict, required and custom rules.
+                if (
+                    context.event == HookEvent.STOP
+                    and "_session_changed_files" in context.session_state
+                    and rule.id in {"no-debug-artifacts", "no-todo-left", "test-with-changes"}
+                    and type(rule).__module__.startswith("agentlint.packs.universal.")
+                    and rule.id not in protected
+                    and self.config.effective_severity(rule.severity) != Severity.ERROR
+                ):
+                    checked = replace(
+                        checked,
+                        session_state={
+                            **context.session_state,
+                            "changed_files": context.session_state["_session_changed_files"],
+                        },
+                    )
                 if rule.id in required:
                     checked = replace(
                         checked,
@@ -287,6 +304,18 @@ class Engine:
                 and type(rule).__module__.startswith("agentlint.packs.")
             ):
                 classify_findings(rule, checked, violations)
+
+            # Existing informational advice belongs in the full audit. Keep
+            # strict modes and protected policies fully visible on live hooks.
+            if (
+                context.ci_scan is None
+                and rule.id not in protected
+                and type(rule).__module__.startswith("agentlint.packs.")
+                and self.config.effective_severity(rule.severity) == Severity.INFO
+            ):
+                violations = [
+                    v for v in violations if v.status != "existing" or v.severity != Severity.INFO
+                ]
 
             for v in violations:
                 if not getattr(rule, "locked", False) and rule.id not in required:

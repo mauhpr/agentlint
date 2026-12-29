@@ -73,6 +73,7 @@ nav:
       - Generic integration: agents/generic.md
   - Task guides:
       - Preview change impact: impact.md
+      - Review an agent session: session-review.md
       - Protect main: guides/protect-main.md
       - Fix a false positive: guides/fix-a-false-positive.md
       - Run linters and formatters: guides/run-linters.md

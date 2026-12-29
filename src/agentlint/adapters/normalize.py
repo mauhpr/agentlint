@@ -81,4 +81,8 @@ def activity_payload(adapter, raw: dict) -> dict:
     tool = raw.get("tool_name") or raw.get("function_name") or raw.get("name") or ""
     inputs = raw.get("tool_input") or raw.get("arguments") or {}
     payload["tool_name"], payload["tool_input"] = canonical_tool_call(adapter, tool, inputs)
+    # A native shell can return only the process output. It is untrusted
+    # text even when it happens to look like a JSON tool envelope.
+    if payload["tool_name"] == "Bash" and isinstance(payload.get("tool_response"), str):
+        payload["tool_response"] = {"output": payload["tool_response"]}
     return payload
