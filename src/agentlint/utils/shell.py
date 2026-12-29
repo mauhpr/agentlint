@@ -10,6 +10,8 @@ import re
 import shlex
 from pathlib import Path
 
+from agentlint.utils.awk import AWK_BINARIES, awk_outputs
+
 
 def simple_words(command: str) -> list[str] | None:
     """Return words only when no shell expansion or compound syntax is present."""
@@ -629,14 +631,28 @@ def parse_operations(
     redirects: list[tuple[str, str]] = []
     expect_target: str | None = None
     piped = False
+    piped_env = False
     span: list[int] = []
     groups: list[tuple[str, int, bool]] = []
     closed_group = False
 
     def close(separator: str) -> bool:
+        nonlocal piped_env
         if not words and not (for_writes and redirects):
             # Blank lines are fine; an operator with no command before it is not.
             return not redirects and (separator == "\n" or closed_group)
+        if piped_env:
+            # env can launch an interpreter. Require an inline AWK program
+            # we can inspect before treating the pipe as input records.
+            child = unwrap_simple_command(words)
+            if (
+                not child
+                or child[0].rsplit("/", 1)[-1] not in AWK_BINARIES
+                or any(VARIABLE_REF.search(word) for word in words)
+                or awk_outputs(child[1:]) is None
+            ):
+                return False
+            piped_env = False
         operations.append(
             Operation(
                 tuple(words),
@@ -688,7 +704,9 @@ def parse_operations(
         if closed_group and not is_op:
             return None
         if not words and (piped or (groups and groups[-1][2])):
-            if token.rsplit("/", 1)[-1] in _EXEC_SINKS:
+            if for_writes and token in {"env", "/usr/bin/env"}:
+                piped_env = True
+            elif token.rsplit("/", 1)[-1] in _EXEC_SINKS:
                 return None
             piped = False
         if not span:

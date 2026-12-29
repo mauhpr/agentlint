@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 
+from agentlint.utils.awk import AWK_BINARIES
 from agentlint.utils.shell import VARIABLE_REF, Operation, split_operations
 from agentlint.utils.shell_writes import write_operands
 
@@ -56,7 +57,7 @@ def _example(op: Operation) -> str | None:
         if files:
             return f"sed -n 'w {destination}' input.txt"
         return "sed -n '1,12p' input.txt"
-    if name in {"awk", "gawk", "mawk", "nawk"}:
+    if name in AWK_BINARIES:
         body = 'printf "%s", $1' if "printf" in op.source else "print $1"
         if files:
             operator = ">>" if ">>" in op.source else ">"
