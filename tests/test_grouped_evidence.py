@@ -136,3 +136,135 @@ def test_diagnostics_exclude_selectors_environment_and_private_logs(repo):
         assert leak not in json.dumps(data)
     output = invoke(repo, "status", "--diagnostics", "--session-id", "active")
     assert "shell exit 5" in output and "privateName" not in output
+
+
+@pytest.mark.parametrize(
+    "directory",
+    ["test-results", "test-output", "playwright-report", "blob-report", "coverage", "htmlcov"],
+)
+def test_ignored_runner_output_does_not_invalidate_verified_edits(repo, directory):
+    (repo / ".gitignore").write_text(f"{directory}/\n")
+    folder = repo / "api" / directory
+    folder.mkdir()
+    generated = f"api/{directory}/report.js"
+    edit(repo, generated)
+    [group] = drift_diagnostics(str(repo), "active", "claude")
+    assert not group["edited_files"]
+    assert "drift-detector" not in commit_hint(repo)
+    edit(repo)
+    assert "drift-detector" in commit_hint(repo)
+    hook(repo, "cd api && python3 -m unittest")
+    assert statuses(evidence(repo))["api"] == "verified"
+    edit(repo, generated, "report = 2")
+    assert "drift-detector" not in commit_hint(repo)
+    assert statuses(evidence(repo))["api"] == "verified"
+
+
+@pytest.mark.parametrize("kind", ["tracked", "staged-delete", "ordinary", "source", "outside"])
+def test_output_name_alone_does_not_clear_a_real_edit(repo, kind):
+    relative = "api/test-results/page.ts"
+    if kind == "source":
+        relative = "api/src/page.ts"
+    elif kind == "outside":
+        relative = "api/test-results-saved/page.ts"
+    path = repo / relative
+    path.parent.mkdir()
+    path.write_text("let first = 1\n")
+    if kind != "ordinary":
+        (repo / ".gitignore").write_text("test-results/\ntest-results-saved/\nsrc/\n")
+    if kind in {"tracked", "staged-delete"}:
+        git = GitRepo().git
+        git(repo, "add", "-f", relative)
+        if kind == "staged-delete":
+            git(
+                repo,
+                "-c",
+                "user.name=Tests",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "file",
+            )
+            git(repo, "rm", "--cached", relative)
+    edit(repo, relative)
+    [group] = drift_diagnostics(str(repo), "active", "claude")
+    assert group["edited_files"] == [str(path)]
+    assert "drift-detector" in commit_hint(repo)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "uv run --directory ../feature/api --with playwright playwright test",
+        "uv --directory ../feature/api run --quiet npx playwright test",
+        "uv -q run --directory=../feature/api --with pytest-playwright python -m pytest",
+    ],
+)
+@pytest.mark.parametrize("exit_code", [0, 3, None])
+def test_direct_uv_browser_status_belongs_to_the_linked_worktree(
+    repo, tmp_path, command, exit_code
+):
+    linked = tmp_path / "feature"
+    GitRepo().git(repo, "worktree", "add", "-q", "--detach", str(linked), "HEAD")
+    edit(repo)
+    edit(linked)
+    report = {"stdout": "12 passed in 1.2s" if "pytest" in command else "12 passed (1.2s)"}
+    if exit_code is not None:
+        report["exit_code"] = exit_code
+    hook(repo, command, report=report)
+    assert not find_receipts(str(repo))
+    assert not evidence(repo)["session_last_tests"]
+    assert "different checkout" in commit_hint(repo)
+    [run] = evidence(linked)["session_last_tests"]
+    assert run["worktree"] == str(linked) and run["revision"] == git_head(str(linked))
+    assert run["exit_code"] == exit_code
+    assert run["result"] == {0: "passed", 3: "failed", None: "unknown"}[exit_code]
+    assert bool(find_receipts(str(linked))) == (exit_code == 0)
+    assert "feature/api" not in run["command"]
+    assert statuses(evidence(repo))["api"] == "unverified"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "uv --quiet run playwright test --list",
+        "uv run -q playwright test || true",
+        "uv run --with playwright python checks/browser.py",
+        "uv run --with playwright python checks/browser.py playwright test",
+        "uv run --quiet echo playwright test",
+        "uv --directory app run --help playwright test",
+        "uv run --quiet playwright test > test.log; tail test.log",
+        "uv --unknown run pytest",
+        "uv run --directory --quiet pytest",
+        "uv run --quiet --script pytest",
+        "uv --directory= run playwright test",
+    ],
+)
+def test_opaque_or_incomplete_browser_command_never_creates_test_proof(command):
+    result = assess(command, {"exit_code": 0, "stdout": "12 passed (1.2s)"})
+    assert result is None or result.result != "passed"
+
+
+def test_unavailable_git_cannot_exempt_output(tmp_path, monkeypatch):
+    from agentlint.utils import git
+
+    def unavailable(*args, **kwargs):
+        raise OSError("unavailable")
+
+    monkeypatch.setattr(git.subprocess, "run", unavailable)
+    for name in (
+        "test-results/out.js",
+        "test-results/../kept.js",
+        tmp_path.parent / "test-results/a.js",
+    ):
+        assert not git.ignored_output(str(tmp_path), name, {"test-results"})
+
+
+def test_nested_checkout_selection_stays_unverified(repo):
+    edit(repo)
+    hook(repo, "uv --directory api run uv --directory other run playwright test")
+    assert not find_receipts(str(repo))
+    [run] = evidence(repo)["session_last_tests"]
+    assert run["result"] == "unknown" and "resolve" in run["reason"]
+    assert "drift-detector" in commit_hint(repo)

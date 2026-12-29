@@ -24,11 +24,20 @@ from pathlib import Path, PurePath
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.file_patterns import CODE_EXTENSIONS
 from agentlint.project_tests import project_of, scoped, suite_commands
+from agentlint.utils.git import ignored_output
 
 _WRITE_TOOLS = {"Write", "Edit"}
 _BASH_TOOLS = {"Bash"}
 
 _DEFAULT_THRESHOLD = 15
+_REPORT_DIRECTORIES = {
+    "test-results",
+    "test-output",
+    "playwright-report",
+    "blob-report",
+    "coverage",
+    "htmlcov",
+}
 
 
 class DriftDetector(Rule):
@@ -245,10 +254,11 @@ class DriftDetector(Rule):
             edited = set(state.get("edited_files", []))
             file_path = context.file_path or context.tool_input.get("file_path", "")
             if file_path and PurePath(file_path).suffix in extensions:
+                location = Path(context.working_directory or context.project_dir, file_path)
+                if ignored_output(worktree, location, _REPORT_DIRECTORIES):
+                    return []
                 if project_tests:
-                    file_path = str(
-                        Path(context.working_directory or context.project_dir, file_path).resolve()
-                    )
+                    file_path = str(location.resolve())
                     owner = project_of(file_path, worktree, projects)
                     state.setdefault("_project_edit_times", {})[owner] = time.time()
                     state["_drift_warned_at_commit"] = False

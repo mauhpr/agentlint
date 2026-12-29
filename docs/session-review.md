@@ -43,6 +43,12 @@ The estimate adds measured hook time for interventions to the extra handling sec
 
 ## Test activity and proof
 
+The drift reminder excludes generated edits in `test-results`, `test-output`,
+`playwright-report`, `blob-report`, `coverage` and `htmlcov` only when Git
+confirms the path is ignored, untracked and free of staged changes in the
+same checkout. Tracked files and unverified paths still count. This filter
+does not change the scope of any test receipt or grant permission to write.
+
 The report counts passed, failed, skipped and unknown runs. Read the reasons for unknown or skipped results before rerunning a suite. A recognizable passing summary from a text-only host can restart the mid-session reminder for unscoped edits. The run stays unknown and the commit reminder remains. Use [test evidence](approvals-and-evidence.md#evidence) or `agentlint evidence --explain` to check whether a result applies to the current changes.
 
 ## Local storage

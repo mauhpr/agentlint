@@ -187,3 +187,57 @@ def test_assignment_values_do_not_leak_into_receipts(tmp_path):
     assert matching_receipt([row], "api", "code", "head", [command]) == row
     assert not matching_receipt([row], "api", "code", "head", ["pytest"])
     assert receipt_command_id(dict(row, command="pytest")) == command_id("pytest")
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ("--directory ui run --locked -- playwright test", "ui"),
+        ("--directory=ui run --quiet pytest", "ui"),
+        ("-q run --no-project --offline playwright test", "."),
+        ("--project ui run --quiet pytest", "."),
+        ("run --directory ui pytest --directory elsewhere", "ui"),
+        ("run --directory ui npm --prefix docs test", "ui/docs"),
+        ("run npm --prefix docs test", "docs"),
+        ("run npm --prefix", None),
+        ("run npm --prefix --offline test", None),
+        ("run npm --prefix docs --prefix other test", None),
+        ("run npx -p", None),
+        ("run poetry run npm --prefix docs test", "docs"),
+        ("run npx uv --directory nested run pytest", None),
+        ("--directory ui run uv --directory nested run pytest", None),
+        ("run --directory ui --directory other pytest", None),
+        ("run --quiet --directory", None),
+        ("run --quiet --", None),
+        ("--directory", None),
+        ("run --quiet --unknown playwright test", None),
+        ("--directory ui run --help pytest", None),
+    ],
+)
+def test_uv_options_stop_at_the_actual_runner(args, expected):
+    from agentlint.runners import runner_directory
+
+    assert runner_directory("uv", shlex.split(args)) == expected
+
+
+def test_quiet_wrapper_cannot_exempt_writes_or_discovery_only_runs():
+    assert evaluate("uv --directory app run -q python -c \"open('result', 'w')\"")
+    assert evaluate("uv run --quiet cp a target")
+    assert not reliable("uv --directory app run --quiet playwright test --list")
+    assert not reliable("uv run -q python -m pytest --collect-only")
+    assert reliable("uv --directory app run --quiet -- playwright test")
+
+
+@pytest.mark.parametrize(
+    ("options", "recognized"),
+    [
+        ("-p @playwright/test", True),
+        ("--offline -p @playwright/test --", True),
+        ("--unknown", False),
+        ("-p", False),
+    ],
+)
+def test_wrapped_npx_options_must_leave_a_real_runner(options, recognized):
+    command = f"uv --directory ui run npx {options} playwright test"
+    assert reliable(command) is recognized
+    assert not reliable(command + " --list")

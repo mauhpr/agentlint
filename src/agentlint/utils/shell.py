@@ -258,10 +258,13 @@ _CONTROL_OPS = ("&&", "||", ";", "|", "&")
 _REDIRECT_RE = re.compile(r"^(\d*)(>>|>&|>\||>|<&|<|&>>|&>)$")
 _BRACE_NAMES = re.compile(r"\{\w[\w.-]*(?:,\w[\w.-]*)+\}")
 VARIABLE_REF = re.compile(r"\$(?:[a-zA-Z_]\w*|\{[a-zA-Z_]\w*\})")
-# One complete, quoted Git lookup. No additional options or nested expansions.
-_GIT_TEST_WORD = re.compile(
-    r'"\$\([ \t]*git[ \t]+(?:rev-parse[ \t]+HEAD|status[ \t]+--porcelain)'
-    r'[ \t]*\)"(?=$|[ \t\n;&|<>)])'
+# A single quoted lookup in a test operand. Only literal arguments, no
+# expansion, redirects, pipelines or additional commands inside the word.
+_TEST_LOOKUP = re.compile(
+    r'"\$\([ \t]*(?:'
+    r"git[ \t]+(?:rev-parse[ \t]+HEAD|status[ \t]+--porcelain)"
+    r"|readlink[ \t]+(?:--[ \t]+)?[\w./][\w./@:+-]*"
+    r')[ \t]*\)"(?=$|[ \t\n;&|<>)])'
 )
 
 
@@ -346,7 +349,7 @@ def _tokenize(command: str, *, for_writes: bool = False) -> list[tuple[str, bool
             word.append(ref.group())
             i = ref.end()
             continue
-        if for_writes and c == '"' and not in_word and (lookup := _GIT_TEST_WORD.match(command, i)):
+        if for_writes and c == '"' and not in_word and (lookup := _TEST_LOOKUP.match(command, i)):
             # Preserve the spelling and source span. The operation parser checks
             # that this is a test operand, never a program or a redirect target.
             begin()
@@ -720,15 +723,85 @@ def invocation_words(words: list[str]) -> list[str] | None:
     return unwrap_simple_command(words[index:])
 
 
+_LAUNCHER_VALUES = {
+    "--python",
+    "-p",
+    "--with",
+    "--extra",
+    "--group",
+    "--project",
+    "--directory",
+    "--env-file",
+}
+_LAUNCHER_FLAGS = {"--frozen", "--locked", "--no-project", "--no-sync", "--offline", "--isolated"}
+_UV_GLOBAL_FLAGS = {
+    "-q",
+    "--quiet",
+    "--offline",
+    "--no-progress",
+    "--no-cache",
+    "-n",
+    "--no-config",
+}
+
+
+def _uv_run(args: list[str]) -> tuple[list[str], str] | None:
+    """Resolve a literal uv run command and its working directory in one pass.
+
+    Options after the executable belong to the child. --project changes
+    environment discovery, while --directory changes the actual checkout.
+    """
+    directory = None
+    running = False
+    tokens = iter(args)
+    for arg in tokens:
+        if not running and arg == "run":
+            running = True
+        elif running and (arg == "--" or not arg.startswith("-")):
+            command = list(tokens) if arg == "--" else [arg, *tokens]
+            return (command, directory or ".") if command and command[0] else None
+        elif arg in _UV_GLOBAL_FLAGS or (running and arg in _LAUNCHER_FLAGS):
+            continue
+        else:
+            option, equals, value = arg.partition("=")
+            if option not in (_LAUNCHER_VALUES if running else {"--directory", "--project"}):
+                return None
+            value = value if equals else next(tokens, "")
+            if not value or value.startswith("-"):
+                return None
+            if option == "--directory":
+                if directory is not None:
+                    return None
+                directory = value
+    return None
+
+
 def executable_words(words: list[str]) -> list[str] | None:
     """Unwrap literal launchers without interpreting their payloads."""
+    resolved = resolve_launcher(words)
+    return resolved[0] if resolved else None
+
+
+def resolve_launcher(words: list[str]) -> tuple[list[str], str | None] | None:
+    """Return the executable and its directory, even if only the former is known."""
+    directory: str | None = "."
+    seen_uv = False
     while words:
         words = invocation_words(words)
         if not words:
             return None
         binary = words[0].rsplit("/", 1)[-1]
+        if binary == "uv":
+            result = _uv_run(words[1:])
+            if not result:
+                return None
+            words, target = result
+            # Nested environments still need write inspection. Only a single
+            # uv invocation can establish a checkout for test evidence.
+            directory = None if seen_uv else target
+            seen_uv = True
+            continue
         if binary not in {
-            "uv",
             "poetry",
             "pipenv",
             "pdm",
@@ -740,7 +813,7 @@ def executable_words(words: list[str]) -> list[str] | None:
             "yarn",
             "bun",
         }:
-            return words
+            return words, directory
         if binary in {"npx", "bunx"}:
             words = words[1:]
         elif words[1:2] == ["run"] or (
@@ -754,28 +827,12 @@ def executable_words(words: list[str]) -> list[str] | None:
             if option == "--":
                 break
             name, equals, _ = option.partition("=")
-            if name in {
-                "--python",
-                "-p",
-                "--with",
-                "--extra",
-                "--group",
-                "--project",
-                "--directory",
-                "--env-file",
-            }:
+            if name in _LAUNCHER_VALUES:
                 if not equals:
                     if not words:
                         return None
                     words.pop(0)
-            elif option not in {
-                "--frozen",
-                "--locked",
-                "--no-project",
-                "--no-sync",
-                "--offline",
-                "--isolated",
-            }:
+            elif option not in _LAUNCHER_FLAGS:
                 return None
     return None
 

@@ -265,3 +265,76 @@ def test_search_data_does_not_exempt_real_writes(command, target):
 )
 def test_opaque_or_executable_inputs_keep_conservative_checks(command):
     assert evaluate(command)
+
+
+@pytest.mark.parametrize("adapter", ["codex", "claude"])
+@pytest.mark.parametrize(
+    ("command", "deny"),
+    [
+        ("java -cp . -version", False),
+        ("java -classpath . -version", False),
+        ("java --class-path . -version", False),
+        ("env LANG=C /opt/bin/java -cp 'lib with spaces:classes' App", False),
+        ("java -cp . -version > output.txt", True),
+        ("java -cp lib Main && cp source.txt output.txt", True),
+        ("cp source.txt output.txt", True),
+        ("awk '{print $1, length($2)>0}' input", True),
+        ("awk '{print $1, (length($2)>0)}' input", False),
+        ("awk '{print $1 > \"output.txt\"}' input", True),
+        ('test "link" = "file.txt"', False),
+        ('test "$(readlink link)" = "file.txt"', False),
+        ('[ "$(readlink -- ./links/current)" != "old" ]', False),
+        ('test "$(readlink link)" = file.txt; cp a b', True),
+        ('test "$(readlink link)" = file.txt > output.txt', True),
+        ('test "$(helper link)" = file.txt', True),
+    ],
+)
+def test_launcher_options_and_literal_comparisons(tmp_path, adapter, command, deny):
+    (tmp_path / "agentlint.yml").write_text("packs: [universal, quality, security]\n")
+    run = hook(tmp_path, "Bash", {"command": command}, adapter=adapter)
+    assert run.exit_code == 0
+    response = json.loads(run.output or "{}").get("hookSpecificOutput", {})
+    assert (response.get("permissionDecision") == "deny") is deny, run.output
+    if deny:
+        assert "no-bash-file-write" in response["permissionDecisionReason"]
+    assert not (tmp_path / "output.txt").exists()
+
+
+@pytest.mark.parametrize(
+    "lookup",
+    [
+        "readlink link; other",
+        "readlink link | other",
+        "readlink link > private-marker",
+        "readlink $(helper)",
+        "readlink $link",
+        "readlink *",
+        "readlink --unknown link",
+        "readlink one two",
+        "readlink",
+        "other readlink link",
+    ],
+)
+def test_dynamic_or_compound_readlink_stays_opaque(lookup):
+    [issue] = evaluate(f'java -cp lib Main\ntest "$({lookup})" = expected')
+    assert issue.operation == "shell command substitution" and issue.line == 2
+    assert "column 7" in issue.message and "private-marker" not in str(issue.to_dict())
+
+
+def test_readlink_only_in_a_quoted_predicate_operand():
+    from agentlint.evidence import test_result_is_reliable
+
+    word = '"$(readlink ./link)"'
+    check = f"test {word} = expected"
+    assert not evaluate(check)
+    assert split_operations(check) is None
+    assert not test_result_is_reliable(check + " && pytest")
+    for raw in (
+        f"test {word}suffix = expected",
+        f"test x = y > {word}",
+        "test $(readlink link) = expected",
+    ):
+        [issue] = evaluate(raw)
+        assert issue.operation == "shell command substitution"
+    assert "no-env-commit" not in _rule_ids("java -cp classes .env")
+    assert {"no-env-commit", "no-bash-file-write"} <= _rule_ids(check + "; /bin/cp source .env")
