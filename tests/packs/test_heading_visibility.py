@@ -91,3 +91,47 @@ def test_jsx_alternatives_and_literals(content):
 )
 def test_jsx_coexisting_headings_still_warn(content):
     assert issues(content, "tsx") == [(1, "Multiple")]
+
+
+@pytest.mark.parametrize("ext", ["jsx", "tsx"])
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        ("active", "!active"),
+        ("!active", "active"),
+        ("!!active", "!(active)"),
+        ("active", "!active && ready"),
+    ],
+)
+def test_opposite_render_conditions(first, second, ext):
+    view = f"return <>{{{first} && <h1>Inbox</h1>}}<p>Body</p>{{{second} && <h1>Archive</h1>}}</>"
+    assert not issues(view, ext)
+
+
+@pytest.mark.parametrize(
+    "view",
+    [
+        "{active && <h1>Inbox</h1>}{active && <h1>Archive</h1>}",
+        "{active && <h1>Inbox</h1>}{!ready && <h1>Archive</h1>}",
+        "{active && <h1>Inbox</h1>}<h1>Archive</h1>",
+        "{active && <h1>Inbox</h1>}{(!active || debug) && <h1>Archive</h1>}",
+        "{next() && <h1>Inbox</h1>}{!next() && <h1>Archive</h1>}",
+    ],
+)
+def test_unrelated_or_repeated_conditions_can_render_together(view):
+    assert issues("return <>" + view + "</>", "tsx") == [(1, "Multiple")]
+
+
+def test_opposite_arms_keep_the_shared_heading_in_each_outline():
+    content = "return <><h1>Home</h1>{ready && <h1>List</h1>}{!ready && <h1>Wait</h1>}</>"
+    assert issues(content, "tsx") == [(1, "Multiple"), (1, "Multiple")]
+    assert not issues(content, "tsx", maximum=2)
+
+
+def test_intervening_heading_preserves_render_requirements():
+    branches = "return <>{ready && <h1>A</h1>}MIDDLE{!ready && <h1>B</h1>}</>"
+    assert not issues(branches.replace("MIDDLE", "<h2>Details</h2>"), "tsx")
+    assert not issues(branches.replace("MIDDLE", "<h1>Details</h1>"), "tsx", maximum=2)
+    assert not issues(
+        "return <>{active ? <h1>Inbox</h1> : null}{!active && <h1>Archive</h1>}</>", "tsx"
+    )

@@ -269,7 +269,27 @@ def _mobile_change(*, mixed):
     return files
 
 
-def test_cross_platform_feature_with_supporting_edits_stays_together(root):
+@pytest.mark.parametrize("second_group", [False, True])
+def test_one_word_support_requires_a_match_regardless_of_group_count(root, second_group):
+    files = {"backend/inventory.py": "n = 1", "site/inventory.ts": "export const n = 1"}
+    if second_group:
+        files.update({"backend/tickets.py": "n = 2", "site/tickets.ts": "export const n = 2"})
+    related = ["site/tests/inventory.test.ts", "docs/inventory/overview.md"]
+    unrelated = ["docs/outdoors.md", "theme/Colors.kt", "site/main.css", "site/inventorying.js"]
+    (root / "clip.mp4").write_bytes(b"\0movie")
+    commit(root, {**files, **dict.fromkeys(related + unrelated, "// note\n")})
+    result = review(root)
+    assert result["groups"]["inventory"]["supporting_files"] == sorted(related)
+    assert result["ungrouped_files"] == sorted([*unrelated, "clip.mp4"])
+    assert result["grouped_count"] == len(files) + len(related)
+    assert result["total_count"] == result["grouped_count"] + len(result["ungrouped_files"])
+    assert (
+        len({path for row in result["component_reviews"] for path in row["files"]})
+        == result["total_count"]
+    )
+
+
+def test_cross_platform_feature_uses_only_matching_supporting_edits(root):
     before = {
         f"mobile/{platform}/{name}.{ext}": "// previous\n"
         for platform, ext in (("android", "kt"), ("ios", "swift"))
@@ -288,7 +308,21 @@ def test_cross_platform_feature_with_supporting_edits_stays_together(root):
     group = scope["groups"]["map"]
     assert group["components"] == ["mobile/android", "mobile/ios"]
     assert set(group["files"]) == {p for p in files if p.endswith(("Map.kt", "Map.swift"))}
-    assert set(group["supporting_files"]) == files.keys() - set(group["files"])
+    supporting = {
+        "docs/design/Map.board",
+        "docs/design/trails.mjs",
+        "mobile/fixtures/trails.json",
+        "mobile/android/src/main/res/values/demo.xml",
+        *(
+            f"mobile/{platform}/{name}.{ext}"
+            for platform, ext in (("android", "kt"), ("ios", "swift"))
+            for name in ("DemoScreen", "tests/TrailsMapTest")
+        ),
+        "mobile/ios/tests/DemoFlowTests.swift",
+        "mobile/android/tests/DemoFlowTest.kt",
+    }
+    assert set(group["supporting_files"]) == supporting
+    assert set(scope["ungrouped_files"]) == files.keys() - set(group["files"]) - supporting
     assert scope["components"]["mobile/fixtures"]["support"]["added"] == 800
 
 

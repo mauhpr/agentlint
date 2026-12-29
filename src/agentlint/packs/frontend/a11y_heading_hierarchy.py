@@ -9,10 +9,11 @@ from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.frontend._helpers import _WRITE_TOOLS, is_frontend_file
 from agentlint.packs.frontend.markup import Markup, _style
+from agentlint.utils.syntax import operator, required_tests
 
 
 def _jsx_context(node):
-    """Different returns and opposite arms of a conditional cannot render together."""
+    """Keep returns separate and relate opposite tests of the same local flag."""
     choices = []
     while node is not None and node.parent is not None:
         parent = node.parent
@@ -20,6 +21,23 @@ def _jsx_context(node):
             return parent.start_byte, tuple(choices)
         if parent.type == "ternary_expression":
             choices.append((parent.start_byte, node.start_byte))
+            condition = parent.child_by_field_name("condition")
+            selected = node == parent.child_by_field_name("consequence")
+        elif (
+            parent.type == "binary_expression"
+            and node == parent.child_by_field_name("right")
+            and (op := operator(parent)) in {b"&&", b"||"}
+        ):
+            condition = parent.child_by_field_name("left")
+            selected = op == b"&&"
+        else:
+            node = parent
+            continue
+        choices.extend(
+            (test.text, truth)
+            for test, truth in required_tests(condition, selected)
+            if test.type == "identifier"
+        )
         node = parent
     return None, tuple(choices)
 
@@ -49,14 +67,20 @@ class _Headings(Markup):
         outline = self.outlines[scope, component]
         active = dict(choices)
         compatible = [
-            value
+            (path, value)
             for path, value in outline.items()
             if all(active.get(key, branch) == branch for key, branch in path)
         ]
         level = int(tag[1])
-        count = max((entry[2] for entry in compatible), default=0) + (level == 1)
-        previous = max(compatible)[1] if compatible else None
-        self.headings.append((level, line, count, previous))
+        # A shared heading applies to both alternatives. Never carry a
+        # conditional count through it into the opposite branch.
+        shared = outline.get((), (0, 0, 0))[2]
+        branch = max((entry[2] for path, entry in compatible if path), default=0)
+        previous = max((entry for _, entry in compatible), default=(0, None, 0))[1]
+        self.headings.append((level, line, shared + branch + 1, previous))
+        count = outline.get(choices, (0, 0, 0))[2]
+        if level == 1:
+            count = (branch if choices else shared) + 1
         outline[choices] = (len(self.headings), level, count)
 
 

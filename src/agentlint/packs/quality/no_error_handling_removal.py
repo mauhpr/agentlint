@@ -5,10 +5,9 @@ from __future__ import annotations
 import ast
 import re
 import subprocess
-from collections import Counter
 from pathlib import Path
 
-from agentlint.core.analysis import scoped_statements
+from agentlint.core.analysis import binding_counts, scoped_statements
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.file_patterns import JS_TS_EXTENSIONS, NATIVE_HANDLERS
 from agentlint.packs.quality.guard_sites import (
@@ -90,22 +89,6 @@ def _compare_guards(
     return missing, emptied
 
 
-def _bindings(tree: ast.AST) -> Counter:
-    names = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store | ast.Del):
-            names.append(node.id)
-        elif isinstance(node, ast.arg):
-            names.append(node.arg)
-        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
-            names.append(node.name)
-        elif isinstance(node, ast.Import | ast.ImportFrom):
-            names.extend(alias.asname or alias.name.split(".")[0] for alias in node.names)
-        elif isinstance(node, ast.ExceptHandler | ast.MatchAs | ast.MatchStar) and node.name:
-            names.append(node.name)
-    return Counter(names)
-
-
 def _verified_relocation(
     context: RuleContext,
     old: ast.Module,
@@ -120,7 +103,7 @@ def _verified_relocation(
     not evidence that handling survived.
     """
     try:
-        new_bindings = _bindings(new)
+        new_bindings = binding_counts(new)
         root = Path(context.project_dir).resolve()
         current = (root / (context.file_path or "")).resolve()
         inspected = {Path(path).resolve(): text for path, text in context.related_files.items()}
@@ -152,7 +135,7 @@ def _verified_relocation(
             )
             if module is None:
                 return False
-            module_bindings = _bindings(module)
+            module_bindings = binding_counts(module)
             for alias in stmt.names:
                 functions = [
                     node
@@ -374,7 +357,10 @@ class NoErrorHandlingRemoval(Rule):
                 or not _verified_relocation(context, old, new, guard, relocated)
             ]
             locations = [(g.line, g.kind, ".".join(g.scope)) for g in unverified]
-            review = local_sites(file_path, old_content, new_content, old, new, unverified, current)
+            by_line = local_sites(
+                file_path, old_content, new_content, old, new, unverified, current
+            )
+            review = {loc: by_line.get(loc[0], []) for loc in locations}
             removed = {guard.statement for guard in missing}
             retained = {
                 guard.statement: guard.scope
@@ -404,18 +390,27 @@ class NoErrorHandlingRemoval(Rule):
             if deleting and locations:
                 return _deleted_file(context, self, locations[0][0], len(locations))
         previous = old_content.splitlines()
+
+        def message(line: int, kind: str, scope: str) -> str:
+            owner = f" in {scope}" if scope else ""
+            sites = review.get((line, kind, scope), [])
+            if len(sites) == 3 and sites[1]["kind"] == "call" and sites[2]["kind"] == "handler":
+                candidate = sites[2]
+                path = context.relative_file_path or file_path
+                return (
+                    f"Local {kind} removed{owner}. Possible relocation to "
+                    f"{candidate['symbol']} at {path}:{candidate['line']} via call on line {sites[1]['line']}."
+                )
+            return f"Local {kind} removed or relocated{owner}: {previous[line - 1].strip()}"
+
         findings = [
             Violation(
                 rule_id=self.id,
-                message=(
-                    f"Local {kind} removed or relocated"
-                    + (f" in {scope}" if scope else "")
-                    + f": {previous[line - 1].strip()}"
-                ),
+                message=message(line, kind, scope),
                 severity=self.severity,
                 file_path=file_path,
                 line=line,
-                review_sites=review.get(line, []),
+                review_sites=review.get((line, kind, scope), []),
                 suggestion=(
                     "Verify equivalent handling in the called helper. This per-file "
                     "check cannot establish removal across files. Preserve the guard "

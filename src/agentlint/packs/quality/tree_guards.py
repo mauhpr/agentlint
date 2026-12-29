@@ -12,7 +12,7 @@ from tree_sitter import Node, Parser
 from agentlint.core.analysis import AnalysisDiagnostic, FileAnalysis
 from agentlint.packs.file_patterns import NATIVE_HANDLERS
 from agentlint.packs.quality.guard_sites import EmptyClause, match_sites
-from agentlint.utils.syntax import language
+from agentlint.utils.syntax import expression, language
 
 _OWNERS = {
     "class",
@@ -59,6 +59,99 @@ class _Site:
 
 
 _EMPTY = {"comment", "line_comment", "block_comment", "multiline_comment", "empty_statement"}
+
+
+class _ScriptCalls:
+    """Track direct calls to unique module helpers in the inspected after tree."""
+
+    def __init__(self):
+        self.definitions: set[str] = set()
+        self.bindings: Counter[str] = Counter()
+        self.calls: dict[tuple[tuple[str, ...], str], int] = {}
+        self.exits: dict[Node, int] = {}
+
+    def _shadow(self, node: Node) -> None:
+        # A shadowed or rebound callee is not a reliable link.
+        pending = [node]
+        while pending:
+            part = pending.pop()
+            if part.type in {"identifier", "shorthand_property_identifier_pattern"}:
+                self.bindings[part.text.decode()] += 1
+            pending.extend(part.named_children)
+
+    def _reachable(self, statement: Node) -> bool:
+        """Exclude statically dead calls. A dynamic condition still needs review."""
+        while (parent := statement.parent) and parent.type not in _OWNERS:
+            if parent in self.exits and statement.start_byte >= self.exits[parent]:
+                return False
+            if parent.type == "if_statement":
+                condition = expression(parent.child_by_field_name("condition"))
+                if condition.type in {"true", "false"}:
+                    positive = statement == parent.child_by_field_name("consequence")
+                    if positive != (condition.type == "true"):
+                        return False
+            statement = parent
+        return True
+
+    def visit(self, node: Node, scope: tuple[str, ...]) -> None:
+        if node.type in {"function_declaration", "variable_declarator", "class_declaration"}:
+            name = node.child_by_field_name("name")
+            if name is None:
+                return
+            if name.type in {"object_pattern", "array_pattern"}:
+                self._shadow(name)
+                return
+            symbol = name.text.decode()
+            self.bindings[symbol] += 1
+            parent = node.parent
+            if node.type == "variable_declarator":
+                value = node.child_by_field_name("value")
+                if not value or value.type not in {"arrow_function", "function_expression"}:
+                    return
+                parent = parent.parent
+            if parent.type == "export_statement":
+                parent = parent.parent
+            if parent.type == "program":
+                self.definitions.add(symbol)
+        elif node.type in {"formal_parameters", "import_statement"}:
+            self._shadow(node)
+        elif node.type == "catch_clause" and (param := node.child_by_field_name("parameter")):
+            self._shadow(param)
+        elif (
+            node.type in {"return_statement", "throw_statement"}
+            and node.parent.type == "statement_block"
+        ):
+            self.exits.setdefault(node.parent, node.end_byte)
+        elif node.type == "assignment_expression":
+            self._shadow(node.child_by_field_name("left"))
+        elif node.type == "call_expression":
+            callee = node.child_by_field_name("function")
+            if (
+                not callee
+                or callee.type != "identifier"
+                or node.child_by_field_name("optional_chain")
+            ):
+                return
+            statement = node.parent
+            while statement.type in {"await_expression", "parenthesized_expression"}:
+                statement = statement.parent
+            if statement.type not in {
+                "return_statement",
+                "expression_statement",
+                "arrow_function",
+                "variable_declarator",
+            }:
+                return
+            if self._reachable(statement):
+                self.calls.setdefault((scope, callee.text.decode()), callee.start_point.row + 1)
+
+    def link(self, previous: _Site, target: _Site) -> int | None:
+        if len(target.owner) != 1 or "<anonymous>" in previous.owner or not target.action:
+            return None
+        name = target.owner[0]
+        if name in self.definitions and self.bindings[name] == 1:
+            return self.calls.get((previous.owner, name))
+        return None
 
 
 def _first_action(body: Node | None) -> int | None:
@@ -168,7 +261,13 @@ def _parse(parser: Parser, source: bytes, suffix: str) -> Node:
 
 
 def _sites(
-    parser: Parser, content: str, path: str, analysis: FileAnalysis, rule_id: str, snapshot: str
+    parser: Parser,
+    content: str,
+    path: str,
+    analysis: FileAnalysis,
+    rule_id: str,
+    snapshot: str,
+    calls: _ScriptCalls | None = None,
 ):
     suffix = Path(path).suffix
     language = NATIVE_HANDLERS.get(suffix, "JS/TS")
@@ -198,6 +297,8 @@ def _sites(
         node, scope = pending.pop()
         if node.type in _OWNERS and (owner := _owner(node)):
             scope = (*scope, owner)
+        if calls is not None:
+            calls.visit(node, scope)
         found = (
             _native_site(node, scope, suffix)
             if suffix in NATIVE_HANDLERS
@@ -214,9 +315,12 @@ def _sites(
     return sites
 
 
+_Location = tuple[int, str, str]
+
+
 def removed_handlers(
     path: str, before: str, after: str, analysis: FileAnalysis, rule_id: str
-) -> tuple[list[tuple[int, str, str]], list[EmptyClause], dict[int, list[dict]]] | None:
+) -> tuple[list[_Location], list[EmptyClause], dict[_Location, list[dict]]] | None:
     """Retain exact sites first, then allow body edits within the same owner."""
     suffix = Path(path).suffix
     if suffix in NATIVE_HANDLERS:
@@ -229,15 +333,26 @@ def removed_handlers(
     old = _sites(parser, before, path, analysis, rule_id, "before")
     if not old:
         return [], [], {}
-    new = _sites(parser, after, path, analysis, rule_id, "after")
+    calls = None if suffix in NATIVE_HANDLERS else _ScriptCalls()
+    new = _sites(parser, after, path, analysis, rule_id, "after", calls)
     if new is None:
         return None
+    counts = Counter((s.kind, s.text) for s in old + new)
+    targets = {(s.kind, s.text): s for s in new}
+    # An unrelated try in the old owner cannot stand in for an exact
+    # extraction elsewhere. Still match edits to the same protected block.
+    moved = set()
+    if calls is not None:
+        for site in old:
+            key = site.kind, site.text
+            if counts[key] == 2 and key in targets and targets[key].owner != site.owner:
+                moved.add(key)
     missing, pairs = match_sites(
         old,
         new,
         lambda s: (s.owner, s.kind, s.protected, s.text),
         lambda s: (s.owner, s.kind, s.protected),
-        lambda s: (s.owner, s.kind),
+        lambda s: (s.owner, s.kind, s.text if (s.kind, s.text) in moved else None),
     )
     lost = sorted((s.line, s.kind, ".".join(s.owner)) for s in missing)
     emptied = [
@@ -246,22 +361,41 @@ def removed_handlers(
         if a.action and b.clause and b.action is None
     ]
     review = {}
-    if missing and suffix in NATIVE_HANDLERS:
-        # Exact clause text can link a rename even when the protected call
-        # changed. Only offer a unique match, and always retain the warning.
-        counts = Counter((s.kind, s.text) for s in old + new)
-        targets = {(s.kind, s.text): s for s in new}
+    if missing:
+        # Native sites record the clause. Script sites retain the entire try
+        # and additionally require a call from the previous owner.
         for site in missing:
             key = (site.kind, site.text)
-            if counts[key] == 2 and (target := targets.get(key)):
-                review[site.line] = [
-                    dict(
-                        file_path=path,
-                        line=s.line,
-                        kind="handler",
-                        symbol=".".join(s.owner),
-                        snapshot=snapshot,
-                    )
-                    for s, snapshot in ((site, "before"), (target, "after"))
-                ]
+            location = (site.line, site.kind, ".".join(site.owner))
+            source = dict(
+                file_path=path,
+                line=site.line,
+                kind="handler",
+                symbol=".".join(site.owner),
+                snapshot="before",
+            )
+            if calls is not None:
+                review[location] = [source]
+            target = targets.get(key)
+            if counts[key] != 2 or target is None:
+                continue
+            symbol = ".".join(target.owner)
+            sites = [source]
+            if calls is not None:
+                line = calls.link(site, target)
+                if not line:
+                    continue
+                sites.append(
+                    dict(file_path=path, line=line, kind="call", symbol=symbol, snapshot="after")
+                )
+            sites.append(
+                dict(
+                    file_path=path,
+                    line=target.line,
+                    kind="handler",
+                    symbol=symbol,
+                    snapshot="after",
+                )
+            )
+            review[location] = sites
     return lost, emptied, review

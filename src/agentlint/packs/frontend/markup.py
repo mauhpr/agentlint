@@ -35,6 +35,14 @@ def _style(attrs: dict[str, str]) -> dict[str, str]:
     return style
 
 
+def statically_hidden(attrs: dict[str, str]) -> bool:
+    # Unresolved expressions may be visible. A CSS class name alone
+    # reveals nothing about the element's actual display.
+    return ("hidden" in attrs and not attrs["hidden"].startswith("{")) or _style(attrs).get(
+        "display"
+    ) == "none"
+
+
 class Markup(HTMLParser):
     def __init__(self):
         super().__init__()
@@ -45,11 +53,7 @@ class Markup(HTMLParser):
         return self.stack[-1][1] if self.stack else None
 
     def hidden(self, tag, attrs):
-        # Unresolved expressions may be visible. A CSS class name alone
-        # reveals nothing about the element's actual display.
-        return ("hidden" in attrs and not attrs["hidden"].startswith("{")) or _style(attrs).get(
-            "display"
-        ) == "none"
+        return statically_hidden(attrs)
 
     def handle_endtag(self, tag):
         if tag not in _VOID:
@@ -93,17 +97,35 @@ def _jsx_value(node) -> str:
     return unescape(node.text[1:-1].decode()).strip()
 
 
+def jsx_attributes(node) -> dict[str, str]:
+    """Read literal attributes consistently across JSX rules."""
+    attrs = {}
+    for attr in node.named_children:
+        if attr.type != "jsx_attribute" or not attr.named_children:
+            continue
+        key = attr.named_children[0].text.decode().lower()
+        if len(attr.named_children) == 1:
+            attrs[key] = ""
+            continue
+        value = attr.named_children[1]
+        if key in {"hidden", "aria-hidden", "open"} and value.type == "jsx_expression":
+            expression = value.text[1:-1].strip()
+            if expression == b"true" or (
+                key == "aria-hidden" and expression in {b"'true'", b'"true"'}
+            ):
+                attrs[key] = "true"
+            elif key == "open" and expression != b"false":
+                attrs[key] = "dynamic"
+            continue
+        attrs[key] = _jsx_value(value)
+    return attrs
+
+
 def _jsx(form: Markup, source: str, suffix: str) -> bool:
     """Feed JSX tags and label text only. JavaScript strings and comments are data."""
-    from tree_sitter import Parser
+    from agentlint.utils.syntax import jsx_root
 
-    from agentlint.utils.syntax import language
-
-    parser = Parser(language(suffix))
-    root = parser.parse(source.encode()).root_node
-    if root.has_error and source.lstrip().startswith("<"):
-        # Adjacent JSX siblings in an edit fragment need a containing element.
-        root = parser.parse(b"<>" + source.encode() + b"</>").root_node
+    root = jsx_root(source, suffix)
     if root.has_error:
         return False
     pending = [root]
@@ -115,25 +137,7 @@ def _jsx(form: Markup, source: str, suffix: str) -> bool:
                 continue
             tag = name.text.decode()
             if node.type != "jsx_closing_element":
-                attrs = {}
-                for attr in node.named_children:
-                    if attr.type != "jsx_attribute" or not attr.named_children:
-                        continue
-                    key = attr.named_children[0].text.decode().lower()
-                    if len(attr.named_children) == 1:
-                        attrs[key] = ""
-                        continue
-                    value = attr.named_children[1]
-                    if key in {"hidden", "aria-hidden", "open"} and value.type == "jsx_expression":
-                        expression = value.text[1:-1].strip()
-                        if expression == b"true" or (
-                            key == "aria-hidden" and expression in {b"'true'", b'"true"'}
-                        ):
-                            attrs[key] = "true"
-                        elif key == "open" and expression != b"false":
-                            attrs[key] = "dynamic"
-                        continue
-                    attrs[key] = _jsx_value(value)
+                attrs = jsx_attributes(node)
                 form.start(tag, attrs, node.start_point.row + 1, node)
             if node.type != "jsx_opening_element":
                 form.handle_endtag(tag)

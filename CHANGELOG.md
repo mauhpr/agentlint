@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v2.18.1 (2026-12-29) — Rendered lists and review context
+
+- Check the collection rendered by a JSX map. A different list or a length check before filtering no longer hides a missing empty state. Recognize nonempty literals, local constants, static object entries and required tuple elements.
+- Recognize opposite tests of a local flag in heading outlines. Headings that can appear together still count toward the limit.
+- Match supporting paths to a feature even when only one group exists. Unmatched paths remain in the full review and component inventory.
+- Relate async Python implementations to local protocols and awaited callers. Standalone functions and uncertain matches still receive advice.
+- Point a JavaScript or TypeScript handler warning to a possible called helper when its protected operation and handler match. Preserve the original warning and severity.
+
 ## v2.18.0 (2026-12-29) — Session review and test activity
 
 - Use `agentlint report --summary --last` to see completed edits, test outcomes, blocked actions, security flags and measured hook time. Use `agentlint feedback ID --last --outcome false-positive` to label an intervention locally. Applied suggestions and prevented mistakes require explicit feedback. Labels never change policy or approvals.
