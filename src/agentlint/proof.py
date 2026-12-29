@@ -17,6 +17,7 @@ from agentlint.evidence import (
     git_head,
     receipt_command_id,
     records,
+    scope_id,
 )
 from agentlint.runners import identify_runner, runner_operations, selection_limit
 from agentlint.session import session_keys
@@ -152,13 +153,17 @@ class Proof:
         if self.revision != self.head:
             return result("other_revision")
         digest = command_id(command)
+        scoped = scope_id(digest, projects)
         fallback = None
         for row in self.history:
             if row["kind"] not in {"test-observation", "test-run"}:
                 continue
             observed = row.get("command")
             gap = row["kind"] == "test-observation"
-            if gap and row.get("command_id") != digest:
+            if gap and (
+                row.get("command_id") != digest
+                or row.get("scope_id", scoped) not in (digest, scoped)
+            ):
                 continue
             if not gap and receipt_command_id(row) != digest:
                 if (

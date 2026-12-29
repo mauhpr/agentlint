@@ -377,9 +377,10 @@ def find_test_command(command: str, commands: tuple[str, ...] = ()) -> str | Non
 
 
 def test_result_is_reliable(command: str, commands: tuple[str, ...] = ()) -> bool:
-    """Instrumentation requires a runner report in addition to shell proof."""
+    """Some runners can exit successfully without executing a single test."""
     operations = runner_operations(command) or []
     runners = [identify_runner(list(op.words), commands) for op in operations]
     return shell_reliable(operations, runners) and not any(
-        r in {"instrumentation", "connected", "candidate"} for r in runners
+        r in {"instrumentation", "connected", "candidate"} or "--pass-with-no-tests" in op.words
+        for op, r in zip(operations, runners, strict=True)
     )

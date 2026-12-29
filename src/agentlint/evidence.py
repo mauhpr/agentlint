@@ -93,6 +93,21 @@ def assess_test(context) -> tuple[str, str] | None:
     return (assessment.command, assessment.result) if assessment else None
 
 
+def superseding_gap(context, assessment: TestAssessment, run: ScopedRun | None) -> str | None:
+    """Only a completed rerun can invalidate earlier evidence for this command."""
+    if assessment.result == "passed" or (run and not run.projects):
+        return None
+    if assessment.result == "unknown":
+        status = outcome(failed_event=False, tool_response=context.tool_response)
+        if status in {"running", "awaiting_approval"}:
+            return None
+        # An unscoped hint about a group or a text-only observation cannot
+        # establish which command finished. A declared suite has its own binding.
+        if not run and (status != "passed" or assessment.command != context.command):
+            return None
+    return run.gap if run else assessment.result
+
+
 def assess_test_run(context) -> TestAssessment | None:
     """Single verdict for reminders and receipts. Discovery alone is never proof."""
     from agentlint.models import HookEvent
@@ -118,7 +133,8 @@ def assess_test_run(context) -> TestAssessment | None:
     runner = next((r for r in runners if r), None)
     if not runner:
         return None
-    recognized = operations[runners.index(runner)].text
+    operation = operations[runners.index(runner)]
+    recognized = operation.text
     if observed_only:
         return TestAssessment(
             recognized,
@@ -157,7 +173,7 @@ def assess_test_run(context) -> TestAssessment | None:
     complete = any(s["command"] == recognized for s in suites)
     report = runner_report(recognized, response, runner, complete=complete)
     if (complete or runner in {"pytest", "py.test"}) and (not report or report.result == "passed"):
-        limit = selection_limit(list(operations[runners.index(runner)].words)) if complete else None
+        limit = selection_limit(list(operation.words)) if complete else None
         if not limit and runner in {"pytest", "py.test"} and os.getenv("PYTEST_ADDOPTS"):
             try:
                 limit = selection_limit(["pytest", *shlex.split(os.environ["PYTEST_ADDOPTS"])])
@@ -169,6 +185,12 @@ def assess_test_run(context) -> TestAssessment | None:
             return TestAssessment(recognized, "unknown", "Runner excluded tests")
     if report:
         return report
+    if "--pass-with-no-tests" in operation.words and not (
+        summary_source(command, operations) and passing_summary("playwright", response)
+    ):
+        return TestAssessment(
+            recognized, "unknown", "Runner allows zero tests and reported no confirmed passes"
+        )
     if status == "passed":
         return TestAssessment(recognized, "passed")
     if (
@@ -245,9 +267,11 @@ def write_receipt(
     }
     if result is not None:
         receipt["result"] = result
-    if kind == "test-run" and re.search(r"(?<![\w-])[A-Za-z_]\w*=", command):
-        # Inline environment values can include credentials. Retain exact
-        # matching and later invalidation without writing those values.
+    if kind == "test-run" and (
+        len(command) > 500 or re.search(r"(?<![\w-])[A-Za-z_]\w*=", command)
+    ):
+        # Redaction and display truncation must not change the identity used
+        # to match a later rerun. Inline assignments may contain credentials.
         receipt.update(command="[redacted]", command_id=command_id(command))
     if scoped_run is not None:
         receipt.update(
@@ -272,19 +296,37 @@ def receipt_command_id(row: dict) -> str:
     return command_id(str(row.get("command", "")))
 
 
+def scope_id(digest: str, projects) -> str:
+    """The same literal command can run in several inferred projects."""
+    if (
+        not isinstance(projects, (list, tuple))
+        or not projects
+        or not all(isinstance(item, str) for item in projects)
+    ):
+        return digest
+    return command_id(json.dumps([digest, sorted(projects)]))
+
+
 def observe_gap(
-    repo: str, command: str, result: str, agent_id: str | None, revision: str | None
+    repo: str,
+    command: str,
+    result: str,
+    agent_id: str | None,
+    revision: str | None,
+    projects: tuple[str, ...] = (),
 ) -> None:
-    """Store only a digest and a fixed verdict. A gap is never a passing receipt."""
+    """Store digests and a fixed verdict. A gap is never a passing receipt."""
     from agentlint.session import _session_key
 
+    digest = command_id(command)
     _save(
         receipts_dir() / "observations",
         dict(
             v=1,
             kind="test-observation",
             repo=str(Path(repo).resolve()),
-            command_id=command_id(command),
+            command_id=digest,
+            scope_id=scope_id(digest, projects),
             result=result,
             session_id=_session_key(),
             agent_id=agent_id,
@@ -380,9 +422,9 @@ def find_receipts(
             continue
         if data["kind"] == "test-observation" or (data["kind"] == "test-run" and not _passed(data)):
             key = (
-                data.get("command_id")
+                data.get("scope_id", data.get("command_id"))
                 if data["kind"] == "test-observation"
-                else receipt_command_id(data)
+                else scope_id(receipt_command_id(data), data.get("projects"))
             )
             if isinstance(key, str) and data.get("git_sha") == head:
                 invalidated[key] = max(invalidated.get(key, 0), created)
@@ -392,12 +434,16 @@ def find_receipts(
         ):
             continue
         found.append(data)
-    found = [
-        r
-        for r in found
-        if r["kind"] != "test-run"
-        or r["_created_ts"] > invalidated.get(receipt_command_id(r), float("-inf"))
-    ]
+
+    def current(row: dict) -> bool:
+        if row["kind"] != "test-run":
+            return True
+        digest = receipt_command_id(row)
+        scoped = scope_id(digest, row.get("projects"))
+        # Older and worktree-wide observations only carry the command identity.
+        return row["_created_ts"] > max(invalidated.get(digest, 0), invalidated.get(scoped, 0))
+
+    found = [r for r in found if current(r)]
     return sorted(found, key=lambda r: r["_created_ts"], reverse=True)
 
 

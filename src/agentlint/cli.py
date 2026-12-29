@@ -722,7 +722,14 @@ def _record_test_evidence(context):
     ):
         return
     try:
-        from agentlint.evidence import assess_test_run, exit_status, observe_gap, write_receipt
+        from agentlint.evidence import (
+            assess_test_run,
+            exit_status,
+            git_head,
+            observe_gap,
+            superseding_gap,
+            write_receipt,
+        )
         from agentlint.session import operation_workspace
 
         run = context.scoped_run
@@ -731,8 +738,15 @@ def _record_test_evidence(context):
             return
         command, result = assessment.command, assessment.result
         repo = operation_workspace(context, command)
-        if repo and result != "passed" and run and run.projects:
-            observe_gap(repo, command, run.gap, context.agent_id, run.revision)
+        if repo and (gap := superseding_gap(context, assessment, run)):
+            observe_gap(
+                repo,
+                command,
+                gap,
+                context.agent_id,
+                run.revision if run else git_head(repo),
+                run.projects if run else (),
+            )
         elif repo and result == "passed":
             write_receipt(
                 "test-run",

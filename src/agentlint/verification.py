@@ -361,7 +361,7 @@ def execute_suite(
         or run.capture != "start-and-completion"
         or not run.snapshots
     ):
-        observe_gap(root, configured, run.gap, ctx.agent_id, run.revision)
+        observe_gap(root, configured, run.gap, ctx.agent_id, run.revision, run.projects)
         detail = run.reason or verdict.reason or verdict.result
         return status if status > 0 else 1, f"Unverified · {detail}"
     write_receipt(

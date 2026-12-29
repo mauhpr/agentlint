@@ -40,6 +40,49 @@ _REPORT_DIRECTORIES = {
 }
 
 
+def _receipts(state: dict, settings: dict) -> list[dict]:
+    from agentlint.evidence import find_receipts
+    from agentlint.session import _session_key
+
+    return find_receipts(
+        state["_drift_worktree"],
+        kind="test-run",
+        extra_dirs=settings.get("receipts_dirs") or [],
+        max_age=settings.get("max_age"),
+        session_id=_session_key(),
+        agent_id=state["_drift_agent"],
+    )
+
+
+def _restore_edits(state: dict, settings: dict, command: str, projects: tuple[str, ...]) -> None:
+    """Reopen only edits that lose their last matching pass on this revision."""
+    from agentlint.evidence import command_id, receipt_command_id
+    from agentlint.verification import uncovered_edits
+
+    tested = state["_drift_tested"]
+    worktree = state["_drift_worktree"]
+    affected = [
+        path
+        for path in tested["paths"]
+        if not projects or project_of(path, worktree, settings.get("_projects", [])) in projects
+    ]
+    if not affected:
+        return
+    # The hook persists this observation after rule evaluation. Exclude the
+    # superseded command now, but keep valid independent suites for the same files.
+    digest = command_id(command)
+    others = [r for r in _receipts(state, settings) if receipt_command_id(r) != digest]
+    if projects:
+        affected = uncovered_edits(worktree, settings, {**state, "edited_files": affected}, others)
+    elif others and others[0]["_created_ts"] >= tested["since"]:
+        return
+    if affected:
+        tested["paths"] = sorted(set(tested["paths"]).difference(affected))
+        state["edited_files"] = sorted(set(state.get("edited_files", [])).union(affected))
+        state["last_test_run"] = False
+        state["_drift_warned_at_commit"] = False
+
+
 class DriftDetector(Rule):
     """Warn when many files are edited without running tests."""
 
@@ -51,7 +94,13 @@ class DriftDetector(Rule):
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
         state = context.drift_state if context.drift_state is not None else context.session_state
-        from agentlint.evidence import assess_test_run, exit_status, git_head, outcome
+        from agentlint.evidence import (
+            assess_test_run,
+            exit_status,
+            git_head,
+            outcome,
+            superseding_gap,
+        )
         from agentlint.session import _session_key, operation_workspace, workspace_dir
 
         evidence_cfg = context.config.get("_evidence", {}) or {}
@@ -111,6 +160,7 @@ class DriftDetector(Rule):
             "_drift_warned",
             "_drift_warned_at_commit",
             "_drift_last_test",
+            "_drift_tested",
             "_drift_agent",
             "_drift_worktree",
             "_test_results",
@@ -142,18 +192,9 @@ class DriftDetector(Rule):
             if files_edited > threshold and not last_test_run:
                 if state.get("_drift_warned_at_commit"):
                     return []
-                from agentlint.evidence import describe, find_receipts
+                from agentlint.evidence import describe
 
-                extra = evidence_cfg.get("receipts_dirs") or []
-                max_age = evidence_cfg.get("max_age")
-                latest = find_receipts(
-                    worktree,
-                    kind="test-run",
-                    extra_dirs=extra,
-                    max_age=max_age,
-                    session_id=session_id,
-                    agent_id=actor,
-                )
+                latest = _receipts(state, evidence_cfg)
                 suggestion = "Run your test suite before committing — drift this large is a common source of regressions."
                 if project_tests:
                     from agentlint.verification import uncovered_edits
@@ -209,10 +250,11 @@ class DriftDetector(Rule):
             if assessment.reason:
                 reasons = state.setdefault("_test_reasons", {}).setdefault(result, {})
                 reasons[assessment.reason] = reasons.get(assessment.reason, 0) + 1
+            revision = run.revision if run else git_head(worktree)
             state["_drift_last_test"] = {
                 "fingerprint": hashlib.sha256(command.encode()).hexdigest()[:12],
                 "command": runner_label(command),
-                "revision": run.revision if run else git_head(worktree),
+                "revision": revision,
                 "exit_code": exit_status(context.tool_response),
                 "result": result,
                 "reason": assessment.reason,
@@ -233,21 +275,32 @@ class DriftDetector(Rule):
                 last.update(projects=list(run.projects), scope_reason=run.reason)
                 for project in run.projects or ("?",):
                     state.setdefault("_project_tests", {})[project] = last
+            tested = state.get("_drift_tested", {})
+            if tested.get("revision") != revision:
+                state.pop("_drift_tested", None)
+                tested = {}
             if result == "passed":
-                if project_tests:
-                    if not run or not run.snapshots:
-                        return []
-                    state["edited_files"] = [
-                        path
-                        for path in state.get("edited_files", [])
-                        if project_of(path, worktree, projects) not in run.snapshots
-                    ]
-                else:
-                    state["edited_files"] = []
+                if project_tests and (not run or not run.snapshots):
+                    return []
+                edited = set(state.get("edited_files", []))
+                covered = {
+                    path
+                    for path in edited
+                    if not project_tests or project_of(path, worktree, projects) in run.snapshots
+                }
+                if covered:
+                    state["_drift_tested"] = {
+                        "revision": revision,
+                        "paths": sorted(covered.union(tested.get("paths", []))),
+                        "since": state["last_edit_ts"],
+                    }
+                state["edited_files"] = sorted(edited - covered)
                 state["last_test_run"] = not state["edited_files"]
                 state["_drift_warned"] = len(state["edited_files"]) > threshold
                 state["_drift_warned_at_commit"] = False
                 return []
+            if tested and superseding_gap(context, assessment, run):
+                _restore_edits(state, evidence_cfg, command, run.projects if run else ())
 
         # Track unique file edits — only count code files.
         if context.tool_name in _WRITE_TOOLS:

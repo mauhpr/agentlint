@@ -174,6 +174,18 @@ verify a suite. The [session report](session-review.md) shows the distinction.
 When a test invocation includes an inline environment assignment, its receipt
 uses a command fingerprint and a redacted display value.
 
+Node's TAP and spec summaries include counts for passes, skips and TODOs.
+AgentLint reads those counts even through package scripts such as `npm test`.
+Python's `unittest` can report `OK (skipped=1)` after running one test.
+If every case was skipped, marked TODO or expected to fail, the run earns no
+receipt. A declared suite also needs a complete run without skipped cases.
+Test names and ordinary log messages do not count as runner summaries.
+
+With Playwright's `--pass-with-no-tests`, exit zero can mean the runner found
+nothing. Provide a positive terminal summary such as `1 passed (561ms)`
+with the successful exit status, or a structured test report. If the output
+is missing or inconclusive, AgentLint keeps the reminder and reports why.
+
 You can save the runner's exit code immediately, show the end of a log,
 and return that exact code from a shell script.
 
@@ -237,6 +249,12 @@ receipts remain visible through `agentlint evidence`.
 Absolute-path edits are attributed to the file's actual Git worktree, even when
 the selected project is a parent directory. Saving evidence or other non-code
 files does not advance the last code-edit timestamp.
+
+If a rerun fails or skips the tests, the previous pass for that command and
+project no longer counts on this revision. Edits that lose their last
+matching pass count toward the reminder again. Another valid suite can still
+cover them. A running process or a pending approval leaves earlier evidence
+intact until a result arrives.
 
 ### Test evidence for each project
 

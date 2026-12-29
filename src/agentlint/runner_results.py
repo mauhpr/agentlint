@@ -16,14 +16,19 @@ class TestAssessment:
     summary_only: bool = False
 
 
-def passing_summary(runner: str, response: dict) -> bool:
-    """Recognize test activity in text-only host output. This is never proof of success."""
-    streams = [
-        text.strip()
+def _streams(response: dict) -> list[str]:
+    """Strip colors and Playwright's cursor-up/clear-line reporter prefix."""
+    return [
+        re.sub(r"\x1b\[(?:[\d;]*m|1A|2K)", "", text).strip()
         for key in ("stdout", "stderr", "output", "aggregated_output")
         if isinstance(text := response.get(key), str) and text.strip()
     ]
-    if len(streams) != 1 or "Warning: truncated output" in streams[0]:
+
+
+def passing_summary(runner: str, response: dict) -> bool:
+    """Recognize test activity in text-only host output. This is never proof of success."""
+    streams = _streams(response)
+    if len(streams) != 1 or not streams[0] or "Warning: truncated output" in streams[0]:
         return False
     text = streams[0]
     if runner in {"pytest", "py.test", "make"}:
@@ -44,34 +49,106 @@ def passing_summary(runner: str, response: dict) -> bool:
     return False
 
 
+def _structured_report(command: str, report: object, complete: bool) -> TestAssessment:
+    if not isinstance(report, dict):
+        return TestAssessment(command, "unknown", "Invalid test report")
+    counts = [report.get(key) for key in ("passed", "failed", "skipped", "unknown")]
+    if any(type(value) is not int or value < 0 for value in counts):
+        return TestAssessment(command, "unknown", "Missing or invalid test counts")
+    passed, failed, skipped, unknown = counts
+    if failed:
+        return TestAssessment(command, "failed")
+    if unknown:
+        return TestAssessment(command, "unknown", "Report contains unknown results")
+    if complete and skipped:
+        return TestAssessment(command, "skipped", "Report contains skipped tests")
+    if passed:
+        return TestAssessment(command, "passed")
+    if skipped:
+        return TestAssessment(command, "skipped", "Report marks all tests skipped")
+    return TestAssessment(command, "unknown", "Empty test report")
+
+
+def _native_gap(command: str, output: str, complete: bool) -> TestAssessment | None:
+    """Node and unittest count skipped cases among the tests they ran."""
+    if re.search(r"(?m)^[ \t]*[ℹ#] cancelled [1-9]\d*\s*$", output):
+        return TestAssessment(command, "unknown", "Node reported cancelled tests")
+    if re.search(r"(?m)^[ \t]*[ℹ#] (?:tests|pass) 0\s*$", output):
+        return TestAssessment(command, "skipped", "Node reported no passing tests")
+    if re.search(r"(?m)^[ \t]*[ℹ#] (?:skipped|todo) [1-9]\d*\s*$", output) and (
+        complete or not re.search(r"(?m)^[ \t]*[ℹ#] pass [1-9]\d*\s*$", output)
+    ):
+        return TestAssessment(command, "skipped", "Node reported skipped or TODO tests")
+    # A log tail may include the OK line but omit the count. Do not infer a pass.
+    for match in re.finditer(
+        r"(?m)(?:^Ran (\d+) tests? in [\d.]+s\s+)?^OK \(([^()\n]+)\)[ \t\r]*$", output
+    ):
+        total, detail = match.groups()
+        counts = re.findall(r"(?:skipped|expected failures)=(\d+)", detail)
+        if not counts:
+            continue
+        if any(len(count) > 12 for count in [total or "", *counts]):
+            return TestAssessment(command, "unknown", "Invalid unittest counts")
+        skipped = sum(map(int, counts))
+        if skipped and (complete or skipped >= int(total or 0)):
+            return TestAssessment(
+                command, "skipped", "unittest reported skips or expected failures"
+            )
+    return None
+
+
+# A count must be a summary item, not part of a test name or a sentence.
+_COUNT = (
+    r"(?im)^[= \t]*(?:Tests?:?[ \t]+|test result: \w+\. )?"
+    r"(?:\d+ (?:[a-z]+|tests? completed)[ \t]*[,;|][ \t]*)*"
+    r"[1-9]\d* (?:tests? )?"
+    r"{}(?=[ \t]*(?:[,;|=(]|\r?$|in \d))"
+)
+
+
 def runner_report(
     command: str, response: dict, runner: str, *, complete: bool = False
 ) -> TestAssessment | None:
     """Only use the result carried by this tool call. Never trust a stale report on disk."""
-    output = "\n".join(
-        v
-        for k in ("stdout", "stderr", "output", "aggregated_output")
-        if isinstance(v := response.get(k), str)
+    output = "\n".join(_streams(response))
+    report = (
+        _structured_report(command, response["test_report"], complete)
+        if "test_report" in response
+        else None
     )
+    if report and report.result == "failed":
+        return report
     if re.search(
         r"(?im)^\s*(?:FAILURES!!!|INSTRUMENTATION_(?:FAILED|ABORTED)|INSTRUMENTATION_STATUS_CODE: -[12]\b|Tests run:.*(?:Failures|Errors):\s*[1-9]|BUILD FAILED|\*\* TEST FAILED \*\*)",
         output,
     ):
         return TestAssessment(command, "failed")
-    if complete or runner in {"pytest", "py.test", "make", "unittest", "playwright", "cypress"}:
-        # Match runner summaries rather than individual test names that mention failures.
+    if complete or runner in {
+        "pytest",
+        "py.test",
+        "make",
+        "unittest",
+        "playwright",
+        "cypress",
+        "node",
+        "npm",
+        "pnpm",
+        "yarn",
+        "bun",
+        "project",
+    }:
         if re.search(
             r"(?im)^[= ]*FAIL(?:URE:)? Required test coverage of [\d.]+% not reached\b", output
         ):
             return TestAssessment(command, "failed", "The coverage gate failed")
         if re.search(
             r"(?im)^[= ]*(?:\d+ (?:passed|skipped|xfailed), )*[1-9]\d* (?:failed|errors?)\b"
-            r"|^\s*(?:ℹ|#)\s+fail\s+[1-9]|^FAILED \((?:failures|errors)=[1-9]",
+            r"|^[ \t]*[ℹ#] fail [1-9]\d*\s*$|^FAILED \((?:failures|errors|unexpected successes)=[1-9]",
             output,
         ):
             return TestAssessment(command, "failed")
         if re.search(
-            r"(?im)^\s*(?:ℹ|#)\s+tests\s+0\b|^\s*Ran 0 tests?\b|^\s*Test run with 0 tests\b"
+            r"(?im)^\s*Ran 0 tests?\b|^\s*Test run with 0 tests\b"
             r"|^[= ]*\d+ tests? collected in \d|^Tests run:\s*0\b",
             output,
         ):
@@ -84,32 +161,15 @@ def runner_report(
             or "Warning: truncated output" in output
         ):
             return TestAssessment(command, "unknown", "Incomplete runner output")
-        if re.search(r"(?i)\b[1-9]\d* (?:deselected|filtered out)\b", output):
-            return TestAssessment(command, "unknown", "Runner excluded tests")
-        if re.search(
-            r"(?im)\b[1-9]\d* (?:tests? )?(?:skipped|ignored)\b|^\s*(?:ℹ|#)\s+skipped\s+[1-9]",
-            output,
-        ):
-            return TestAssessment(command, "skipped", "Runner skipped tests")
-    if "test_report" in response:
-        report = response["test_report"]
-        if not isinstance(report, dict):
-            return TestAssessment(command, "unknown", "Invalid test report")
-        counts = [report.get(key) for key in ("passed", "failed", "skipped", "unknown")]
-        if any(type(value) is not int or value < 0 for value in counts):
-            return TestAssessment(command, "unknown", "Missing or invalid test counts")
-        passed, failed, skipped, unknown = counts
-        if failed:
-            return TestAssessment(command, "failed")
-        if unknown:
-            return TestAssessment(command, "unknown", "Report contains unknown results")
-        if complete and skipped:
-            return TestAssessment(command, "skipped", "Report contains skipped tests")
-        if passed:
-            return TestAssessment(command, "passed")
-        if skipped:
-            return TestAssessment(command, "skipped", "Report marks all tests skipped")
-        return TestAssessment(command, "unknown", "Empty test report")
+        if gap := _native_gap(command, output, complete):
+            return gap
+        if runner not in {"unittest", "node"}:
+            if re.search(_COUNT.format("(?:deselected|filtered out)"), output):
+                return TestAssessment(command, "unknown", "Runner excluded tests")
+            if re.search(_COUNT.format("(?:skipped|ignored)"), output):
+                return TestAssessment(command, "skipped", "Runner skipped tests")
+    if report:
+        return report
     if runner == "instrumentation":
         if re.search(r"(?m)^INSTRUMENTATION_STATUS_CODE: -[34]\s*$", output) and not re.search(
             r"(?m)^INSTRUMENTATION_STATUS_CODE: 0\s*$", output
