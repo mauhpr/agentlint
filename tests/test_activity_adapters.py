@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import json
+import os
+import sqlite3
+import stat
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 
 import pytest
 
-from agentlint.activity import observe, pending_context, snapshot
+from agentlint.activity import _path, observe, pending_context, snapshot
 from agentlint.adapters import _ADAPTER_REGISTRY, get_adapter
 from agentlint.models import AgentEvent
 
@@ -162,6 +168,81 @@ def test_concurrent_child_hooks_preserve_all_pending_requests(tmp_path):
     actions = snapshot(str(tmp_path))["actions"]
     assert len(actions) == 24
     assert all(item["state"] == "awaiting_approval" for item in actions)
+
+
+def test_failed_first_observation_rolls_back_schema_and_data(tmp_path, monkeypatch):
+    connect = sqlite3.connect
+
+    def reject_insert(*args, **kwargs):
+        db = connect(*args, **kwargs)
+
+        def authorize(action, table, *_):
+            if action == sqlite3.SQLITE_INSERT and table == "observations":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        db.set_authorizer(authorize)
+        return db
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", reject_insert)
+        with pytest.raises(sqlite3.DatabaseError):
+            observe(payload(tmp_path), event="PermissionRequest", project_dir=str(tmp_path))
+    with closing(connect(_path())) as db:
+        assert not db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    observe(payload(tmp_path), event="PermissionRequest", project_dir=str(tmp_path))
+    assert snapshot(str(tmp_path))["total"] == 1
+    if os.name == "posix":
+        assert stat.S_IMODE(_path().stat().st_mode) == 0o600
+
+
+def test_another_hook_cannot_release_a_live_sqlite_reservation(tmp_path, monkeypatch):
+    # On POSIX, closing an unrelated descriptor for the same database can
+    # drop the process's SQLite locks. Only a different process can detect it.
+    observe(payload(tmp_path), event="PermissionRequest", project_dir=str(tmp_path))
+    connect = sqlite3.connect
+
+    def busy(*args, **kwargs):
+        return connect(*args, **{**kwargs, "timeout": 0})
+
+    with closing(connect(_path())) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite3, "connect", busy)
+            with pytest.raises(sqlite3.OperationalError) as exc:
+                observe(payload(tmp_path), event="PostToolUse", project_dir=str(tmp_path))
+        assert exc.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+        probe = """
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1], timeout=0)
+try:
+    db.execute("BEGIN IMMEDIATE")
+except sqlite3.OperationalError as exc:
+    if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY:
+        raise
+else:
+    raise AssertionError("concurrent writer lost its reservation")
+finally:
+    db.close()
+"""
+        subprocess.run([sys.executable, "-I", "-c", probe, str(_path())], check=True, timeout=10)
+    assert snapshot(str(tmp_path))["actions"][0]["state"] == "awaiting_approval"
+    observe(
+        payload(tmp_path, tool_response={"exit_code": 0}),
+        event="PostToolUse",
+        project_dir=str(tmp_path),
+    )
+    assert snapshot(str(tmp_path))["actions"][0]["state"] == "completed"
+
+
+def test_observer_rejects_a_symlink_in_place_of_the_database(tmp_path):
+    target = tmp_path / "target"
+    target.touch()
+    _path().parent.mkdir(exist_ok=True)
+    _path().symlink_to(target)
+    with pytest.raises(OSError):
+        observe(payload(tmp_path), event="PermissionRequest", project_dir=str(tmp_path))
+    assert not target.read_bytes()
 
 
 @pytest.mark.parametrize("platform", sorted(_ADAPTER_REGISTRY))

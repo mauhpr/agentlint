@@ -18,6 +18,7 @@ from pathlib import Path
 from agentlint.evidence import exit_status
 from agentlint.recorder import safe_command_summary
 from agentlint.session import _cache_dir, workspace_dir
+from agentlint.utils.cache_db import cache_writer
 
 _TERMINAL = {"completed", "tool_failed", "cancelled", "agentlint_blocked", "host_denied"}
 _EVENTS = {
@@ -197,15 +198,10 @@ def observe(
         "approval_observed": state == "awaiting_approval",
     }
     invocation_hash = _digest(invocation) if invocation else None
-    destination = _path()
-    destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(destination, os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    os.close(fd)
-    with closing(sqlite3.connect(destination, timeout=1)) as db, db:
+    with cache_writer(_path()) as db:
         db.execute(
             "CREATE TABLE IF NOT EXISTS observations (workspace TEXT, session TEXT, key TEXT, kind TEXT, action TEXT, actor TEXT, turn TEXT, invocation TEXT, state TEXT, pending INTEGER, updated REAL, payload TEXT, PRIMARY KEY(workspace, session, key))"
         )
-        db.execute("BEGIN IMMEDIATE")
         previous_key = key
         previous = db.execute(
             "SELECT payload, invocation FROM observations WHERE workspace=? AND session=? AND key=?",
@@ -426,8 +422,7 @@ def pending_context(
     session = _identity({"session_id": session_id}, platform)
     changed = []
     try:
-        with closing(sqlite3.connect(_path(), timeout=1)) as db, db:
-            db.execute("BEGIN IMMEDIATE")
+        with cache_writer(_path()) as db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS notification_delivery "
                 "(workspace TEXT, session TEXT, observation TEXT, revision TEXT, "

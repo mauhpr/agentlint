@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 import time
 from contextlib import closing, contextmanager
 
 from agentlint.session import _cache_dir, _session_key, session_keys, workspace_dir
 from agentlint.session_scope import Scope, baseline, digest
+from agentlint.utils.cache_db import cache_writer
 
 _RETENTION = 30 * 86400
 
@@ -20,10 +20,7 @@ def _path():
 
 @contextmanager
 def _writer():
-    path = _path()
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.close(os.open(path, os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600))
-    with closing(sqlite3.connect(path, timeout=1)) as db, db:
+    with cache_writer(_path()) as db:
         db.execute(
             "CREATE TABLE IF NOT EXISTS reviews (workspace TEXT, session TEXT, updated REAL, "
             "initial TEXT, data TEXT, PRIMARY KEY(workspace,session))"
@@ -37,25 +34,21 @@ def update(root: str, *, before: bool):
     key = digest(root), digest(_session_key())
     now = time.time()
     with _writer() as db:
-        # Git status can be slow. Keep that work outside the write lock,
-        # then recheck the row in case a sibling hook initialized it first.
-        exists = db.execute(
-            "SELECT 1 FROM reviews WHERE workspace=? AND session=? AND updated>?",
-            (*key, now - _RETENTION),
-        ).fetchone()
-        initial = baseline(root, before=before) if not exists else None
-        db.execute("BEGIN IMMEDIATE")
-        row = db.execute(
-            "SELECT data FROM reviews WHERE workspace=? AND session=? AND updated>?",
-            (*key, now - _RETENTION),
-        ).fetchone()
+        query = "SELECT data FROM reviews WHERE workspace=? AND session=? AND updated>?"
+        args = (*key, now - _RETENTION)
+        row = db.execute(query, args).fetchone()
         if not row:
-            db.execute("DELETE FROM reviews WHERE updated<=?", (now - _RETENTION,))
-            if initial is None:
-                initial = baseline(root, before=False)
-            db.execute(
-                "INSERT INTO reviews VALUES (?,?,?,?,?)", (*key, now, json.dumps(initial), "{}")
-            )
+            # Git status can be slow. Release the writer while it runs, then
+            # preserve any baseline and edits a sibling stored in the meantime.
+            db.commit()
+            initial = baseline(root, before=before)
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(query, args).fetchone()
+            if not row:
+                db.execute("DELETE FROM reviews WHERE updated<=?", (now - _RETENTION,))
+                db.execute(
+                    "INSERT INTO reviews VALUES (?,?,?,?,?)", (*key, now, json.dumps(initial), "{}")
+                )
         data = json.loads(row[0]) if row else {}
         yield data
         db.execute(
@@ -110,7 +103,6 @@ def feedback(
     if not _path().exists():
         raise ValueError("No session review for this worktree.")
     with _writer() as db:
-        db.execute("BEGIN IMMEDIATE")
         row = _select(db, root, last=last, session_id=session_id, platform=platform)
         if not row:
             raise ValueError("No matching session in this worktree.")

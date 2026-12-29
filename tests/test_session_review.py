@@ -369,6 +369,26 @@ def test_overlapping_writers_serialize_and_baseline_once(repo, monkeypatch):
     assert summary(repo)["files"]["unattributed"] == 1
 
 
+def test_sibling_can_finish_session_setup_while_git_is_running(repo, monkeypatch):
+    monkeypatch.setenv("AGENTLINT_SESSION_ID", "shared")
+    capture = review_store.baseline
+
+    def interleave(root, *, before):
+        initial = capture(root, before=before)
+        (repo / "sibling.py").write_text("value = 1\n")
+        monkeypatch.setattr(review_store, "baseline", capture)
+        with review_store.update(root, before=True) as other:
+            other["hooks"] = 1
+        return initial
+
+    monkeypatch.setattr(review_store, "baseline", interleave)
+    with review_store.update(str(repo), before=True) as data:
+        data["hooks"] += 1
+    scope, saved = review_store.read(str(repo), session_id="shared")
+    assert saved["hooks"] == 2
+    assert scope.label("sibling.py") == "preexisting"
+
+
 def test_advice_can_collapse_but_strict_errors_are_never_hidden(repo):
     (repo / "agentlint.yml").write_text("packs: [universal, python, quality]\nseverity: strict\n")
     for i in range(7):

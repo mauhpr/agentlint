@@ -100,6 +100,7 @@ def main() -> None:
                 "tests/test_js_handlers.py",
                 "tests/test_script_relocations.py",
                 "tests/test_activity.py",
+                "tests/test_activity_adapters.py",
                 "tests/test_awk_writes.py",
                 "tests/test_dynamic_values.py",
                 "tests/test_grouped_writes.py",
