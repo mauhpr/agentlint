@@ -132,6 +132,142 @@ def test_docs_pass_cannot_clear_api_reminder_without_explicit_suites(root):
     assert not group["edited_files"] and "drift-detector" not in commit_hint(root)
 
 
+@pytest.mark.parametrize("scoped", [False, True])
+@pytest.mark.parametrize("event", ["PostToolUse", "PostToolUseFailure"])
+def test_failed_rerun_restores_commit_warning_until_success(root, scoped, event):
+    command = "python -m unittest discover"
+    policy = "packs: [universal]\nrules:\n  drift-detector:\n    threshold: 0\n"
+    if scoped:
+        policy += f"evidence:\n  suites:\n    - command: {command}\n      projects: ['.']\n"
+    (root / "agentlint.yml").write_text(policy)
+    edit(root)
+    hook(root, command)
+    assert "drift-detector" not in commit_hint(root)
+    hook(root, command, event=event, result=1)
+    data = evidence(root)
+    assert data["receipts"] == []
+    if scoped:
+        assert statuses(data) == {".": "unverified"}
+    [group] = drift_diagnostics(str(root), "active", None)
+    assert group["edited_files"] == [str(root / "api/app.py")]
+    message = commit_hint(root)
+    assert "drift-detector" in message and "app.py" in message and "failed" in message
+    assert "drift-detector" not in commit_hint(root)
+    hook(root, command)
+    assert "drift-detector" not in commit_hint(root)
+    assert len(evidence(root)["receipts"]) == 1
+
+
+@pytest.mark.parametrize("order", [(API, MULTI), (MULTI, API)])
+def test_failed_shared_suite_keeps_independent_project_coverage(root, order):
+    edit(root)
+    edit(root, "shared/types.py")
+    for command in order:
+        hook(root, command)
+    hook(root, MULTI, result=1)
+    assert statuses(evidence(root)) == {"api": "verified", "shared": "unverified"}
+    warning = commit_hint(root)
+    assert "Unverified projects: shared." in warning and "app.py" not in warning
+    hook(root, API, result=1)
+    assert "Unverified projects: api, shared." in commit_hint(root)
+    hook(root, MULTI)
+    assert "drift-detector" not in commit_hint(root)
+
+
+def test_an_alternative_suite_can_cover_all_affected_edits(root):
+    edit(root)
+    hook(root, MULTI)
+    hook(root, API)
+    hook(root, API, result=1)
+    assert statuses(evidence(root)) == {"api": "verified"}
+    assert "drift-detector" not in commit_hint(root)
+    [group] = drift_diagnostics(str(root), "active", None)
+    assert not group["edited_files"]
+    hook(root, MULTI, result=1)
+    assert "Unverified projects: api." in commit_hint(root)
+
+
+def test_pending_process_and_other_actors_cannot_revoke_this_agents_pass(root):
+    edit(root)
+    hook(root, API)
+    for report in ({"status": "running"}, {"status": "awaiting_approval"}, {"session_id": 3}):
+        hook(root, API, report=report)
+        assert statuses(evidence(root)) == {"api": "verified"}
+    hook(root, API, result=1, agent="another")
+    hook(root, API, result=1, session="another")
+    assert "drift-detector" not in commit_hint(root)
+    hook(root, API, result=1)
+    assert "Unverified projects: api" in commit_hint(root)
+
+
+def test_new_commit_does_not_reopen_covered_edits_from_previous_revision(root):
+    edit(root)
+    hook(root, API)
+    GitRepo().git(root, "commit", "-qam", "tested change")
+    hook(root, API, result=1)
+    assert "drift-detector" not in commit_hint(root)
+    edit(root, "api/new.py")
+    hook(root, API)
+    hook(root, API, result=1)
+    warning = commit_hint(root)
+    assert "new.py" in warning and "app.py" not in warning
+
+
+def test_a_skipped_rerun_restores_edits_and_preserves_untested_files(root):
+    edit(root)
+    hook(root, API)
+    edit(root, "shared/types.py")
+    hook(root, API, report={"exit_code": 0, "stdout": "1 skipped in 0.1s"})
+    assert "Unverified projects: api, shared." in commit_hint(root)
+    hook(root, API)
+    assert "Unverified projects: shared." in commit_hint(root)
+
+
+def test_identical_runner_in_different_inferred_projects(root):
+    (root / "agentlint.yml").write_text(POLICY)
+    edit(root)
+    edit(root, "shared/types.py")
+    hook(root, "cd api && pytest")
+    hook(root, "cd shared && pytest")
+    hook(root, "cd api && pytest", result=1)
+    assert statuses(evidence(root)) == {
+        ".": "unverified",
+        "api": "unverified",
+        "shared": "verified",
+    }
+    assert "Unverified projects: api." in commit_hint(root)
+    hook(root, "cd shared && pytest", result=1)
+    assert "Unverified projects: api, shared." in commit_hint(root)
+
+
+@pytest.mark.parametrize("command", ["env MODE=private pytest", "pytest " + "suite/" * 100])
+def test_unscoped_invalidation_preserves_other_commands_and_redaction(root, command):
+    (root / "agentlint.yml").write_text(
+        "packs: [universal]\nrules:\n  drift-detector:\n    threshold: 0\n"
+    )
+    edit(root)
+    hook(root, command)
+    hook(root, "npm test")
+    hook(root, command, result=1)
+    assert "drift-detector" not in commit_hint(root)
+    [receipt] = evidence(root)["receipts"]
+    assert receipt["command"] == "npm test"
+    hook(root, "npm test", result=1)
+    assert "drift-detector" in commit_hint(root)
+    assert not evidence(root)["receipts"]
+    for path in receipts_dir().rglob("*.json"):
+        assert "private pytest" not in path.read_text() and "suite/" not in path.read_text()
+
+
+def test_an_unrelated_failure_cannot_restore_a_different_project(root):
+    edit(root)
+    hook(root, API)
+    hook(root, DOCS, result=1)
+    hook(root, "pytest && npm test")
+    assert "drift-detector" not in commit_hint(root)
+    assert statuses(evidence(root))["api"] == "verified"
+
+
 @pytest.mark.parametrize("runner", [DOCS, "cd docs/design && npm test"])
 def test_saved_status_keeps_the_real_runner_project(root, runner):
     from tests.test_saved_status import SAVED

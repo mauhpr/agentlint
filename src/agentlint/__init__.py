@@ -1,6 +1,6 @@
 """AgentLint - Real-time quality guardrails for AI coding agents."""
 
-__version__ = "2.18.2"
+__version__ = "2.18.3"
 
 from agentlint.core.models import (
     AgentEvent,

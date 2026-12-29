@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## v2.18.3 (2026-12-29) — Test results and reruns
+
+- Read Node TAP and spec counts through package scripts and recognize skipped and expected failures in Python unittest. A run with no passes earns no receipt. Test names and diagnostic messages can mention skipped rows without cancelling a real pass.
+- Require a positive Playwright summary or a valid test report when `--pass-with-no-tests` lets an empty run exit successfully. Hooks and `agentlint verify` use the same decision.
+- A failed or skipped rerun invalidates the matching pass and restores the commit reminder for edits that lose coverage. Preserve independent suites, other projects and pending runs.
+
 ## v2.18.2 (2026-12-29) — Shell comparisons and test evidence
 
 - Recognize the Java `-cp` classpath option and a quoted, literal `readlink` lookup inside a shell test. Actual copies, redirects and unresolved substitutions still receive write checks.

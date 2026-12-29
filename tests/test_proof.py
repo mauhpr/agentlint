@@ -79,6 +79,38 @@ def test_plain_terminal_entry_and_input_binding(repo):
     assert explain(repo)["reason"] == "stale_commit"
 
 
+def test_verify_real_unittest_rejects_zero_exit_when_all_cases_skip(repo, monkeypatch):
+    command = "python3 -m unittest discover -s api"
+    policy = repo / "agentlint.yml"
+    policy.write_text(policy.read_text().replace(CHECK, command))
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    (repo / "api/test.py").write_text(
+        "import os, unittest\n"
+        "class Example(unittest.TestCase):\n"
+        "    @unittest.skipIf(os.getenv('SKIP_EXAMPLE'), 'unavailable')\n"
+        "    def test_output(self): print('Processed 2 skipped rows')\n"
+    )
+    monkeypatch.delenv("SKIP_EXAMPLE", raising=False)
+    verify(repo, command)
+    assert explain(repo, command)["status"] == "verified"
+    monkeypatch.setenv("SKIP_EXAMPLE", "1")
+    assert "skipped=1" in verify(repo, command, code=1)
+    assert explain(repo, command)["reason"] == "skipped"
+    assert not find_receipts(str(repo))
+
+
+def test_an_inferred_project_cannot_cancel_an_independent_named_suite(repo):
+    hook(repo, UNIT, event="PreToolUse")
+    hook(repo, UNIT)
+    hook(repo, UNIT, cwd=repo / "shared", result=1)
+    assert explain(repo, UNIT)["status"] == "verified"
+    [receipt] = find_receipts(str(repo))
+    assert receipt["projects"] == ["api"]
+    hook(repo, UNIT, result=1)
+    assert explain(repo, UNIT)["reason"] == "failed"
+    assert not find_receipts(str(repo))
+
+
 def test_pending_result_preserves_inputs_for_final_host_completion(repo):
     hook(repo, UNIT, event="PreToolUse", call="poll")
     hook(repo, UNIT, call="poll", report={"session_id": 112})

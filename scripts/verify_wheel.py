@@ -74,6 +74,8 @@ def main() -> None:
                 "tests/test_url_credentials.py",
                 "tests/test_stdin_segments.py",
                 "tests/test_observed_results.py",
+                "tests/test_runner_outcomes.py",
+                "tests/test_native_evidence.py",
                 "tests/test_wrapped_checks.py",
                 "tests/test_reliable_evaluation.py",
                 "tests/test_external_inputs.py",
