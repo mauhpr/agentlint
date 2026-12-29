@@ -308,8 +308,8 @@ class ReviewScope:
                             if word not in _GENERIC:
                                 by_word[word].add(key)
 
-        # A single word from a compound name is weak evidence. Require a full
-        # phrase in the stem or a matching directory, even for a single group.
+        # Require a name or directory match even when only one feature exists.
+        # A single word from a multiword feature is insufficient.
         if not groups:
             return {}
         lengths = {len(phrase) for phrase in by_phrase}
@@ -318,8 +318,6 @@ class ReviewScope:
             feature = _feature(filename)
             if feature in groups:
                 matches = {feature}
-            elif len(groups) == 1 and not by_phrase:
-                matches = set(groups)
             else:
                 words = self.paths[path]
                 matches = {name for word in words for name in by_word.get(word, ())}
@@ -327,6 +325,8 @@ class ReviewScope:
                     for start in range(len(words) - length + 1):
                         matches.update(by_phrase.get(words[start : start + length], ()))
                 for directory in filename.parts[:-1]:
+                    if directory.lower() in groups:
+                        matches.add(directory.lower())
                     matches.update(by_phrase.get(_words(directory), ()))
             if len(matches) == 1:
                 groups[matches.pop()]["supporting_files"].append(path)

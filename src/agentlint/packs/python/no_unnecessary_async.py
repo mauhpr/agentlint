@@ -9,6 +9,7 @@ from pathlib import PurePosixPath
 from agentlint.config import get_rule_setting
 from agentlint.core.analysis import AnalysisDiagnostic, scoped_statements
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
+from agentlint.packs.python.async_protocols import body_nodes, protocol_matches
 
 _FASTAPI_METHODS = {
     "get",
@@ -57,23 +58,11 @@ def _is_stub(function: ast.AsyncFunctionDef) -> bool:
 
 
 def _uses_async(function: ast.AsyncFunctionDef) -> bool:
-    """Only the current scope counts. Definitions evaluate defaults in the outer scope."""
-    pending: list[ast.AST] = list(function.body)
-    while pending:
-        node = pending.pop()
+    for node in body_nodes(function):
         if isinstance(node, (ast.Await, ast.AsyncFor, ast.AsyncWith, ast.Yield)):
             return True
         if isinstance(node, ast.comprehension) and node.is_async:
             return True
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-            pending.extend(node.args.defaults)
-            pending.extend(arg for arg in node.args.kw_defaults if arg is not None)
-            if not isinstance(node, ast.Lambda):
-                pending.extend(node.decorator_list)
-        elif isinstance(node, ast.ClassDef):
-            pending.extend([*node.decorator_list, *node.bases, *node.keywords])
-        else:
-            pending.extend(ast.iter_child_nodes(node))
     return False
 
 
@@ -154,6 +143,7 @@ class NoUnnecessaryAsync(Rule):
         )
         ignore_routes = get_rule_setting(context.config, self.id, "ignore_fastapi_routes", True)
         receivers, dependencies = _fastapi_names(tree)
+        contracts = protocol_matches(tree)
         violations = []
         for scope, function in scoped_statements(tree):
             if not isinstance(function, ast.AsyncFunctionDef):
@@ -163,6 +153,9 @@ class NoUnnecessaryAsync(Rule):
             if _is_stub(function) or _uses_async(function):
                 continue
             if ignore_routes and _fastapi_callback(function, receivers, dependencies):
+                continue
+            protocol, required = contracts.get(function, (None, False))
+            if required:
                 continue
 
             # Only comparison needs structural identity. A deeply nested expression
@@ -191,7 +184,12 @@ class NoUnnecessaryAsync(Rule):
                     severity=self.severity,
                     file_path=file_path,
                     line=function.lineno,
-                    suggestion=f"Check callers and interface requirements before making {function.name}() synchronous.",
+                    suggestion=(
+                        f"These signatures match the async protocol {protocol}. "
+                        "Keep them async unless the interface and its callers change."
+                        if protocol
+                        else f"Check callers and interface requirements before making {function.name}() synchronous."
+                    ),
                     comparison_key=identity,
                 )
             )

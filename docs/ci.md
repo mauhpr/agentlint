@@ -109,8 +109,11 @@ test names in multiple components. New files such as `TrailStop` and
 `NativeStopMap` can join that group when only one feature shares the
 `StopMap` suffix. Other related names with the same final word can form
 one group. Screen and navigation edits, boards, fixtures and tests provide
-context. A supporting filename must match the complete multiword phrase,
-or have a matching directory. Ambiguous matches stay ungrouped.
+context. A supporting path needs a matching name or directory even if there
+is only one group. For a multiword feature, match the whole phrase. For
+example, a shared `menu` feature can include `menu.test.ts` and
+`docs/menu/overview.md`. An unrelated stylesheet stays in `ungrouped_files`.
+Ambiguous matches stay ungrouped.
 
 `grouped_count` counts distinct implementation and supporting paths.
 The sorted `ungrouped_files` list contains every remaining path, including
@@ -230,6 +233,36 @@ does not replay external commands, session checks or custom policies.
 For guard removals and migrations, a finding can include `review_sites`.
 Each site identifies its file, line, snapshot and role. Review candidates
 help locate moved checks or earlier backfills. They do not prove coverage.
+
+For a JavaScript or TypeScript extraction, compare the old handler, the call
+from its previous owner and the candidate handler in the same file. AgentLint
+looks for a unique matching protected block and a direct call to a local
+helper. It keeps the warning, including under strict policy. Check the
+arguments and whether the call still runs on every relevant path.
+
+### Interpreting framework advice
+
+The React pack checks the list that reaches the view. A filter can remove
+every item even when the input contains data. Check the resulting list.
+
+```tsx
+const visible = items.filter(matchesQuery)
+return visible.length ? <ul>{visible.map(renderItem)}</ul> : <Empty />
+```
+
+A check on another list, a count displayed as text or a guard before
+filtering leaves the result uncertain. The rule recognizes fixed nonempty
+arrays, entries of a static object and inline tuples with a required
+element. It cannot infer data guarantees from a service or an arbitrary
+function call. For headings, opposite tests such as `active` and `!active`
+on the same local flag select separate views. An unconditional heading can
+still appear alongside a conditional one.
+
+The Python pack checks async method signatures against local protocols.
+Direct inheritance or a matching implementation passed to a typed caller
+that awaits the method can establish the async requirement. A structural
+match on its own keeps the locations and adds a shared caution. Check the
+interface and callers before changing a method to synchronous execution.
 
 ### Incomplete analysis
 
