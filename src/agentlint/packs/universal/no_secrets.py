@@ -14,8 +14,8 @@ from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.universal.credential_inputs import (
     generated_keys,
+    python_credentials,
     redacted_span,
-    url_diagnostics,
 )
 from agentlint.utils.shell import VARIABLE_REF, Operation, split_operations
 
@@ -202,7 +202,7 @@ def _runtime_lookup(value: str) -> bool:
     return bool(_SECRETS_MANAGER_START_RE.match(op.source))
 
 
-def _assignments(content: str, *, shell: bool, flags: set[int]):
+def _assignments(content: str, *, shell: bool):
     if not shell:
         for match in _KEY_VALUE_RE.finditer(content):
             if _SECRET_KEY_RE.search(match[1]) and not _has_env_ref(match[2]):
@@ -211,7 +211,7 @@ def _assignments(content: str, *, shell: bool, flags: set[int]):
 
     # Search keys independently so a nested assignment never disappears
     # inside a command substitution. Only a complete lookup is exempt.
-    generated = generated_keys(content) | flags
+    generated = generated_keys(content)
     for key in _SHELL_KEY.finditer(content):
         if key.start() in generated or not _SECRET_KEY_RE.search(key[1]):
             continue
@@ -362,8 +362,13 @@ class NoSecrets(Rule):
 
         shell = context.tool_name in _BASH_TOOLS
         flags = set()
-        if shell or (file_path and file_path.endswith((".py", ".pyw"))):
-            flags, logged = url_diagnostics(content, shell=shell)
+        assignments = list(_assignments(content, shell=shell))
+        if (assignments or "hide_password" in content) and (
+            shell or (file_path and file_path.endswith((".py", ".pyw")))
+        ):
+            flags, logged = python_credentials(
+                content, shell=shell, analysis=context.analysis, file_path=file_path
+            )
             for offset, call in logged:
                 report(
                     "Unredacted database URL may expose credentials in logs",
@@ -374,7 +379,9 @@ class NoSecrets(Rule):
                 )
 
         # Check key=value secret assignments.
-        for key, value, offset, span in _assignments(content, shell=shell, flags=flags):
+        for key, value, offset, span in assignments:
+            if offset in flags:
+                continue
             # Constant lexical tokens can name public symbols, such as XBRL axes.
             # Known credential prefixes remain independently checked above.
             symbolic = (

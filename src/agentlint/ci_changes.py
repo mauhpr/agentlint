@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
 from collections import Counter
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from pathlib import Path
 
 from agentlint.core.analysis import AnalysisDiagnostic, FileAnalysis
@@ -158,13 +160,43 @@ class CIScan:
     def snapshot(self) -> str:
         return _snapshot_source(self.diff, self.staged)
 
+    @cached_property
+    def unstaged_count(self) -> int | None:
+        """A single diagnostic snapshot on the first mismatch, never evidence of a match."""
+        try:
+            paths = _git(
+                self.root, "diff", "--name-only", "--no-ext-diff", "--no-textconv", "-z", "--", "."
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return paths.count(b"\0")
+
+    @property
+    def _selected_tip(self) -> str:
+        return (self.diff or "").rsplit("..", 1)[-1] or "HEAD"
+
+    @property
+    def inspection_hint(self) -> str:
+        count = self.unstaged_count
+        label = str(count) if count is not None else "unknown"
+        hint = (
+            f"Unstaged tracked paths at first mismatch: {label}. Inspect with git diff --name-only"
+        )
+        if self.diff:
+            tip = self._selected_tip
+            if tip.isprintable() and not tip.startswith("-"):
+                hint += (
+                    f" and compare the selected tip with git diff --name-only {shlex.quote(tip)} --"
+                )
+        return hint + ". Check untracked paths with git status --short."
+
     @property
     def _project_matches(self) -> bool | None:
         # Commands without a file argument may inspect a *different* tracked
         # path, even when their first matching file is identical.
         args = ["diff", "--quiet", "--no-ext-diff", "--no-textconv"]
         if self.diff:
-            tip = self.diff.rsplit("..", 1)[-1] or "HEAD"
+            tip = self._selected_tip
             if tip.startswith("-"):
                 return None
             args.append(tip)

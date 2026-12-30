@@ -13,8 +13,10 @@ from __future__ import annotations
 import os
 
 from agentlint.config import get_rule_setting
+from agentlint.core.analysis import AnalysisDiagnostic
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.file_patterns import CODE_EXTENSIONS, exempt_test_file
+from agentlint.utils.git import snapshot_counts
 
 _DEFAULT_MAX_ADDED = 200
 _DEFAULT_MAX_REMOVED = 100
@@ -87,17 +89,46 @@ class NoLargeDiff(Rule):
                 context.analysis.skipped_rules[self.id] = "exempt"
                 return []
 
-        context.analysis.checked_rules.add(self.id)
         max_added = rule_config.get("max_lines_added", _DEFAULT_MAX_ADDED)
         max_removed = rule_config.get("max_lines_removed", _DEFAULT_MAX_REMOVED)
 
         move = context.file_move
+        if context.edit_counts == "unknown" or (
+            not move
+            and context.diff_counts is None
+            and context.tool_name == "Edit"
+            and content_before is None
+            and context.edit_counts is None
+        ):
+            context.analysis.diagnostics.append(
+                AnalysisDiagnostic(
+                    self.id,
+                    context.file_path or "",
+                    "edit",
+                    "unknown",
+                    "The edit size is unknown because its snapshots or patch could not be verified.",
+                )
+            )
+            if not move or move.snapshot_counts is None:
+                return []
         if move:
-            # Charge removals to the old path and additions to the new one,
-            # preserving each path's own policy and exemptions.
-            added = move.added if context.file_path == move.destination else 0
-            removed = move.removed if context.file_path == move.source else 0
+            # Charge removals to the old path and additions to the new one.
+            # An unexpected loss between snapshots still deserves inspection.
+            destination = context.file_path == move.destination
+            size = (move.added if destination else move.removed) or 0
+            threshold = max_added if destination else max_removed
             scope = "during a file move"
+            if move.snapshot_counts:
+                observed = move.snapshot_counts[0 if destination else 1]
+                if observed > threshold >= size:
+                    size = observed
+                    attribution = (
+                        f"verified patch +{move.added} -{move.removed}"
+                        if move.added is not None
+                        else "patch size unknown"
+                    )
+                    scope = f"between move snapshots (may include concurrent edits, {attribution})"
+            added, removed = (size, 0) if destination else (0, size)
             limit_label = "max"
         elif context.diff_counts is not None:
             added, removed = context.diff_counts
@@ -106,12 +137,9 @@ class NoLargeDiff(Rule):
         else:
             scope = "in a single edit"
             limit_label = "max"
-            lines_after = content_after.splitlines()
-            lines_before = content_before.splitlines() if content_before else []
+            added, removed = context.edit_counts or snapshot_counts(content_before, content_after)
 
-            added = max(0, len(lines_after) - len(lines_before))
-            removed = max(0, len(lines_before) - len(lines_after))
-
+        context.analysis.checked_rules.add(self.id)
         violations: list[Violation] = []
         stack_hint = (
             " For a stack, review each PR against its immediate parent."

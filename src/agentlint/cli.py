@@ -561,7 +561,34 @@ def _edit_preview(tool_input: dict, before: str | None) -> str | None:
     return None
 
 
-def _evaluate_tool_context(context, config, rules, *, file_checks=None):
+def _pair_size_advice(context, result, required):
+    """Collapse only identical advice for an explicitly paired call and snapshot."""
+    if not context.tool_use_id or not context.file_path or context.file_content is None:
+        return
+    from agentlint.session import edit_key, remember_edit
+
+    advice = [
+        v
+        for v in result.violations
+        if v.rule_id in {"max-file-size", "no-large-diff"}
+        and v.severity == Severity.WARNING
+        and v.rule_id not in required
+    ]
+    cache = context.session_state.setdefault("_size_advice", {})
+    key = edit_key(context, context.file_path)
+    previous = cache.pop(key, None)
+    if not advice:
+        return
+    digest = hashlib.sha256(context.file_content.encode()).hexdigest()
+    messages = [hashlib.sha256(f"{v.rule_id}\0{v.message}".encode()).hexdigest() for v in advice]
+    if context.event == HookEvent.POST_TOOL_USE and previous and previous["digest"] == digest:
+        for finding, fingerprint in zip(advice, messages, strict=True):
+            if fingerprint in previous["messages"]:
+                result.violations.remove(finding)
+    remember_edit(cache, key, {"digest": digest, "messages": messages})
+
+
+def _evaluate_tool_context(context, config, rules, *, file_checks=None, expanded_patch=False):
     """Evaluate one translated tool context, retaining file evidence and exceptions."""
     session_state = context.session_state
     project_dir = context.project_dir
@@ -580,19 +607,31 @@ def _evaluate_tool_context(context, config, rules, *, file_checks=None):
         if context.file_path not in touched:
             touched.append(context.file_path)
 
-    # For PreToolUse Write/Edit, cache current file content for diff-based rules
-    if hook_event == HookEvent.PRE_TOOL_USE and context.tool_name in ("Write", "Edit"):
+    # Codex expansion already read and paired its snapshots. Reopening the path
+    # here could overwrite that evidence with content from a concurrent edit.
+    if (
+        not expanded_patch
+        and hook_event == HookEvent.PRE_TOOL_USE
+        and context.tool_name in ("Write", "Edit")
+    ):
         file_path = context.file_path
         file_content_before = None
         if file_path:
+            from agentlint.session import edit_key, remember_edit
+
+            file_cache = session_state.setdefault("file_cache", {})
+            key = edit_key(context, file_path)
+            file_cache.pop(key, None)
             try:
                 with open(file_path, encoding="utf-8", errors="replace") as f:
                     file_content_before = f.read()
+            except FileNotFoundError:
+                if context.tool_name == "Write":
+                    remember_edit(file_cache, key, None)
             except OSError:
                 pass
-            if file_content_before is not None:
-                file_cache = session_state.setdefault("file_cache", {})
-                file_cache[file_path] = file_content_before
+            else:
+                remember_edit(file_cache, key, file_content_before)
 
         # Preview only a deterministic native edit. Ambiguous edits retain the
         # post-tool check; the hook must not guess which occurrence will change.
@@ -609,7 +648,7 @@ def _evaluate_tool_context(context, config, rules, *, file_checks=None):
             )
 
     # For PostToolUse on file operations, try to read file content
-    if hook_event == HookEvent.POST_TOOL_USE and context.file_path:
+    if not expanded_patch and hook_event == HookEvent.POST_TOOL_USE and context.file_path:
         file_path = context.file_path
         # Validate path is relative to project dir
         try:
@@ -625,16 +664,19 @@ def _evaluate_tool_context(context, config, rules, *, file_checks=None):
             file_content = None
 
         # Retrieve cached pre-edit content for diff-based rules
+        from agentlint.session import edit_key
+
         file_cache = session_state.get("file_cache", {})
-        file_content_before = context.file_content_before
-        if file_content_before is None:
-            file_content_before = file_cache.pop(file_path, None)
+        key = edit_key(context, file_path)
+        paired = key in file_cache
+        file_content_before = file_cache.pop(key, context.file_content_before)
 
         if file_content is not None:
             context = replace(
                 context,
                 file_content=file_content,
                 file_content_before=file_content_before,
+                edit_counts=None if paired or file_content_before is not None else "unknown",
                 deferred_edit=native_edit
                 and _edit_preview(tool_input, file_content_before) != file_content,
                 session_state=session_state,
@@ -682,11 +724,23 @@ def _evaluate_tool_context(context, config, rules, *, file_checks=None):
         session_state=session_state,
         required_rules=config.required_rules,
     )
+    _pair_size_advice(context, result, config.required_rules)
     if result.analysis_diagnostics:
         from agentlint.python_guidance import python_guidance
 
         result.analysis_diagnostics = python_guidance(result.analysis_diagnostics, project_dir)
     for issue in result.analysis_diagnostics:
+        if issue.rule_id == "no-large-diff":
+            result.violations.append(
+                Violation(
+                    rule_id="analysis-incomplete",
+                    severity=Severity.INFO,
+                    message=f"[{issue.rule_id}] {issue.reason}",
+                    file_path=issue.file_path,
+                    suggestion="Review the full Git comparison with agentlint ci --diff HEAD.",
+                )
+            )
+            continue
         module_language = NATIVE_HANDLERS.get(Path(issue.file_path).suffix)
         if issue.file_path.endswith(JS_TS_EXTENSIONS):
             module_language = "JavaScript/TypeScript"
@@ -788,7 +842,8 @@ def _evaluate_tool_call(context, config, rules, *, patch: bool, file_checks=None
     contexts = [context]
     result = EvaluationResult()
     elapsed_ms = 0.0
-    if patch and context.tool_name == "apply_patch":
+    expanded_patch = patch and context.tool_name == "apply_patch"
+    if expanded_patch:
         from agentlint.adapters.codex_patch import PatchError, patch_contexts
 
         try:
@@ -798,7 +853,7 @@ def _evaluate_tool_call(context, config, rules, *, patch: bool, file_checks=None
             result.violations.append(_patch_violation(exc))
     for file_context in contexts:
         evaluated, elapsed = _evaluate_tool_context(
-            file_context, config, rules, file_checks=file_checks
+            file_context, config, rules, file_checks=file_checks, expanded_patch=expanded_patch
         )
         result.violations.extend(evaluated.violations)
         result.analysis_diagnostics.extend(evaluated.analysis_diagnostics)
@@ -969,6 +1024,7 @@ def check(
         agent_id=agent_id,
         drift_state=drift_state,
         agent_platform=adapter_obj.platform_name,
+        tool_use_id=native.get("tool_use_id"),
         working_directory=working_directory,
         tool_response=native.get("tool_response")
         if isinstance(native.get("tool_response"), dict)

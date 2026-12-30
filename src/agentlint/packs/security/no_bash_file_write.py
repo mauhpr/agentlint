@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import ast
 import re
-from collections import Counter
 from dataclasses import dataclass
 from fnmatch import fnmatch
 from pathlib import PurePosixPath
 
 from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
+from agentlint.packs.security.python_receivers import ZIP_CLASSES, PythonReceivers
 from agentlint.utils.shell import (
     VARIABLE_REF,
     Operation,
@@ -31,6 +31,8 @@ _WRITE_METHODS = {
     "write_text",
     "write_bytes",
     "writelines",
+    "writestr",
+    "writepy",
     "truncate",
     "touch",
     "mkdir",
@@ -44,18 +46,7 @@ _WRITE_METHODS = {
 }
 _OPAQUE_CALLS = {"eval", "exec", "compile", "getattr", "__import__", "globals", "locals", "vars"}
 _OPAQUE_ACCESS = {"__builtins__", "__dict__"}
-_PATH_CLASSES = {"pathlib.Path", "pathlib.PosixPath", "pathlib.WindowsPath"}
-_TEXT_METHODS = {
-    "removeprefix",
-    "removesuffix",
-    "strip",
-    "lstrip",
-    "rstrip",
-    "lower",
-    "upper",
-    "casefold",
-    "replace",
-}
+_ZIP_MUTATORS = {"write", "writestr", "writepy", "mkdir", "extract", "extractall"}
 _ARCHIVE_READ_MODES = {
     "gzip.open": {"r", "rb", "rt", "br", "tr"},
     "tarfile.open": {"r"}
@@ -89,7 +80,7 @@ _QUALIFIED_UNSAFE_LEAVES = {name.rsplit(".", 1)[-1] for name in _QUALIFIED_UNSAF
 # Unknown interpreter flags and attached -c arguments do not gain read exemptions.
 _PYTHON_WRITE_TEXT = re.compile(
     r"\bpython(?:[23](?:\.\d+)?)?\s+(?:(?!-c)\S+\s+)*-c\s*.*"
-    r"(?:\b(?:open|Path|__builtins__|__dict__|os|shutil|subprocess)\b|\b(?:"
+    r"(?:\b(?:open|Path|__builtins__|__dict__|os|shutil|subprocess|zipfile|ZipFile|PyZipFile)\b|\b(?:"
     + "|".join(sorted(_WRITE_METHODS | _OPAQUE_CALLS))
     + r")\s*\()",
     re.DOTALL,
@@ -102,6 +93,7 @@ class _PythonFinding:
     expression: str
     line: int | None = None
     column: int | None = None
+    zip_api: bool = False
 
 
 def _python_finding(command: str) -> _PythonFinding | None:
@@ -120,17 +112,40 @@ def _python_finding(command: str) -> _PythonFinding | None:
     return _python_source_finding(source, fallback=fallback)
 
 
+def _bound_arguments(
+    call: ast.Call, params: tuple[str, ...], keyword_only: tuple[str, ...] = ()
+) -> dict[str, ast.expr]:
+    """Refuse duplicate, unknown or expanded arguments instead of guessing the mode."""
+    if len(call.args) > len(params) or any(isinstance(arg, ast.Starred) for arg in call.args):
+        return {}
+    bound = dict(zip(params, call.args, strict=False))
+    for kw in call.keywords:
+        if kw.arg not in (*params, *keyword_only) or kw.arg in bound:
+            return {}
+        bound[kw.arg] = kw.value
+    return bound
+
+
+def _zip_mode(call: ast.Call, *, member: bool) -> str | None:
+    params = (
+        ("name", "mode", "pwd")
+        if member
+        else ("file", "mode", "compression", "allowZip64", "compresslevel")
+    )
+    options = ("force_zip64",) if member else ("strict_timestamps", "metadata_encoding")
+    bound = _bound_arguments(call, params, options)
+    if params[0] not in bound:
+        return None
+    if "mode" not in bound:
+        return "r"
+    mode = bound["mode"]
+    return mode.value if isinstance(mode, ast.Constant) and isinstance(mode.value, str) else None
+
+
 def _archive_read(call: ast.Call, name: str) -> bool:
     """Admit only the literal (filename, mode) subset of the archive APIs."""
     filename = "filename" if name == "gzip.open" else "name"
-    params = (filename, "mode")
-    if len(call.args) > len(params):
-        return False
-    bound = dict(zip(params, call.args, strict=False))
-    for kw in call.keywords:
-        if kw.arg not in params or kw.arg in bound:
-            return False
-        bound[kw.arg] = kw.value
+    bound = _bound_arguments(call, (filename, "mode"))
     if filename not in bound or not all(
         isinstance(arg, ast.Constant) and isinstance(arg.value, str) for arg in bound.values()
     ):
@@ -145,94 +160,22 @@ def _python_source_finding(source: str, *, fallback: bool = True) -> _PythonFind
     except (SyntaxError, ValueError, RecursionError):
         return _PythonFinding("unknown", "unparseable Python source") if fallback else None
 
-    aliases: dict[str, str] = {}
-    import_bindings: dict[str, int] = {}
-    archive_imports = {}
-    path_imports = {}
-    assignments = {}
-    for stmt in tree.body:
-        if isinstance(stmt, ast.Import):
-            for alias in stmt.names:
-                if alias.name in {"gzip", "tarfile"}:
-                    archive_imports[alias.asname or alias.name] = stmt
-                elif alias.name == "pathlib":
-                    path_imports[alias.asname or alias.name] = stmt
-        elif isinstance(stmt, ast.ImportFrom) and not stmt.level and stmt.module == "pathlib":
-            for alias in stmt.names:
-                if "pathlib." + alias.name in _PATH_CLASSES:
-                    path_imports[alias.asname or alias.name] = stmt
-        elif (
-            isinstance(stmt, ast.Assign)
-            and len(stmt.targets) == 1
-            and isinstance(stmt.targets[0], ast.Name)
-        ):
-            assignments[stmt.targets[0].id] = stmt
-        elif (
-            isinstance(stmt, ast.ImportFrom)
-            and not stmt.level
-            and stmt.module in {"gzip", "tarfile"}
-        ):
-            for alias in stmt.names:
-                if alias.name == "open":
-                    archive_imports[alias.asname or alias.name] = stmt
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for name in node.names:
-                aliases[name.asname or name.name] = name.name
-                binding = name.asname or name.name
-                import_bindings[binding] = import_bindings.get(binding, 0) + 1
-        elif isinstance(node, ast.ImportFrom):
-            for name in node.names:
-                aliases[name.asname or name.name] = f"{node.module}.{name.name}"
-                binding = name.asname or name.name
-                import_bindings[binding] = import_bindings.get(binding, 0) + 1
-
-    def name_of(node: ast.expr) -> str:
-        attributes: list[str] = []
-        while isinstance(node, ast.Attribute):
-            attributes.append(node.attr)
-            node = node.value
-        base = aliases.get(node.id, node.id) if isinstance(node, ast.Name) else ""
-        return ".".join([base, *reversed(attributes)])
-
-    called_functions = {id(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
-    rebound = Counter(
-        node.id
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store | ast.Del)
-    )
-    rebound.update(node.arg for node in ast.walk(tree) if isinstance(node, ast.arg))
-    rebound.update(
-        node.name
-        for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef)
-    )
-    rebound.update(
-        node.name
-        for node in ast.walk(tree)
-        if isinstance(node, ast.ExceptHandler | ast.MatchAs | ast.MatchStar) and node.name
-    )
-    rebound.update(
-        node.rest for node in ast.walk(tree) if isinstance(node, ast.MatchMapping) and node.rest
-    )
-    changed_attrs = {
-        name_of(node)
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store | ast.Del)
+    receivers = PythonReceivers(tree)
+    nodes = receivers.nodes
+    name_of = receivers.name_of
+    called_functions = {
+        node.func: name_of(node.func) for node in nodes if isinstance(node, ast.Call)
     }
-    dynamic_bindings = "*" in import_bindings or any(
-        isinstance(node, ast.Call) and name_of(node.func) in {"setattr", "delattr"}
-        for node in ast.walk(tree)
-    )
-    uses_tarfile = any(name in {"tarfile", "tarfile.open"} for name in aliases.values())
+    uses_tarfile = any(name in {"tarfile", "tarfile.open"} for name in receivers.aliases.values())
+    uses_zipfile = any(name in {"zipfile", *ZIP_CLASSES} for name in receivers.aliases.values())
 
     def opens_tarfile(expr: ast.AST) -> bool:
-        return isinstance(expr, ast.Call) and name_of(expr.func) == "tarfile.open"
+        return isinstance(expr, ast.Call) and called_functions[expr.func] == "tarfile.open"
 
     # A set used to collect member names can also have an add() method.
     tar_handles = set()
     if uses_tarfile:
-        for node in ast.walk(tree):
+        for node in nodes:
             if isinstance(node, ast.Assign) and opens_tarfile(node.value):
                 tar_handles.update(t.id for t in node.targets if isinstance(t, ast.Name))
             elif (
@@ -244,22 +187,22 @@ def _python_source_finding(source: str, *, fallback: bool = True) -> _PythonFind
 
     safe_subprocess = set()
     subprocess_hazard = None
-    for call in ast.walk(tree):
-        if not isinstance(call, ast.Call) or name_of(call.func) != "subprocess.run":
+    for call in nodes:
+        if not isinstance(call, ast.Call) or called_functions[call.func] != "subprocess.run":
             continue
         root = call.func
         while isinstance(root, ast.Attribute):
             root = root.value
         if (
             not isinstance(root, ast.Name)
-            or root.id in rebound
-            or import_bindings.get(root.id) != 1
+            or root.id in receivers.rebound
+            or receivers.imports[root.id] != 1
         ):
             continue
         if subprocess_hazard is None:
             subprocess_hazard = any(
                 isinstance(node, ast.Call)
-                and name_of(node.func) in {"setattr", "delattr"}
+                and called_functions[node.func] in {"setattr", "delattr"}
                 or isinstance(node, ast.Subscript)
                 and isinstance(node.ctx, ast.Store | ast.Del)
                 and name_of(node.value) == "os.environ"
@@ -267,7 +210,7 @@ def _python_source_finding(source: str, *, fallback: bool = True) -> _PythonFind
                 and isinstance(node.ctx, ast.Store | ast.Del)
                 and (name_of(node) == "os.environ" or name_of(node).startswith("subprocess."))
                 or isinstance(node, ast.Call)
-                and name_of(node.func)
+                and called_functions[node.func]
                 in {
                     "os.putenv",
                     "os.unsetenv",
@@ -276,7 +219,7 @@ def _python_source_finding(source: str, *, fallback: bool = True) -> _PythonFind
                     "os.environ.pop",
                     "os.environ.setdefault",
                 }
-                for node in ast.walk(tree)
+                for node in nodes
             )
         if subprocess_hazard:
             continue
@@ -321,70 +264,42 @@ def _python_source_finding(source: str, *, fallback: bool = True) -> _PythonFind
             return node.id
         return "..."
 
-    def finding(node: ast.AST, kind: str = "unknown") -> _PythonFinding:
-        return _PythonFinding(kind, expression(node), node.lineno, node.col_offset + 1)
-
-    def known_path(value: ast.expr) -> bool:
-        """Only a preceding, unshadowed pathlib constructor proves the receiver."""
-        if not path_imports or dynamic_bindings or changed_attrs:
-            return False
-        if isinstance(value, ast.Name):
-            stmt = assignments.get(value.id)
-            if (
-                stmt is None
-                or rebound[value.id] != 1
-                or value.id in import_bindings
-                or (stmt.lineno, stmt.col_offset) >= (value.lineno, value.col_offset)
-            ):
-                return False
-            value = stmt.value
-        if not isinstance(value, ast.Call) or name_of(value.func) not in _PATH_CLASSES:
-            return False
-        root = value.func.value if isinstance(value.func, ast.Attribute) else value.func
-        return (
-            isinstance(root, ast.Name)
-            and root.id not in rebound
-            and import_bindings.get(root.id) == 1
-            and (binding := path_imports.get(root.id)) is not None
-            and (binding.lineno, binding.col_offset) < (value.lineno, value.col_offset)
-        )
-
-    def string_replace(node: ast.AST) -> bool:
-        if not isinstance(node, ast.Attribute) or node.attr != "replace":
-            return False
-        value = node.value
-        # Inspect the receiver only. ast.walk still checks calls inside every argument.
-        while isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute):
-            if value.func.attr not in _TEXT_METHODS:
-                return False
-            value = value.func.value
-        if isinstance(value, ast.Constant):
-            return isinstance(value.value, (str, bytes))
-        return (
-            isinstance(value, ast.Attribute)
-            and value.attr in {"stem", "name", "suffix"}
-            and known_path(value.value)
-        )
+    def finding(node: ast.AST, kind: str = "unknown", *, zip_api: bool = False) -> _PythonFinding:
+        return _PythonFinding(kind, expression(node), node.lineno, node.col_offset + 1, zip_api)
 
     def mutation_kind(node: ast.AST) -> str:
-        if isinstance(node, ast.Attribute) and known_path(node.value):
+        if isinstance(node, ast.Attribute) and receivers.path(node.value):
             return "write"
         return "unknown"
 
-    for node in ast.walk(tree):
+    # A constructor may create or truncate an archive even without a subsequent
+    # method call. Check it first, including inside an outer member read.
+    for node in nodes:
+        if not isinstance(node, ast.Call):
+            continue
+        name = called_functions[node.func]
+        if name.rsplit(".", 1)[-1] in {"ZipFile", "PyZipFile"}:
+            if name not in ZIP_CLASSES or not receivers.imported(node):
+                return finding(node, zip_api=True)
+            mode = _zip_mode(node, member=False)
+            if mode != "r":
+                kind = "write" if mode in {"w", "a", "x"} else "unknown"
+                return finding(node, kind, zip_api=True)
+
+    for node in nodes:
         # An opener or dynamic execution function passed/assigned elsewhere cannot
         # have its eventual arguments checked (save = open; save(path, 'w')).
         if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
             if (
                 isinstance(node, ast.Name)
-                and node.id in archive_imports
-                and import_bindings[node.id] > 1
+                and node.id in receivers.archive_names
+                and receivers.imports[node.id] > 1
             ):
                 return finding(node)
             leaf = (
                 node.attr
                 if isinstance(node, ast.Attribute)
-                else aliases.get(node.id, node.id).rsplit(".", 1)[-1]
+                else receivers.aliases.get(node.id, node.id).rsplit(".", 1)[-1]
             )
             if leaf in _OPAQUE_ACCESS:
                 return finding(node)
@@ -393,19 +308,28 @@ def _python_source_finding(source: str, *, fallback: bool = True) -> _PythonFind
                     continue
                 kind = (
                     "unknown"
-                    if id(node) not in called_functions
+                    if node not in called_functions
                     or leaf
                     in {"system", "popen", "run", "call", "check_call", "check_output", "Popen"}
                     else "write"
                 )
                 return finding(node, kind)
-            if id(node) not in called_functions and leaf in {"open", *_OPAQUE_CALLS}:
-                return finding(node)
+            if node not in called_functions and leaf in {"open", *_OPAQUE_CALLS}:
+                member = (
+                    leaf == "open"
+                    and isinstance(node, ast.Attribute)
+                    and receivers.zip_handle(node.value)
+                )
+                return finding(node, zip_api=member)
+            if node not in called_functions and (
+                leaf in {"ZipFile", "PyZipFile"} or (uses_zipfile and leaf in _ZIP_MUTATORS)
+            ):
+                return finding(node, zip_api=True)
         # Calling a string-keyed opener bypasses normal mode inspection. Ordinary
         # data reads such as payload['open'] are not callable builtin lookups.
         if (
             isinstance(node, ast.Subscript)
-            and id(node) in called_functions
+            and node in called_functions
             and isinstance(node.slice, ast.Constant)
             and node.slice.value in ("open", *_OPAQUE_CALLS)
         ):
@@ -427,15 +351,25 @@ def _python_source_finding(source: str, *, fallback: bool = True) -> _PythonFind
             return finding(node)
         # Include method references: save = path.write_text; save(...) writes too.
         if isinstance(node, ast.Attribute) and node.attr in _WRITE_METHODS:
-            if string_replace(node):
+            if receivers.string_replace(node):
                 continue
-            return finding(node, mutation_kind(node) if id(node) in called_functions else "unknown")
+            return finding(node, mutation_kind(node) if node in called_functions else "unknown")
         if not isinstance(node, ast.Call):
             continue
-        name = name_of(node.func)
+        name = called_functions[node.func]
         leaf = name.rsplit(".", 1)[-1]
+        if uses_zipfile and isinstance(node.func, ast.Attribute):
+            if leaf in _ZIP_MUTATORS and receivers.zip_handle(node.func.value):
+                return finding(node, "write", zip_api=True)
+            if leaf in {"extract", "extractall"}:
+                return finding(node, zip_api=True)
+            if leaf == "open" and receivers.zip_handle(node.func.value):
+                mode = _zip_mode(node, member=True)
+                if mode == "r":
+                    continue
+                return finding(node, "write" if mode == "w" else "unknown", zip_api=True)
         if leaf in _WRITE_METHODS:
-            if string_replace(node.func):
+            if receivers.string_replace(node.func):
                 continue
             return finding(node, mutation_kind(node.func))
         if leaf in _OPAQUE_CALLS:
@@ -443,25 +377,16 @@ def _python_source_finding(source: str, *, fallback: bool = True) -> _PythonFind
         if leaf != "open":
             continue
         if name in _ARCHIVE_READ_MODES:
-            root = node.func.value if isinstance(node.func, ast.Attribute) else node.func
-            if (
-                not isinstance(root, ast.Name)
-                or root.id in rebound
-                or import_bindings.get(root.id) != 1
-                or not (binding := archive_imports.get(root.id))
-                or (binding.lineno, binding.col_offset) >= (node.lineno, node.col_offset)
-                or dynamic_bindings
-                or changed_attrs.intersection(_ARCHIVE_READ_MODES)
-                or not _archive_read(node, name)
-            ):
+            if not receivers.imported(node, _ARCHIVE_READ_MODES) or not _archive_read(node, name):
                 return finding(node)
             continue
-        # builtins/io open take (file, mode); pathlib/handle.open take (mode).
-        # os.open uses integer flags, so cannot qualify as a proven read here.
-        mode_index = 1 if name in {"open", "builtins.open", "io.open", "os.open"} else 0
-        if name == "os.open" or (
-            mode_index == 0
-            and any(kw.arg in {"file", "filename", "name", "fileobj"} for kw in node.keywords)
+        # Builtins/io open take (file, mode). Only a proven pathlib receiver
+        # establishes (mode) here. Other APIs may use the second slot to write.
+        mode_index = 1 if name in {"open", "builtins.open", "io.open"} else 0
+        if mode_index == 0 and (
+            not isinstance(node.func, ast.Attribute)
+            or not receivers.path(node.func.value)
+            or any(kw.arg in {"file", "filename", "name", "fileobj"} for kw in node.keywords)
         ):
             return finding(node)
         if any(isinstance(arg, ast.Starred) for arg in node.args) or any(
@@ -659,7 +584,12 @@ class NoBashFileWrite(Rule):
             return self._following_stdin(context, doc.remainder, head.count("\n") + 1)
 
         # Keep flags, targets and exemptions within their shell operation.
-        parsed = parse_operations(command, for_writes=True)
+        parsed = parse_operations(
+            command,
+            for_writes=True,
+            project_dir=context.project_dir,
+            working_directory=context.working_directory,
+        )
         if isinstance(parsed, list) and parsed:
             for operation in parsed:
                 violations = self._check_command(context, operation.source, operation)
@@ -676,7 +606,12 @@ class NoBashFileWrite(Rule):
         return issues
 
     def _following_stdin(self, context: RuleContext, tail: str, first_line: int) -> list[Violation]:
-        parsed = parse_operations(tail, for_writes=True)
+        parsed = parse_operations(
+            tail,
+            for_writes=True,
+            project_dir=context.project_dir,
+            working_directory=context.working_directory,
+        )
         if not isinstance(parsed, list) or not parsed:
             offset = parsed.offset if isinstance(parsed, UnsupportedSubstitution) else 0
             syntax = (
@@ -757,6 +692,17 @@ class NoBashFileWrite(Rule):
         ):
             line = command.count("\n", 0, parsed.offset) + 1
             column = parsed.offset - command.rfind("\n", 0, parsed.offset)
+            if parsed.checkout_unknown:
+                return [
+                    Violation(
+                        rule_id=self.id,
+                        severity=self.severity,
+                        message=f"Cannot verify Git lookup stays inside the selected checkout at line {line}, column {column}",
+                        line=line,
+                        operation="Git checkout boundary",
+                        suggestion="Use an existing directory inside this checkout and run the lookup separately.",
+                    )
+                ]
             return [
                 Violation(
                     rule_id=self.id,
@@ -950,6 +896,11 @@ class NoBashFileWrite(Rule):
     def _python_guidance(finding: _PythonFinding | None) -> str:
         if finding is None or not finding.line:
             return "Use a short literal Python invocation or run a checked-in test script."
+        if finding.zip_api:
+            return (
+                "Use literal 'r' mode for ZIP archives and member streams. "
+                "Use an approved archive tool for creation, updates or extraction."
+            )
         if finding.kind == "write":
             return "Use apply_patch (Codex) or Write/Edit for maintained files."
         if "open" in finding.expression:

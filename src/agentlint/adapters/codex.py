@@ -206,6 +206,9 @@ class CodexAdapter(AgentAdapter):
         project_dir: str,
         session_state: dict,
     ) -> RuleContext:
+        from agentlint.adapters.normalize import activity_payload
+
+        native = activity_payload(self, raw_payload)
         tool_input = raw_payload.get("tool_input", {})
         return RuleContext(
             event=to_hook_event(raw_payload.get("event", event)),
@@ -221,7 +224,8 @@ class CodexAdapter(AgentAdapter):
             compact_source=raw_payload.get("compact_source"),
             agent_transcript_path=raw_payload.get("agent_transcript_path"),
             agent_type=raw_payload.get("agent_type"),
-            agent_id=raw_payload.get("agent_id"),
+            agent_id=native["agent_id"],
+            tool_use_id=native["tool_use_id"],
             agent_platform="codex",
         )
 

@@ -21,6 +21,7 @@ def context(kind, source):
             HookEvent.PRE_TOOL_USE, "Write", {"file_path": "setup.py", "content": source}, "."
         )
     cmd = {
+        "display": "printf '%s\\n' " + shlex.quote(source),
         "inline": "python -c " + shlex.quote(source),
         "uv": "uv run --locked python -I -c " + shlex.quote(source),
         "stdin": "python - <<'PY'\n" + source + "\nPY",
@@ -29,6 +30,67 @@ def context(kind, source):
 
 
 RENDER = "url.render_as_string(hide_password=False)"
+
+
+DB_FIELD = "DB_PASSWORD"
+
+
+def forwarded(value):
+    return "def build(db_password): return dict(" + DB_FIELD + "=" + value + ")"
+
+
+def membership():
+    return "secret" + ' = "[no-secrets]" in response'
+
+
+@pytest.mark.parametrize("kind", ["file", "inline", "stdin", "display", "uv"])
+def test_nonliteral_operands_have_the_same_meaning_on_all_surfaces(kind):
+    for expression in (
+        forwarded("db_password"),
+        membership(),
+        "title = 'café'; " + membership().replace(" in ", " not in "),
+        "def build(*, db_password):\n    return dict(" + DB_FIELD + "=" + "db_password)",
+    ):
+        assert NoSecrets().evaluate(context(kind, expression)) == []
+    for expression in (
+        forwarded(repr("synthetic-value-42")),
+        membership() + "\n" + synthetic_keyword("password"),
+        synthetic_keyword("secret") + " if enabled else None",
+        membership().replace("[no-secrets]", "ghp_" + "syntheticexample"),
+    ):
+        findings = NoSecrets().evaluate(context(kind, expression))
+        assert findings and all(v.severity == Severity.ERROR for v in findings)
+        assert "synthetic-value" not in repr(findings)
+
+
+def test_displaying_source_does_not_log_a_url_or_mask_a_raw_argument():
+    displayed = context("display", f"print({RENDER})")
+    assert NoSecrets().evaluate(displayed) == []
+    forged = context("display", membership())
+    forged.tool_input["command"] += " " + synthetic_keyword("password")
+    assert NoSecrets().evaluate(forged)
+
+
+def test_opaque_shell_and_unbound_names_still_block():
+    for command in (
+        DB_FIELD + "=" + "db_password",
+        context("display", forwarded("db_password")).command + " | sh",
+        context("display", forwarded("other_password")).command,
+        context("display", membership()).command + " > settings.env",
+        context(
+            "inline",
+            "def build(db_password):\n    db_password = 0\n    return dict("
+            + DB_FIELD
+            + "="
+            + "db_password)",
+        ).command,
+        context("inline", forwarded("db_password")).command + "; " + synthetic_keyword("password"),
+    ):
+        ctx = RuleContext(HookEvent.PRE_TOOL_USE, "Bash", {"command": command}, ".")
+        assert NoSecrets().evaluate(ctx)
+    ctx = context("file", membership())
+    ctx.tool_input["file_path"] = "unknown.ini"
+    assert NoSecrets().evaluate(ctx)
 
 
 @pytest.mark.parametrize("kind", ["inline", "uv", "stdin", "file"])

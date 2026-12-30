@@ -53,6 +53,8 @@ rules:
         command: echo "{file.snapshot}" > seen.path && cat '{file.snapshot}' > seen.blob
       - name: both
         command: cmp {file.snapshot} {file.path}
+      - name: label-and-blob
+        command: test -n {file.relative} && cat {file.snapshot} > /dev/null
 """,
         )
         path = tmp_path / name
@@ -74,7 +76,7 @@ rules:
         assert {"kind": "repository", "path": str(tmp_path / "agentlint.yml")} in data[
             "policy_sources"
         ]
-        legacy, exact, both = data["external_checks"]
+        legacy, exact, both, mixed = data["external_checks"]
         assert legacy["input"] == "checkout"
         assert "differs" in legacy["diagnostic"] and "{file.snapshot}" in legacy["diagnostic"]
         assert exact == {
@@ -86,6 +88,15 @@ rules:
         }
         assert both["input"] == f"{source}+checkout"
         assert both["status"] == "failed"
+        assert "{file.path}" in both["diagnostic"]
+        assert mixed["input_status"] == "mismatch"
+        assert mixed["checkout_placeholders"] == ["file.relative"]
+        assert "{file.relative}" in mixed["diagnostic"] and "label-and-blob" in mixed["diagnostic"]
+        assert "Use {file.snapshot}" not in mixed["diagnostic"]
+        assert "git diff --name-only" in mixed["diagnostic"]
+        assert mixed["unstaged_count"] == 1
+        if source == "commit":
+            assert "git diff --name-only HEAD" in mixed["diagnostic"]
         assert (tmp_path / "seen.checkout").read_bytes() == path.read_bytes()
         assert (tmp_path / "seen.blob").read_bytes() == blob
         assert not Path((tmp_path / "seen.path").read_text().strip()).exists()

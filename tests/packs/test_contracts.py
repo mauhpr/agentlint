@@ -286,7 +286,7 @@ def _example(rule_id, root, positive):
         ctx.event = RULES[rule_id].events[0]
         ctx.file_content = bad if positive else good
         ctx.tool_input = {"file_path": str(root / path), "content": ctx.file_content}
-        if rule_id == "no-error-handling-removal":
+        if rule_id in {"no-error-handling-removal", "no-large-diff"}:
             ctx.file_content_before = good
         if rule_id == "no-dead-imports":
             opts["grace_period"] = False

@@ -61,10 +61,11 @@ def test_move_with_different_actual_contents_still_reports_loss(tmp_path):
 
 
 def test_move_with_unmatched_cached_edit_uses_actual_diff():
-    from agentlint.adapters.codex_patch import _move_counts
+    from agentlint.adapters.codex_patch import _update_counts
+    from agentlint.utils.git import snapshot_counts
 
-    assert _move_counts(["@@", "-absent", "+proposed"], "a\nb\n", "a\nx\ny\n", False) == (2, 1)
-    assert _move_counts(["@@", "-absent", "+proposed"], None, "a\n", False) == (1, 1)
+    assert snapshot_counts("a\nb\n", "a\nx\ny\n") == (2, 1)
+    assert _update_counts(["@@", "-absent", "+proposed"], "a\n", False) == "unknown"
 
 
 def test_ignored_file_detection_fails_closed_for_missing_git(tmp_path, monkeypatch):
