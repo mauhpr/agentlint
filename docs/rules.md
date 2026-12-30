@@ -985,8 +985,13 @@ such as `rg -n '^cp ' input.txt` supplies no copy destination. A subsequent
 destination check. Ripgrep options that run programs keep the conservative checks.
 
 AWK comparisons such as `awk 'NR > 1 {print $1}' report.tsv` are reads.
-Output from `print` or `printf` redirected to a file is checked separately
-from shell redirects. A diagnostic sent to stderr with `>&2` duplicates a
+This includes filters with regular expressions such as `awk 'NR>1 && !/^skip/' report.tsv`.
+File guards can inspect a literal filter after a pipe through `env LC_ALL=C awk`.
+If the program comes from standard input or launches a command, the guards
+keep their conservative checks.
+In `awk 'NR>1 && /ready/ {print > "out.txt"}' report.tsv`, the guard checks
+`out.txt`. Redirections on `print` and `printf` are separate from shell
+redirects. A diagnostic sent to stderr with `>&2` duplicates a
 descriptor. Any actual file target in the same command is still checked.
 Inside simple brace groups and subshells, a copy destination stays separate
 from the group's log. An unresolved destination still blocks the copy.

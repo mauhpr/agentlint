@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## v2.18.4 (2026-12-29) — AWK filters and output files
+
+- Allow read-only AWK filters such as `NR>1 && /ready/` and `NR>1 && !/^skip/`, including in pipelines with a literal `env` wrapper. When a matching action writes a file, report the actual output destination. Appends, computed destinations and shell redirects still receive write checks.
+
 ## v2.18.3 (2026-12-29) — Test results and reruns
 
 - Read Node TAP and spec counts through package scripts and recognize skipped and expected failures in Python unittest. A run with no passes earns no receipt. Test names and diagnostic messages can mention skipped rows without cancelling a real pass.
