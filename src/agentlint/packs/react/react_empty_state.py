@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from tree_sitter import Node
 
-from agentlint.core.analysis import AnalysisDiagnostic
+from agentlint.core.analysis import Certainty, VerifiedFact
+from agentlint.core.script import FUNCTIONS, ScriptFacts, reference
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.frontend.markup import jsx_attributes, statically_hidden
 from agentlint.packs.react.list_props import local_arguments
-from agentlint.packs.react.list_sources import FUNCTIONS, Lists, reference
-from agentlint.utils.syntax import expression, jsx_root, operator, required_tests
+from agentlint.utils.syntax import expression, operator, required_tests
 
 
 def _length_test(node: Node, length: bytes) -> bool | None:
@@ -154,14 +152,14 @@ def _returns(node: Node, length: bytes) -> bool:
     return not value or _visible_value(value, length, intentional=True)
 
 
-def _guarded(method: Node, name: bytes | None, lists: Lists) -> bool:
+def _guarded(method: Node, name: bytes | None, lists: ScriptFacts) -> bool:
     if not name:
         return False
     length = name + b".length"
     base = name.partition(b".")[0]
     binding = lists.scope(method, base)
     last_change = max(
-        (i for i in lists.changed.get((binding, base), ()) if i < method.start_byte), default=-1
+        (i for i in lists.changes(binding, base) if i < method.start_byte), default=-1
     )
     child = method
     while (parent := child.parent) and parent.type not in FUNCTIONS:
@@ -272,7 +270,7 @@ def _displayed(container: Node) -> bool:
     return container.type in {"return_statement", "expression_statement"}
 
 
-def _covered(method: Node, source: Node, lists: Lists) -> bool:
+def _covered(method: Node, source: Node, lists: ScriptFacts) -> bool:
     if lists.nonempty(source) or _guarded(method, reference(source), lists):
         return True
     arguments = local_arguments(source, lists)
@@ -289,7 +287,7 @@ def _renders_jsx(call: Node) -> bool:
     return False
 
 
-def _notice(method: Node, target: Node, lists: Lists) -> str | None:
+def _assess(method: Node, target: Node, lists: ScriptFacts) -> tuple[Certainty, str] | None:
     call = method.parent.parent
     container = _container(call)
     uses = []
@@ -307,12 +305,12 @@ def _notice(method: Node, target: Node, lists: Lists) -> str | None:
     if not uses and not _displayed(container) and not _renders_jsx(call):
         return None
     if _callback_can_hide_rows(call):
-        return "The .map() callback can hide every row"
+        return Certainty.POSSIBLE, "The .map() callback can hide every row"
     if uses and all(_guarded(ref, ref.text, lists) for ref in uses):
-        return None
+        return Certainty.VERIFIED, "A length check guards the displayed map result."
     if all(_covered(method, source, lists) for source in lists.sources(target)):
-        return None
-    return ".map() without empty state handling"
+        return Certainty.VERIFIED, "The map input has a length guard or a nonempty source."
+    return Certainty.POSSIBLE, ".map() without empty state handling"
 
 
 class ReactEmptyState(Rule):
@@ -333,32 +331,27 @@ class ReactEmptyState(Rule):
         if not content or "map" not in content:
             return []
 
-        root = jsx_root(content, Path(path).suffix)
-        if root.has_error:
-            while not (root.is_error or root.is_missing):
-                root = next(child for child in root.children if child.has_error)
-            context.analysis.diagnostics.append(
-                AnalysisDiagnostic(
-                    self.id,
-                    path,
-                    context.analysis.snapshot,
-                    "skipped",
-                    "JSX syntax error",
-                    root.start_point.row + 1,
-                )
-            )
+        root = context.analysis.syntax_root(content, self.id, path, language="JSX", fragment=True)
+        if root is None:
             return []
-
-        lists = Lists(root)
+        lists = context.analysis.script_facts(root)
         findings = []
         for method, target in lists.calls:
-            message = _notice(method, target, lists)
-            if not message:
+            assessment = _assess(method, target, lists)
+            if assessment is None:
+                continue
+            certainty, message = assessment
+            if certainty is Certainty.VERIFIED:
+                if context.analysis.snapshot == "after":
+                    context.analysis.verified.append(
+                        VerifiedFact(self.id, path, "after", message, method.start_point.row + 1)
+                    )
                 continue
             findings.append(
                 Violation(
                     rule_id=self.id,
                     message=message,
+                    certainty=certainty,
                     severity=self.severity,
                     file_path=path,
                     line=method.start_point.row + 1,

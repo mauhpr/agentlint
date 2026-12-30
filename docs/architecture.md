@@ -84,6 +84,30 @@ Rules should not know which AI tool invoked them. To add an agent, see
 See [approvals-and-evidence.md](approvals-and-evidence.md),
 [diagnostics.md](diagnostics.md) and [mcp.md](mcp.md) for the user-facing side.
 
+## Local semantic analysis
+
+The CLI and embedded adapter contexts use `agentlint.tool_calls` for file
+snapshots, native edit previews, patch expansion and analysis diagnostics.
+The engine evaluates the resulting operations once per target. It retains
+an incomplete parse on every evaluation even when it can reuse the tree.
+
+`RuleContext.analysis` belongs to one file evaluation. Its Python AST and
+Tree-sitter roots are keyed by source and grammar. Comparing two snapshots
+shares the cache while keeping both trees distinct. JSX fragment recovery
+uses a separate input so a recovered fragment cannot certify a full module.
+When parsing fails, each affected rule records a source-free diagnostic.
+
+Python uses its symbol table for imports with competing bindings. Other
+rules reuse Python binding counts and `ScriptFacts` for JavaScript and
+TypeScript declarations, lexical references, direct aliases, possible
+mutations and collection origins. For example, reversing a copy preserves
+length. Filtering it can remove every row. A local function parameter can
+shadow an imported name without using that import. These facts stay in memory
+for the evaluation. They never require an inference service.
+
+See [what a result establishes](ci.md#what-a-result-establishes) for the
+distinction between certainty, policy severity and change history.
+
 ## Rule Evaluation
 
 ```mermaid

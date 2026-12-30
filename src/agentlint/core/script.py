@@ -1,4 +1,4 @@
-"""Local evidence for nonempty JSX lists. Unknown inputs still require a check."""
+"""Local JavaScript and TypeScript bindings, references, mutations and list origins."""
 
 from __future__ import annotations
 
@@ -50,8 +50,9 @@ def _bindings(pattern: Node):
     """A shadowing parameter also hides a module constant with the same name."""
     names = set()
     annotation = None
-    if pattern.type == "required_parameter":
-        annotation = pattern.child_by_field_name("type")
+    if pattern.type in {"required_parameter", "optional_parameter"}:
+        if pattern.type == "required_parameter":
+            annotation = pattern.child_by_field_name("type")
         pattern = pattern.child_by_field_name("pattern")
     if annotation and (fields := annotation.named_child(0)).type == "object_type":
         names = {
@@ -61,7 +62,15 @@ def _bindings(pattern: Node):
             and not any(c.type == "?" for c in prop.children)
             and _tuple(prop.child_by_field_name("type"))
         }
-    if pattern.type == "identifier":
+    if pattern.type in {"assignment_pattern", "object_assignment_pattern"}:
+        # An initializer can read an outer declaration. Only the left binds.
+        yield from _bindings(pattern.child_by_field_name("left"))
+    elif pattern.type == "pair_pattern":
+        yield from _bindings(pattern.child_by_field_name("value"))
+    elif pattern.type == "array_pattern":
+        for element in pattern.named_children:
+            yield from _bindings(element)
+    elif pattern.type == "identifier":
         yield pattern.text, {b""} if _tuple(annotation) else names
     elif pattern.type == "object_pattern":
         for prop in pattern.named_children:
@@ -101,20 +110,52 @@ def _literal(node: Node) -> str | None:
     return None
 
 
-class Lists:
+def _declaration_scope(scope: Node, declaration: Node) -> Node:
+    """A var declaration escapes a loop or block to its enclosing function."""
+    kind = declaration.child_by_field_name("kind")
+    if declaration.type == "variable_declaration" or kind and kind.text == b"var":
+        while scope.parent and scope.type not in FUNCTIONS:
+            scope = scope.parent
+    return scope
+
+
+def _receiver(node: Node) -> Node | None:
+    """Find the binding that owns a member or an in-place array result."""
+    while True:
+        node = expression(node)
+        if node.type in {"member_expression", "subscript_expression"}:
+            node = node.child_by_field_name("object")
+            continue
+        if node.type == "call_expression":
+            method = node.child_by_field_name("function")
+            if method.type == "member_expression" and method.child_by_field_name(
+                "property"
+            ).text in {b"reverse", b"sort", b"copyWithin", b"fill"}:
+                node = method.child_by_field_name("object")
+                continue
+        return node if node.type == "identifier" else None
+
+
+class ScriptFacts:
     """Index declarations, obvious mutations and map calls once per snapshot."""
 
     def __init__(self, root: Node):
         self.calls: list[tuple[Node, Node]] = []
         self.constants: dict[tuple[Node, bytes], Node | None] = {}
         self.tuples: dict[tuple[Node, bytes], set[bytes]] = {}
-        self.changed: dict[tuple[Node | None, bytes], list[int]] = defaultdict(list)
+        self.types: set[tuple[Node, bytes]] = set()
+        self._aliases: dict[tuple[Node, bytes], tuple[Node | None, bytes]] = {}
+        self._changes: dict[tuple[Node | None, bytes], list[int]] = defaultdict(list)
         self.identifiers: dict[bytes, list[Node]] = defaultdict(list)
         pending = [(root, root)]
         while pending:
             node, scope = pending.pop()
             if node.type in {"identifier", "shorthand_property_identifier"}:
                 self.identifiers[node.text].append(node)
+            elif node.type == "type_parameter":
+                self.types.add((node.parent.parent, node.child_by_field_name("name").text))
+            elif node.type in {"type_alias_declaration", "interface_declaration"}:
+                self.types.add((scope, node.child_by_field_name("name").text))
             elif node.type in FUNCTIONS:
                 scope = node
                 params = node.child_by_field_name("parameters")
@@ -131,14 +172,20 @@ class Lists:
                 scope = node
                 if node.type == "for_in_statement" and node.child_by_field_name("kind"):
                     for name, _ in _bindings(node.child_by_field_name("left")):
-                        self.constants[scope, name] = None
+                        self.constants[_declaration_scope(scope, node), name] = None
             elif node.type == "variable_declarator":
                 pattern = node.child_by_field_name("name")
                 kind = node.parent.child_by_field_name("kind")
                 value = node.child_by_field_name("value")
                 constant = kind and kind.text == b"const" and pattern.type == "identifier"
                 for name, _ in _bindings(pattern):
-                    self.constants[scope, name] = expression(value) if constant and value else None
+                    owner = _declaration_scope(scope, node.parent)
+                    self.constants[owner, name] = expression(value) if constant and value else None
+                    # Only aliases declared so far can participate. Resolve each
+                    # link once and share a single mutation history in both directions.
+                    if constant and value and (target := _receiver(value)):
+                        origin = self.scope(target, target.text), target.text
+                        self._aliases[owner, name] = self._aliases.get(origin, origin)
             elif node.type == "call_expression":
                 callee = node.child_by_field_name("function")
                 if callee and callee.type == "member_expression":
@@ -157,20 +204,22 @@ class Lists:
             pending.extend((c, scope) for c in reversed(node.named_children))
 
     def _invalidate(self, node: Node):
-        offset = node.start_byte
-        while node.type in {"member_expression", "subscript_expression"}:
-            node = node.child_by_field_name("object")
-        while node.type == "identifier":
-            self.changed[self.scope(node, node.text), node.text].append(offset)
-            # Mutating a direct alias can also empty the original array. Each
-            # initializer must precede the use, so a cycle cannot loop here.
-            value = self.initializer(node)
-            if not value:
-                break
-            node = value
+        if target := _receiver(node):
+            key = self.scope(target, target.text), target.text
+            self._changes[self._aliases.get(key, key)].append(node.start_byte)
+
+    def changes(self, scope: Node | None, name: bytes) -> list[int]:
+        """All known changes to the same receiver, through any const alias."""
+        key = scope, name
+        return self._changes.get(self._aliases.get(key, key), [])
 
     def scope(self, node: Node, name: bytes) -> Node | None:
         scope = node.parent
+        # A parameter can shadow the value User while retaining the type User.
+        if node.type == "type_identifier":
+            while scope and (scope, name) not in self.types:
+                scope = scope.parent
+            return scope
         while scope and (scope, name) not in self.tuples and (scope, name) not in self.constants:
             scope = scope.parent
         return scope
@@ -249,7 +298,7 @@ class Lists:
             return False
         name, _, field = path.partition(b".")
         key = self.scope(node, name), name
-        if key in self.changed:
+        if self.changes(*key):
             return False
         if key in self.tuples:
             return expected == "array" and field in self.tuples[key]

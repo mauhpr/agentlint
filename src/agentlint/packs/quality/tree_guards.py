@@ -7,12 +7,12 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
-from tree_sitter import Node, Parser
+from tree_sitter import Node
 
 from agentlint.core.analysis import AnalysisDiagnostic, FileAnalysis
 from agentlint.packs.file_patterns import NATIVE_HANDLERS
 from agentlint.packs.quality.guard_sites import EmptyClause, match_sites
-from agentlint.utils.syntax import expression, language
+from agentlint.utils.syntax import expression
 
 _OWNERS = {
     "class",
@@ -244,24 +244,7 @@ def _native_site(node: Node, scope: tuple[str, ...], suffix: str) -> _Site | Non
     return None
 
 
-def _parse(parser: Parser, source: bytes, suffix: str) -> Node:
-    root = parser.parse(source).root_node
-    if suffix != ".kt" or not root.has_error:
-        return root
-
-    # Kotlin permits the soft keyword open as a function name. The grammar can
-    # misread a standalone open() call as an inheritance modifier. Quote only
-    # misparsed call identifiers and require a clean reparse of the whole file.
-    def quote_call(match: re.Match[bytes]) -> bytes:
-        token = root.descendant_for_byte_range(*match.span())
-        return b"`open`" if token.type in {"open", "ERROR"} else match.group()
-
-    retry = re.sub(rb"\bopen(?=[ \t]*\()", quote_call, source)
-    return parser.parse(retry).root_node if retry != source else root
-
-
 def _sites(
-    parser: Parser,
     content: str,
     path: str,
     analysis: FileAnalysis,
@@ -284,12 +267,9 @@ def _sites(
             )
         )
 
-    root = _parse(parser, content.encode(), suffix)
-    if root.has_error:
-        error = root
-        while not (error.is_error or error.is_missing):
-            error = next(child for child in error.children if child.has_error)
-        return syntax_error(error)
+    root = analysis.syntax_root(content, rule_id, path, language=language, snapshot=snapshot)
+    if root is None:
+        return None
 
     sites = []
     pending = [(root, ())]
@@ -329,12 +309,11 @@ def removed_handlers(
             return [], [], {}
     elif not any(marker in before for marker in ("try", "catch", "ErrorBoundary")):
         return [], [], {}
-    parser = Parser(language(suffix))
-    old = _sites(parser, before, path, analysis, rule_id, "before")
+    old = _sites(before, path, analysis, rule_id, "before")
     if not old:
         return [], [], {}
     calls = None if suffix in NATIVE_HANDLERS else _ScriptCalls()
-    new = _sites(parser, after, path, analysis, rule_id, "after", calls)
+    new = _sites(after, path, analysis, rule_id, "after", calls)
     if new is None:
         return None
     counts = Counter((s.kind, s.text) for s in old + new)

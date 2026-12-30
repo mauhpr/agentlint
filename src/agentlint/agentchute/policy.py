@@ -347,8 +347,6 @@ def _matches(context: RuleContext, match: dict) -> bool:
 def _field_value(context: RuleContext, field: str) -> Any:
     if field == "command":
         return context.command
-    if field == "file_path":
-        return context.file_path
     if field == "tool_name":
         return context.tool_name
     if field == "event":

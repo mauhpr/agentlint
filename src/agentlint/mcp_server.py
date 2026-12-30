@@ -49,10 +49,10 @@ def check_patch(patch: str, cwd: str | None = None) -> str:
     """
     import os
 
-    from agentlint.cli import _evaluate_tool_call
     from agentlint.config import load_config
     from agentlint.models import HookEvent, RuleContext
     from agentlint.packs import load_project_rules
+    from agentlint.tool_calls import evaluate_tool_call
 
     project_dir = _adapter.resolve_project_dir()
     config = load_config(project_dir)
@@ -62,12 +62,12 @@ def check_patch(patch: str, cwd: str | None = None) -> str:
         tool_name="apply_patch",
         tool_input={"command": patch},
         project_dir=project_dir,
-        config=config.rules,
+        config=config.hook_rules,
         session_state={},
         agent_platform="codex",
         working_directory=os.path.abspath(os.path.join(project_dir, cwd)) if cwd else None,
     )
-    result, _ = _evaluate_tool_call(context, config, rules, patch=True)
+    result, _ = evaluate_tool_call(context, config, rules, patch=True)
     return json.dumps(
         {
             "decision": "deny" if result.is_blocking else "allow",
@@ -88,31 +88,7 @@ def check_event(
     Supports normalized event names (pre_tool_use, post_tool_use, etc.)
     and any agent framework's tool input shape.
     """
-    from agentlint.config import load_config
-    from agentlint.engine import Engine
-    from agentlint.models import AgentEvent, RuleContext, to_hook_event
-    from agentlint.packs import load_project_rules
-
-    project_dir = _adapter.resolve_project_dir()
-    config = load_config(project_dir)
-    rules = load_project_rules(config, project_dir)
-
-    agent_event = AgentEvent.from_string(event)
-    hook_event = to_hook_event(agent_event)
-
-    context = RuleContext(
-        event=hook_event,
-        tool_name=tool_name,
-        tool_input=tool_input,
-        project_dir=project_dir,
-        file_content=file_content,
-        config=config.rules,
-        agent_platform="mcp",
-    )
-
-    engine = Engine(config=config, rules=rules)
-    result = engine.evaluate(context)
-    return json.dumps([v.to_dict() for v in result.violations])
+    return json.dumps(_adapter.check_event(event, tool_name, tool_input, file_content))
 
 
 @mcp.tool

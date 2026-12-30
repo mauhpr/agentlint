@@ -109,7 +109,7 @@ class A11yFormLabels(Rule):
             return []
 
         form = _Form()
-        form.read(content, context.file_path)
+        form.read(content, context.file_path, context.analysis, self.id)
 
         return [
             Violation(

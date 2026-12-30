@@ -8,7 +8,7 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from agentlint.core.analysis import FileAnalysis
+from agentlint.core.analysis import Certainty, FileAnalysis
 
 if TYPE_CHECKING:
     from agentlint.ci_changes import CIScan
@@ -271,12 +271,14 @@ class Violation:
     status: str | None = field(default=None, compare=False)
     # Additional source locations are review hints only. They never change a decision.
     review_sites: list[dict] = field(default_factory=list, compare=False)
+    certainty: Certainty = field(default=Certainty.POSSIBLE, compare=False)
 
     def to_dict(self) -> dict:
         result = {
             "rule_id": self.rule_id,
             "message": self.message,
             "severity": self.severity.value,
+            "certainty": self.certainty.value,
             "file_path": self.file_path,
             "line": self.line,
             "suggestion": self.suggestion,
@@ -357,9 +359,14 @@ class RuleContext:
     file_move: FileMove | None = field(default=None, repr=False)
     tool_use_id: str | None = field(default=None, repr=False)
     edit_counts: EditCounts | None = None
+    # Canonical name awaiting tool preparation. None on per-rule contexts.
+    rule_tool_name: str | None = field(default=None, repr=False)
 
     @property
     def file_path(self) -> str | None:
+        # File exemptions never apply to a shell's log or other path metadata.
+        if (self.rule_tool_name or self.tool_name) == "Bash":
+            return None
         return self.tool_input.get("file_path")
 
     @property
@@ -406,7 +413,10 @@ class RuleContext:
         or the tool name has no mapping.
         """
         tool_map = _PLATFORM_TOOL_MAPS.get(self.agent_platform, _CLAUDE_TOOL_MAP)
-        return tool_map.get(self.tool_name, NormalizedTool.UNKNOWN)
+        name = self.rule_tool_name or self.tool_name
+        if name in ("Write", "Edit", "Bash"):
+            return _CLAUDE_TOOL_MAP[name]
+        return tool_map.get(name, NormalizedTool.UNKNOWN)
 
 
 class Rule(ABC):

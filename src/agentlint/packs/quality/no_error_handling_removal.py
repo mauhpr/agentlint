@@ -6,7 +6,7 @@ import ast
 import re
 from pathlib import Path
 
-from agentlint.core.analysis import binding_counts, scoped_statements
+from agentlint.core.analysis import scoped_statements
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.file_patterns import JS_TS_EXTENSIONS, NATIVE_HANDLERS
 from agentlint.packs.quality.guard_sites import (
@@ -103,7 +103,7 @@ def _verified_relocation(
     not evidence that handling survived.
     """
     try:
-        new_bindings = binding_counts(new)
+        new_bindings = context.analysis.bindings(new)
         root = Path(context.project_dir).resolve()
         current = (root / (context.file_path or "")).resolve()
         inspected = {Path(path).resolve(): text for path, text in context.related_files.items()}
@@ -135,7 +135,7 @@ def _verified_relocation(
             )
             if module is None:
                 return False
-            module_bindings = binding_counts(module)
+            module_bindings = context.analysis.bindings(module)
             for alias in stmt.names:
                 functions = [
                     node

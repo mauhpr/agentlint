@@ -8,11 +8,12 @@ import subprocess
 import pytest
 from click.testing import CliRunner
 
-from agentlint.cli import _edit_preview, main
+from agentlint.cli import main
 from agentlint.config import AgentLintConfig
 from agentlint.engine import Engine
 from agentlint.models import HookEvent, RuleContext
 from agentlint.packs import load_project_rules
+from agentlint.tool_calls import _edit_preview
 from tests.test_ci import GitRepo
 
 POLICY = """severity: strict

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
 
 from agentlint.adapters._utils import (
     is_agentlint_flat_entry,
@@ -19,7 +18,7 @@ from agentlint.adapters._utils import (
 )
 from agentlint.adapters.base import AgentAdapter
 from agentlint.formats.claude_hooks import ClaudeHookFormatter
-from agentlint.models import AgentEvent, NormalizedTool, RuleContext, to_hook_event
+from agentlint.models import AgentEvent, NormalizedTool
 
 # Mapping from Kimi native event names to generic AgentEvent
 _KIMI_EVENT_MAP: dict[str, AgentEvent] = {
@@ -213,32 +212,6 @@ class KimiAdapter(AgentAdapter):
 
     def normalize_tool_name(self, native_tool: str) -> str:
         return _KIMI_TOOL_MAP.get(native_tool, NormalizedTool.UNKNOWN).value
-
-    def build_rule_context(
-        self,
-        event: AgentEvent,
-        raw_payload: dict[str, Any],
-        project_dir: str,
-        session_state: dict,
-    ) -> RuleContext:
-        tool_input = raw_payload.get("tool_input", {})
-        return RuleContext(
-            event=to_hook_event(raw_payload.get("event", event)),
-            tool_name=raw_payload.get("tool_name", ""),
-            tool_input=tool_input,
-            project_dir=project_dir,
-            config={},
-            session_state=session_state,
-            prompt=raw_payload.get("prompt"),
-            subagent_output=raw_payload.get("last_assistant_message")
-            or raw_payload.get("subagent_output"),
-            notification_type=raw_payload.get("notification_type"),
-            compact_source=raw_payload.get("compact_source"),
-            agent_transcript_path=raw_payload.get("agent_transcript_path"),
-            agent_type=raw_payload.get("agent_type"),
-            agent_id=raw_payload.get("agent_id"),
-            agent_platform="kimi",
-        )
 
     def install_hooks(
         self,

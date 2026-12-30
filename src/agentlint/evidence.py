@@ -112,6 +112,8 @@ def assess_test_run(context) -> TestAssessment | None:
     """Single verdict for reminders and receipts. Discovery alone is never proof."""
     from agentlint.models import HookEvent
 
+    if (context.rule_tool_name or context.tool_name) != "Bash":
+        return None
     command = context.command or ""
     settings = context.config.get("_evidence", {})
     commands = settings.get("test_commands", [])
@@ -184,6 +186,13 @@ def assess_test_run(context) -> TestAssessment | None:
         if limit:
             return TestAssessment(recognized, "unknown", "Runner excluded tests")
     if report:
+        if report.result == "passed" and response.get("text_only"):
+            return TestAssessment(
+                recognized,
+                "unknown",
+                "Runner text without a structured host result",
+                summary_only=True,
+            )
         return report
     if "--pass-with-no-tests" in operation.words and not (
         summary_source(command, operations) and passing_summary("playwright", response)

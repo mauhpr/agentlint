@@ -6,7 +6,7 @@ import ast
 from collections import defaultdict
 from collections.abc import Iterator
 
-from agentlint.core.analysis import binding_counts
+from agentlint.core.analysis import FileAnalysis, binding_counts
 
 
 def body_nodes(function: ast.AsyncFunctionDef) -> Iterator[ast.AST]:
@@ -124,12 +124,14 @@ def _awaited(tree: ast.Module, counts: dict) -> set[tuple[str, str, str]]:
     return evidence
 
 
-def protocol_matches(tree: ast.Module) -> dict[ast.AsyncFunctionDef, tuple[str, bool]]:
+def protocol_matches(
+    tree: ast.Module, analysis: FileAnalysis
+) -> dict[ast.AsyncFunctionDef, tuple[str, bool]]:
     """Keep structural matches advisory unless inheritance or a local call confirms one."""
     classes = [c for c in tree.body if isinstance(c, ast.ClassDef)]
     if len(classes) < 2:
         return {}
-    counts = binding_counts(tree)
+    counts = analysis.bindings(tree)
     protocols = _protocols(tree, classes, counts)
     if not protocols:
         return {}

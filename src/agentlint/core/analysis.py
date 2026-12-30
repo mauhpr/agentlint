@@ -1,4 +1,4 @@
-"""File-local Python parsing and source-free diagnostics for incomplete checks."""
+"""Per-change syntax, shared semantic facts and source-free analysis diagnostics."""
 
 from __future__ import annotations
 
@@ -6,6 +6,35 @@ import ast
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from enum import StrEnum
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from tree_sitter import Node
+
+    from agentlint.core.script import ScriptFacts
+
+
+class Certainty(StrEnum):
+    """Strength of a particular observation, independent of policy severity."""
+
+    CONFIRMED = "confirmed"
+    POSSIBLE = "possible"
+    UNKNOWN = "unknown"
+    VERIFIED = "verified"
+
+
+@dataclass(frozen=True)
+class VerifiedFact:
+    """A positive proof with a narrow claim. Silence alone never produces a fact."""
+
+    rule_id: str
+    file_path: str
+    snapshot: str
+    reason: str
+    line: int | None = None
+    certainty: Certainty = field(default=Certainty.VERIFIED, init=False)
 
 
 def binding_counts(tree: ast.AST) -> Counter[str]:
@@ -66,6 +95,7 @@ class AnalysisDiagnostic:
     reason: str
     line: int | None = None
     python_project: PythonProject | None = None
+    certainty: Certainty = field(default=Certainty.UNKNOWN, init=False)
 
     def describe(self) -> str:
         location = f"{self.file_path}:{self.line}" if self.line else self.file_path
@@ -78,10 +108,65 @@ class FileAnalysis:
 
     snapshot: str = "after"
     diagnostics: list[AnalysisDiagnostic] = field(default_factory=list)
+    verified: list[VerifiedFact] = field(default_factory=list)
     _trees: dict[str, ast.Module | tuple[str, int | None]] = field(default_factory=dict, repr=False)
+    _bindings: dict[ast.AST, Counter[str]] = field(default_factory=dict, repr=False)
+    _roots: dict[tuple[str, str], Node] = field(default_factory=dict, repr=False)
+    _scripts: dict[Node, ScriptFacts] = field(default_factory=dict, repr=False)
     # Count a rule only after its language, input and exemption checks.
     checked_rules: set[str] = field(default_factory=set, repr=False)
     skipped_rules: dict[str, str] = field(default_factory=dict, repr=False)
+
+    def bindings(self, tree: ast.AST) -> Counter[str]:
+        if tree not in self._bindings:
+            self._bindings[tree] = binding_counts(tree)
+        return self._bindings[tree]
+
+    def _cached_root(self, source: str, suffix: str) -> Node:
+        from agentlint.utils.syntax import parse
+
+        key = suffix, source
+        if key not in self._roots:
+            self._roots[key] = parse(source, suffix)
+        return self._roots[key]
+
+    def syntax_root(
+        self,
+        source: str,
+        rule_id: str,
+        file_path: str,
+        *,
+        language: str = "JS/TS",
+        snapshot: str | None = None,
+        fragment: bool = False,
+    ) -> Node | None:
+        """Cache the actual parse separately from any JSX fragment recovery."""
+        suffix = Path(file_path).suffix
+        root = self._cached_root(source, suffix)
+        if root.has_error and fragment and source.lstrip().startswith("<"):
+            root = self._cached_root("<>" + source + "</>", suffix)
+        if not root.has_error:
+            return root
+        while not (root.is_error or root.is_missing):
+            root = next(child for child in root.children if child.has_error)
+        diagnostic = AnalysisDiagnostic(
+            rule_id,
+            file_path,
+            snapshot or self.snapshot,
+            "skipped",
+            f"{language} syntax error",
+            root.start_point.row + 1,
+        )
+        if diagnostic not in self.diagnostics:
+            self.diagnostics.append(diagnostic)
+        return None
+
+    def script_facts(self, root: Node) -> ScriptFacts:
+        from agentlint.core.script import ScriptFacts
+
+        if root not in self._scripts:
+            self._scripts[root] = ScriptFacts(root)
+        return self._scripts[root]
 
     def parsed_tree(self, source: str) -> ast.Module | None:
         """Only expose a tree successfully inspected by a selected rule."""

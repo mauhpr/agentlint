@@ -44,6 +44,19 @@ All abstract members:
 
 ### How `agentlint check` uses an adapter
 
+Since 2.19, the CLI and the default `AgentAdapter.build_rule_context`
+share input and lifecycle normalization. Adapters can inherit this method.
+Direct 2.x clients can still inspect the native tool name. `Engine.evaluate`
+uses the canonical tool name and fields while preserving native input keys.
+An unknown tool stays unknown. Codex patches still go through the dedicated
+patch inspector. Inherit the default builder to get these protections for
+direct clients. A manually constructed `RuleContext` represents a single
+prepared operation and bypasses this preprocessing.
+
+Use a structured tool response for a test exit status. A shell can print JSON
+that looks like a host response. Text can help identify a failed run or close
+a passive activity observation, but cannot prove that a test passed.
+
 Hook-based agents run `agentlint check --adapter <name> --event <NativeEvent>`
 and send JSON on stdin. The `check` command:
 
@@ -90,7 +103,6 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Any
 
 import click
 
@@ -102,7 +114,7 @@ from agentlint.adapters._utils import (
 )
 from agentlint.adapters.base import AgentAdapter
 from agentlint.formats.plain_json import PlainJsonFormatter
-from agentlint.models import AgentEvent, NormalizedTool, RuleContext, to_hook_event
+from agentlint.models import AgentEvent, NormalizedTool
 
 _ACME_EVENT_MAP: dict[str, AgentEvent] = {
     "beforeTool": AgentEvent.PRE_TOOL_USE,
@@ -178,24 +190,6 @@ class AcmeAdapter(AgentAdapter):
 
     def normalize_tool_name(self, native_tool: str) -> str:
         return _ACME_TOOL_MAP.get(native_tool, NormalizedTool.UNKNOWN).value
-
-    def build_rule_context(
-        self,
-        event: AgentEvent,
-        raw_payload: dict[str, Any],
-        project_dir: str,
-        session_state: dict,
-    ) -> RuleContext:
-        return RuleContext(
-            event=to_hook_event(event),
-            tool_name=raw_payload.get("tool_name", ""),
-            tool_input=raw_payload.get("tool_input", {}),
-            project_dir=project_dir,
-            config={},
-            session_state=session_state,
-            prompt=raw_payload.get("prompt"),
-            agent_platform="acme",
-        )
 
     def install_hooks(
         self,

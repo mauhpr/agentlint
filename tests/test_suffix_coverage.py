@@ -23,6 +23,11 @@ def test_suffix_counts_match_the_actual_checks_without_affecting_results(tmp_pat
     options = ["--staged", "--require-complete"]
     data = repo.scan(tmp_path, *options, "--rule-coverage")
     summary = data.pop("rule_coverage")
+    facts = data.pop("verified_facts")
+    assert [fact["file_path"] for fact in facts] == [
+        str(tmp_path / "index.mjs"),
+        str(tmp_path / "old.mjs"),
+    ]
     assert data == repo.scan(tmp_path, *options)
     assert data["files_evaluated"] == sum(row["files_evaluated"] for row in summary.values()) == 6
     assert data["files_binary"] == data["files_deleted"] == 1

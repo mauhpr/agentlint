@@ -31,6 +31,27 @@ Intentional exclusions, binary files and deletions do not require analysis.
 Warnings remain advisory under standard severity. If you choose `severity: strict`,
 warning findings become errors in CI too; see [severity modes](configuration.md#severity).
 
+## What a result establishes
+
+Run `agentlint ci --staged --rule-coverage --format json` to inspect the
+evidence behind a result. Each finding carries a `certainty` value. Its
+`severity` controls the policy response and its `status` describes change
+history. Changing severity leaves the evidence unchanged.
+
+| Certainty | Meaning | Example |
+| --- | --- | --- |
+| `confirmed` | A measured condition or identified operation meets the rule. | An indexed change adds more than the configured number of lines. |
+| `possible` | A pattern warrants review. The broader behavior is uncertain. | A callback might hide every row. |
+| `unknown` | Required information is missing or cannot be interpreted. | A parser rejected the file, or a shell destination is unresolved. |
+| `verified` | The stated, limited condition has positive evidence. | An indexed file stays within both change limits. |
+
+Inspect `analysis_diagnostics` for incomplete checks. With `--rule-coverage`,
+`verified_facts` names each supported positive observation and its scope.
+A verified list guard describes the source code. Only a test receipt can
+demonstrate that a test ran. The absence of a finding supplies neither proof.
+An unknown operation can still be denied. Use `--require-complete` to fail
+a scan on incomplete analysis.
+
 ## What CI covers
 
 For Lefthook, use `run: agentlint ci --staged` in a pre-commit command.

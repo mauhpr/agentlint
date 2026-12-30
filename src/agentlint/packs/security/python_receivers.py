@@ -125,6 +125,19 @@ class PythonReceivers:
             and _precedes(binding, call)
         )
 
+    def standard_open(self, call: ast.Call) -> bool:
+        """Only an unshadowed builtin or a proven import has the file/mode signature."""
+        if self.name_of(call.func) in {"builtins.open", "io.open"}:
+            return self.imported(call, {"builtins.open", "io.open"})
+        return (
+            isinstance(call.func, ast.Name)
+            and call.func.id == "open"
+            and not self.imports["open"]
+            and not self.rebound["open"]
+            and not self._dynamic
+            and "builtins.open" not in self._changed_attrs
+        )
+
     def _stable(self, value: ast.expr) -> bool:
         return (
             isinstance(value, ast.Name)

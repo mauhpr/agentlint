@@ -9,10 +9,10 @@ from fnmatch import fnmatch
 from pathlib import PurePosixPath
 
 from agentlint.config import get_rule_setting
+from agentlint.core.analysis import Certainty
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.security.python_receivers import ZIP_CLASSES, PythonReceivers
 from agentlint.utils.shell import (
-    VARIABLE_REF,
     Operation,
     UnsupportedSubstitution,
     parse_operations,
@@ -94,6 +94,10 @@ class _PythonFinding:
     line: int | None = None
     column: int | None = None
     zip_api: bool = False
+
+    @property
+    def certainty(self) -> Certainty:
+        return Certainty.CONFIRMED if self.kind == "write" else Certainty.UNKNOWN
 
 
 def _python_finding(command: str) -> _PythonFinding | None:
@@ -383,6 +387,8 @@ def _python_source_finding(source: str, *, fallback: bool = True) -> _PythonFind
         # Builtins/io open take (file, mode). Only a proven pathlib receiver
         # establishes (mode) here. Other APIs may use the second slot to write.
         mode_index = 1 if name in {"open", "builtins.open", "io.open"} else 0
+        if mode_index == 1 and not receivers.standard_open(node):
+            return finding(node)
         if mode_index == 0 and (
             not isinstance(node.func, ast.Attribute)
             or not receivers.path(node.func.value)
@@ -492,6 +498,12 @@ def _extract_target_paths(command: str) -> list[str]:
     return paths
 
 
+def _unresolved(path: str | None) -> bool:
+    # The shell tokenizer discards quoting. Never infer a path exemption
+    # from the unevaluated text of a variable or a positional parameter.
+    return not path or "$" in path or "`" in path
+
+
 def _path_allowed(
     path: str,
     allow_paths: list[str],
@@ -505,9 +517,11 @@ def _path_allowed(
     """
     from agentlint.utils.paths import is_safe_path
 
-    if not VARIABLE_REF.search(path) and is_safe_path(path, extra_prefixes=safe_path_prefixes):
-        return True
-    return any(fnmatch(path, pattern) for pattern in allow_paths)
+    if _unresolved(path) or ".." in path.split("/"):
+        return False
+    return is_safe_path(path, extra_prefixes=safe_path_prefixes) or any(
+        fnmatch(path, pattern) for pattern in allow_paths
+    )
 
 
 def _command_allowed(command: str, allow_patterns: list[str]) -> bool:
@@ -637,13 +651,14 @@ class NoBashFileWrite(Rule):
     def _destination(
         self, label: str, path: str | None, sources: tuple[str, ...] = ()
     ) -> Violation:
-        unresolved = path is None or VARIABLE_REF.search(path) is not None
+        unresolved = _unresolved(path)
         return Violation(
             rule_id=self.id,
             message=f"Bash file write detected via {label}"
             + (" (unresolved destination)" if unresolved else ""),
             severity=self.severity,
             file_path=None if unresolved else path,
+            certainty=Certainty.UNKNOWN if unresolved else Certainty.CONFIRMED,
             operation=label,
             suggestion=_write_guidance(path or "", sources),
         )
@@ -700,6 +715,7 @@ class NoBashFileWrite(Rule):
                         message=f"Cannot verify Git lookup stays inside the selected checkout at line {line}, column {column}",
                         line=line,
                         operation="Git checkout boundary",
+                        certainty=Certainty.UNKNOWN,
                         suggestion="Use an existing directory inside this checkout and run the lookup separately.",
                     )
                 ]
@@ -713,6 +729,7 @@ class NoBashFileWrite(Rule):
                     ),
                     line=line,
                     operation="shell command substitution",
+                    certainty=Certainty.UNKNOWN,
                     suggestion="Run the lookup separately and compare literal values.",
                 )
             ]
@@ -741,11 +758,15 @@ class NoBashFileWrite(Rule):
                         rule_id=self.id,
                         severity=self.severity,
                         message="Cannot classify cloud storage copy file effects safely",
+                        operation="gcloud storage cp",
+                        certainty=Certainty.UNKNOWN,
                         suggestion="Use an exact source and destination with supported literal flags.",
                     )
                 ]
             if endpoints:
                 destination = endpoints[-1]
+                if _unresolved(destination):
+                    return [self._destination("gcloud storage cp", destination)]
                 if not destination.startswith("gs://") and not _path_allowed(
                     destination, allow_paths, safe_path_prefixes
                 ):
@@ -755,6 +776,7 @@ class NoBashFileWrite(Rule):
                             severity=self.severity,
                             file_path=destination,
                             message="Cloud storage copy writes a local file",
+                            certainty=Certainty.CONFIRMED,
                             operation="gcloud storage cp local destination",
                             suggestion="Use a scoped scratch destination or the normal file-edit workflow.",
                         )
@@ -839,6 +861,7 @@ class NoBashFileWrite(Rule):
                         file_path=file_path,
                         line=finding.line if finding else None,
                         operation=finding.expression if finding else label,
+                        certainty=finding.certainty if finding else Certainty.POSSIBLE,
                         suggestion=self._python_guidance(finding)
                         if finding
                         else (
@@ -858,6 +881,7 @@ class NoBashFileWrite(Rule):
             Violation(
                 rule_id=self.id,
                 message=f"Cannot classify {operation} safely",
+                certainty=Certainty.UNKNOWN,
                 operation=operation,
                 severity=self.severity,
                 suggestion=(
@@ -885,6 +909,7 @@ class NoBashFileWrite(Rule):
             Violation(
                 rule_id=self.id,
                 message=self._python_message(finding) + " (Python stdin heredoc)",
+                certainty=finding.certainty if finding else Certainty.UNKNOWN,
                 severity=self.severity,
                 line=finding.line if finding else None,
                 operation=finding.expression if finding else "oversized Python stdin heredoc",
