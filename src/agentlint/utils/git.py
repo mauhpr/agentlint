@@ -5,9 +5,38 @@ from __future__ import annotations
 import logging
 import subprocess
 import time
+from difflib import SequenceMatcher
 from pathlib import Path
 
 logger = logging.getLogger("agentlint")
+
+
+def snapshot_counts(before: str | None, after: str) -> tuple[int, int]:
+    """Count replacement lines in both directions between two snapshots."""
+    old, new = (before or "").splitlines(), after.splitlines()
+    # Strip shared edges first, including long runs of identical lines that
+    # the matcher would otherwise classify as uninformative.
+    left = 0
+    while left < min(len(old), len(new)) and old[left] == new[left]:
+        left += 1
+    while min(len(old), len(new)) > left and old[-1] == new[-1]:
+        old.pop()
+        new.pop()
+    shared = left
+    if shared < min(len(old), len(new)):
+        a, b = old[left:], new[left:]
+        matcher = SequenceMatcher(None, a, b)
+        matched = sum(block.size for block in matcher.get_matching_blocks())
+        if matcher.bpopular:
+            # A run of repeated lines between two changes can have no anchor.
+            # Either aligned subsequence is a lower bound on shared lines.
+            matched = max(
+                matched,
+                sum(x == y for x, y in zip(a, b, strict=False)),
+                sum(x == y for x, y in zip(reversed(a), reversed(b), strict=False)),
+            )
+        shared += matched
+    return len(new) - shared, len(old) - shared
 
 
 def ignored_output(project_dir: str, path: str | Path, directories: set[str]) -> bool:

@@ -1,6 +1,6 @@
 [project]
 name = "agentlint"
-version = "2.18.4"
+version = "2.18.5"
 description = "Real-time quality guardrails for AI coding agents"
 readme = "README.md"
 license = "MIT"

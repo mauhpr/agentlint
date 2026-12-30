@@ -59,7 +59,7 @@ def _check_input(context: RuleContext, name: str, file_path: str | None, keys: s
     }
     if scan:
         scan.external_checks.append(report)
-        checkout_path = keys & {"file.path", "file.relative"}
+        checkout_path = sorted(keys & {"file.path", "file.relative"})
         if not use_snapshot or checkout_path:
             matches = scan.checkout_matches(
                 file_path if checkout_path else None, context.ci_snapshot_bytes
@@ -69,12 +69,21 @@ def _check_input(context: RuleContext, name: str, file_path: str | None, keys: s
             if matches is not True:
                 report["input_status"] = "mismatch" if matches is False else "unknown"
                 detail = "differs from" if matches is False else "could not be compared with"
-                remedy = (
-                    "Use {file.snapshot} for the scanned file or run in a matching checkout."
-                    if checkout_path
-                    else "Run the project check in a matching checkout."
+                report["checkout_placeholders"] = checkout_path
+                report["unstaged_count"] = scan.unstaged_count
+                if checkout_path:
+                    inputs = ", ".join("{" + key + "}" for key in checkout_path)
+                    remedy = f"{name} requires a matching checkout for {inputs}. "
+                    remedy += (
+                        "Keep {file.snapshot} and remove checkout paths if they are unnecessary."
+                        if use_snapshot
+                        else "Use {file.snapshot} for a snapshot-only check."
+                    )
+                else:
+                    remedy = f"Run the project check {name} in a matching checkout."
+                report["diagnostic"] = (
+                    f"Checkout {detail} the {scan.snapshot} snapshot. {remedy} {scan.inspection_hint}"
                 )
-                report["diagnostic"] = f"Checkout {detail} the {scan.snapshot} snapshot. {remedy}"
     return report
 
 

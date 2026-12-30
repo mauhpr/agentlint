@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterator
 
 from tree_sitter import Node
 
@@ -16,6 +17,8 @@ FUNCTIONS = {
     "generator_function",
     "generator_function_declaration",
 }
+
+REORDER = {b"reverse", b"toReversed", b"sort", b"toSorted"}
 
 
 def reference(node: Node) -> bytes | None:
@@ -103,14 +106,14 @@ class Lists:
 
     def __init__(self, root: Node):
         self.calls: list[tuple[Node, Node]] = []
-        self.constants: dict[tuple[Node, bytes], str | None] = {}
+        self.constants: dict[tuple[Node, bytes], Node | None] = {}
         self.tuples: dict[tuple[Node, bytes], set[bytes]] = {}
         self.changed: dict[tuple[Node | None, bytes], list[int]] = defaultdict(list)
         self.identifiers: dict[bytes, list[Node]] = defaultdict(list)
         pending = [(root, root)]
         while pending:
             node, scope = pending.pop()
-            if node.type == "identifier":
+            if node.type in {"identifier", "shorthand_property_identifier"}:
                 self.identifiers[node.text].append(node)
             elif node.type in FUNCTIONS:
                 scope = node
@@ -135,9 +138,7 @@ class Lists:
                 value = node.child_by_field_name("value")
                 constant = kind and kind.text == b"const" and pattern.type == "identifier"
                 for name, _ in _bindings(pattern):
-                    self.constants[scope, name] = (
-                        _literal(expression(value)) if constant and value else None
-                    )
+                    self.constants[scope, name] = expression(value) if constant and value else None
             elif node.type == "call_expression":
                 callee = node.child_by_field_name("function")
                 if callee and callee.type == "member_expression":
@@ -156,16 +157,76 @@ class Lists:
             pending.extend((c, scope) for c in reversed(node.named_children))
 
     def _invalidate(self, node: Node):
+        offset = node.start_byte
         while node.type in {"member_expression", "subscript_expression"}:
             node = node.child_by_field_name("object")
-        if node.type == "identifier":
-            self.changed[self.scope(node, node.text), node.text].append(node.start_byte)
+        while node.type == "identifier":
+            self.changed[self.scope(node, node.text), node.text].append(offset)
+            # Mutating a direct alias can also empty the original array. Each
+            # initializer must precede the use, so a cycle cannot loop here.
+            value = self.initializer(node)
+            if not value:
+                break
+            node = value
 
     def scope(self, node: Node, name: bytes) -> Node | None:
         scope = node.parent
         while scope and (scope, name) not in self.tuples and (scope, name) not in self.constants:
             scope = scope.parent
         return scope
+
+    def initializer(self, node: Node) -> Node | None:
+        """Only direct const bindings evaluated before this use."""
+        value = self.constants.get((self.scope(node, node.text), node.text))
+        return value if value and value.end_byte <= node.start_byte else None
+
+    def _positive_limit(self, node: Node) -> bool:
+        node = expression(node)
+        if node.type == "identifier":
+            node = self.initializer(node) or node
+        limits = (
+            [expression(node.child_by_field_name(k)) for k in ("consequence", "alternative")]
+            if node.type == "ternary_expression"
+            else [node]
+        )
+        return all(n.type == "number" and n.text.isdigit() and n.text.strip(b"0") for n in limits)
+
+    def _retains_row(self, method: bytes, args: list[Node]) -> bool:
+        if method in REORDER:
+            return not args
+        if method != b"slice":
+            return False
+        if not args:
+            return True
+        return args[0].text == b"0" and (
+            len(args) == 1 or len(args) == 2 and self._positive_limit(args[1])
+        )
+
+    def sources(self, target: Node) -> Iterator[Node]:
+        """Yield every possible origin through nonempty-preserving operations."""
+        pending = [target]
+        while pending:
+            current = expression(pending.pop())
+            if current.type == "ternary_expression":
+                pending.extend(
+                    current.child_by_field_name(k) for k in ("consequence", "alternative")
+                )
+                continue
+            if current.type == "array" and current.named_child_count == 1:
+                spread = current.named_child(0)
+                if spread.type == "spread_element":
+                    pending.append(spread.named_child(0))
+                    continue
+            if current.type == "call_expression":
+                method = current.child_by_field_name("function")
+                arguments = current.child_by_field_name("arguments")
+                if method.type == "member_expression" and arguments.type == "arguments":
+                    name = method.child_by_field_name("property").text
+                    args = [c for c in arguments.named_children if c.type != "comment"]
+                    if self._retains_row(name, args):
+                        pending.append(method.child_by_field_name("object"))
+                        continue
+            yield current
 
     def nonempty(self, node: Node) -> bool:
         node = expression(node)
@@ -192,4 +253,5 @@ class Lists:
             return False
         if key in self.tuples:
             return expected == "array" and field in self.tuples[key]
-        return not field and self.constants.get(key) == expected
+        value = self.constants.get(key)
+        return not field and value is not None and _literal(value) == expected

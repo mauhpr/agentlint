@@ -80,16 +80,30 @@ def _programs(command):
     # exception for a different argument, a runtime expansion or a second key.
     if doc := stdin_heredoc(command):
         if doc.quoted and doc.is_python:
-            yield doc.source, command.index("\n") + 1, False
+            yield doc.source, command.index("\n") + 1, False, False
         return
-    for op in split_operations(command) or ():
+    operations = split_operations(command) or ()
+    for op in operations:
         source = python_inline(op)
-        if not source or "hide_password" not in source:
+        # Displayed source is data. Require one verbatim, single-purpose printf
+        # operand, never a redirect, pipeline, interpolation or format program.
+        displayed = (
+            len(operations) == 1
+            and op.source == command.strip()
+            and not op.redirects
+            and len(op.words) == 3
+            and op.words[0] == "printf"
+            and op.words[1] in {"%s", r"%s\n"}
+            and op.source.endswith(shlex.quote(op.words[2]))
+        )
+        if displayed:
+            source = op.words[2]
+        if not source:
             continue
         if op.source.count(source) == 1:
-            yield source, op.offset + op.source.index(source), False
+            yield source, op.offset + op.source.index(source), False, displayed
         elif op.source.count(quoted := shlex.quote(source)) == 1 and quoted.startswith("'"):
-            yield source, op.offset + op.source.index(quoted) + 1, True
+            yield source, op.offset + op.source.index(quoted) + 1, True, displayed
 
 
 def _sink(func):
@@ -144,18 +158,39 @@ def _unredacted(expr, names):
 class _Outputs(ast.NodeVisitor):
     """Track direct local bindings in source order, never across functions."""
 
-    def __init__(self):
+    def __init__(self, shell):
+        self.shell = shell
         self.names = set()
         self.sinks = []
+        self.parameters = set()
+        self.references = []
 
     def visit_FunctionDef(self, node):
-        outer, self.names = self.names, set()
+        outer, parameters = self.names, self.parameters
+        self.names, self.parameters = set(), set()
+        if not isinstance(node, ast.ClassDef):
+            args = node.args
+            self.parameters = {arg.arg for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
         self.generic_visit(node)
-        self.names = outer
+        self.names, self.parameters = outer, parameters
 
     visit_AsyncFunctionDef = visit_FunctionDef
     visit_ClassDef = visit_FunctionDef
     visit_Lambda = visit_FunctionDef
+
+    def visit_Name(self, node):
+        if isinstance(node.ctx, ast.Store | ast.Del):
+            self.parameters.discard(node.id)
+
+    def visit_keyword(self, node):
+        if (node.arg and isinstance(node.value, ast.Name) and node.value.id in self.parameters) or (
+            self.shell
+            and node.arg == "hide_password"
+            and isinstance(node.value, ast.Constant)
+            and type(node.value.value) is bool
+        ):
+            self.references.append((node, node.arg))
+        self.generic_visit(node)
 
     def visit_Assign(self, node):
         self.generic_visit(node)
@@ -163,6 +198,12 @@ class _Outputs(ast.NodeVisitor):
         targets = node.targets if isinstance(node, ast.Assign) else [node.target]
         for target in targets:
             if isinstance(target, ast.Name):
+                if isinstance(node.value, ast.Compare) and all(
+                    isinstance(op, ast.In | ast.NotIn | ast.Is | ast.IsNot) for op in node.value.ops
+                ):
+                    # Membership and identity tests produce booleans, even when
+                    # the left operand is a long string. Token scans still run.
+                    self.references.append((target, target.id))
                 if exposed:
                     self.names.add(target.id)
                 else:
@@ -179,29 +220,34 @@ class _Outputs(ast.NodeVisitor):
         self.generic_visit(node)
 
 
-def url_diagnostics(content, *, shell):
-    """Return exact Boolean keyword offsets and located output calls."""
+def python_credentials(content, *, shell, analysis, file_path):
+    """Locate nonliteral assignments and unredacted output without exempting a program."""
     flags = set()
     logged = []
-    if "hide_password" not in content:
-        return flags, logged
-    programs = _programs(content) if shell else [(content, 0, False)]
-    for source, start, escaped in programs:
+    programs = _programs(content) if shell else [(content, 0, False, False)]
+    for source, start, escaped, displayed in programs:
         if shell and len(source) > 65536:
             continue
         try:
-            tree = ast.parse(source)
-            outputs = _Outputs()
+            tree = (
+                ast.parse(source)
+                if shell
+                else analysis.python_tree(source, "no-secrets", file_path, status="partial")
+            )
+            if tree is None:
+                continue
+            outputs = _Outputs(shell)
             outputs.visit(tree)
         except (SyntaxError, ValueError, RecursionError):
             continue
-        positions, calls = _collect(source, start, escaped, tree, outputs, shell)
-        flags.update(offset for offset in positions if content.startswith("hide_password", offset))
-        logged.extend(calls)
+        positions, calls = _collect(source, start, escaped, outputs)
+        flags.update(offset for offset, key in positions if content.startswith(key, offset))
+        if not displayed:
+            logged.extend(calls)
     return flags, logged
 
 
-def _collect(source, start, escaped, tree, outputs, shell):
+def _collect(source, start, escaped, outputs):
     flags = set()
     logged = []
     lines = source.split("\n")
@@ -216,15 +262,7 @@ def _collect(source, start, escaped, tree, outputs, shell):
         offset = offsets[node.lineno - 1] + col
         return start + offset + (4 * source.count("'", 0, offset) if escaped else 0)
 
-    if shell:
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.keyword)
-                and node.arg == "hide_password"
-                and isinstance(node.value, ast.Constant)
-                and type(node.value.value) is bool
-            ):
-                flags.add(position(node))
+    flags.update((position(node), key) for node, key in outputs.references)
     for call in outputs.sinks:
         logged.append((position(call), ast.dump(call)))
     return flags, logged

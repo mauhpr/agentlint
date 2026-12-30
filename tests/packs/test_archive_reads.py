@@ -46,6 +46,7 @@ def test_read_only_archive_inspection_on_both_adapters(tmp_path, adapter, source
     [
         'from gzip import open as load; load(filename="input", mode="rt").read()',
         'import gzip as g; g.open("input").read()',
+        'import gzip; config.ready = True; gzip.open("input").read()',
         'from tarfile import open as archive; archive(name="input").getnames()',
         'import tarfile as t; t.open("input", mode="r:*").getnames()',
         'import tarfile as t; t.open("input", "r|xz").getmembers()',
@@ -111,3 +112,121 @@ def test_unresolved_bindings_dynamic_arguments_and_writes_stay_blocked(source):
 def test_archive_read_does_not_authorize_an_output_redirect_or_later_command():
     for suffix in (" > output", "; " + command('open("data", "a")')):
         assert violations(command(READS[2]) + suffix)
+
+
+ZIP = 'import zipfile\nwith zipfile.ZipFile("private.zip") as data:\n    '
+STREAM = ZIP + 'with data.open("private.txt") as stream:\n        print(stream.read(4))'
+CREATE = 'import zipfile\nwith zipfile.ZipFile("private.zip", "w") as z:\n    z.writestr("a", b"b")'
+
+
+@pytest.mark.parametrize("adapter", ["codex", "claude"])
+@pytest.mark.parametrize("source", [STREAM, CREATE])
+def test_zip_stream_and_creation_on_both_adapters(tmp_path, adapter, source):
+    (tmp_path / "agentlint.yml").write_text("packs: [security]\n")
+    stdin = "python3 -I -B - <<'PY'\n" + source + "\nPY"
+    result = hook(tmp_path, "Bash", {"command": stdin}, adapter=adapter)
+    assert result.exit_code == 0
+    decision = json.loads(result.output or "{}").get("hookSpecificOutput", {})
+    assert (decision.get("permissionDecision") == "deny") == (source == CREATE)
+    if source == CREATE:
+        assert "Confirmed Python file write" in result.output
+        assert "ZipFile" in result.output
+    assert "private." not in result.output
+    assert not list(tmp_path.glob("private*"))
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        ZIP + 'print(data.namelist(), data.read("item"))',
+        STREAM,
+        ZIP + 'print(data.open("item", "r").read())',
+        ZIP + "for name in data.namelist():\n        print(data.open(name).read(4))",
+        'import zipfile as z; f = z.ZipFile("x", "r"); print(f.open("item", "r").read())',
+        'from zipfile import ZipFile as Z; f=Z(file=path, mode="r"); g=f; g.open(name=member)',
+        'from zipfile import ZipFile; print(ZipFile(path).open(key, mode="r").read())',
+        'from zipfile import ZipFile\nwith ZipFile("x", mode="r") as z:\n    z.open("y", mode="r")',
+        "import zipfile\nwith zipfile.ZipFile(path) as z, z.open(member) as f:\n    print(f.read(4))",
+        'import zipfile\nwith zipfile.ZipFile("x"):\n    pass',
+    ],
+)
+def test_zip_stream_read_modes_and_members(source):
+    assert not violations(command(source))
+    assert not violations("python3 -I - <<'PY'\n" + source + "\nPY")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        CREATE,
+        'import zipfile as z; z.ZipFile("private", mode="a")',
+        'from zipfile import ZipFile as Z; Z(file="private", mode="x")',
+        'from zipfile import PyZipFile as Archive; Archive("private", "w")',
+        'import zipfile; zipfile.PyZipFile("private").writepy("private")',
+        'import zipfile; zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED)',
+        'import zipfile; zipfile.ZipFile("private","a").open("item")',
+        ZIP + 'data.open("private", "w")',
+        ZIP + 'data.open("r", mode="w")',
+        ZIP + 'data.writestr("private", b"x")',
+        ZIP + 'data.write("private")',
+        ZIP + 'data.extract("private")',
+        ZIP + 'data.extractall("private")',
+    ],
+)
+def test_known_zip_mutation_identifies_api_and_redacts_values(source):
+    [issue] = violations(command(source))
+    assert "Confirmed Python file write" in issue.message
+    assert "ZIP" in issue.suggestion
+    assert "private" not in repr(issue)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'import zipfile; zipfile.ZipFile("private", selected)',
+        'import zipfile; zipfile.ZipFile("private", mode="rb")',
+        'import zipfile; zipfile.ZipFile("private", "r", mode="w")',
+        'import zipfile; zipfile.ZipFile("private", **options)',
+        "import zipfile; zipfile.ZipFile(*args)",
+        'import zipfile; make = zipfile.ZipFile; make("private", "w")',
+        'from zipfile import ZipFile as Z; from other import C as Z; Z("private","w")',
+        'from .zipfile import ZipFile; ZipFile("private", "r")',
+        'import zipfile as z; z.ZipFile = other; z.ZipFile("private")',
+        'import zipfile; from other import *; zipfile.ZipFile("private")',
+        'import zipfile; zipfile=custom; zipfile.ZipFile("private")',
+        'from zipfile import ZipFile; ZipFile = fake; ZipFile("private")',
+        'obj.open("r", "w")',
+        'import zipfile; unknown.extractall("private")',
+        'import zipfile; f=zipfile.ZipFile("x"); f=other; f.open("r","w")',
+        ZIP + 'data.open("r", "w", mode="r")',
+        ZIP + 'data.open("r", **options)',
+        ZIP + 'data.open("r", selected)',
+        ZIP + 'data.open("r", "rb")',
+        ZIP + 'data.open(name="x", file="other")',
+        ZIP + 'data.open("a", open("private", "w"))',
+        ZIP + 'data=other\n    data.open("r","w")',
+        ZIP + 'save=data.writestr\n    save("private", b"")',
+        ZIP + 'def f(data):\n        data.open("r","w")',
+        ZIP + 'pass\ndata.open("r","w")',
+    ],
+)
+def test_uncertain_zip_use_does_not_gain_a_read_exemption(source):
+    [issue] = violations(command(source))
+    assert "Cannot classify" in issue.message
+    assert "private" not in repr(issue)
+
+
+def test_archive_mode_guidance_and_unrelated_writes():
+    [issue] = violations(command(ZIP + 'data.open("item", mode=unknown)'))
+    assert "'r'" in issue.suggestion and "'rb'" not in issue.suggestion
+    assert violations(command(STREAM) + " > maintained.txt")
+    assert violations(command(STREAM + '\nopen("private.txt", "w")'))
+    assert violations("python3 -X dev -c " + shlex.quote(CREATE))
+    assert violations(command(ZIP + 'data.open(lookup.write_text("out"))'))
+    assert violations(command('open("file", "w", mode="r")'))
+
+
+def test_zip_member_reference_is_unresolved_and_gets_zip_guidance():
+    [issue] = violations(command(ZIP + 'lookup=data.open\n    lookup("item", "w")'))
+    assert "Cannot classify" in issue.message
+    assert "ZIP" in issue.suggestion and "'rb'" not in issue.suggestion

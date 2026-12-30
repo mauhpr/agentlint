@@ -6,7 +6,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from agentlint.core.analysis import FileAnalysis
 
@@ -302,8 +302,15 @@ class FileMove:
     destination: str
     before: str | None
     after: str
-    added: int
-    removed: int
+    added: int | None
+    removed: int | None
+    # A changed destination can also contain edits outside this patch.
+    snapshot_counts: tuple[int, int] | None = None
+
+
+# None on RuleContext means the rule can derive the change from two snapshots.
+# "unknown" explicitly forbids treating a missing pre-event as an empty file.
+EditCounts = tuple[int, int] | Literal["unknown"]
 
 
 @dataclass
@@ -348,6 +355,8 @@ class RuleContext:
     deferred_edit: bool = False
     scoped_run: ScopedRun | None = None
     file_move: FileMove | None = field(default=None, repr=False)
+    tool_use_id: str | None = field(default=None, repr=False)
+    edit_counts: EditCounts | None = None
 
     @property
     def file_path(self) -> str | None:

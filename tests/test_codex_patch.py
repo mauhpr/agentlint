@@ -202,7 +202,8 @@ def test_native_session_connects_pre_post_and_stop(tmp_path, monkeypatch):
         main, ["check", "--adapter", "codex", "--event", "PreToolUse"], input=json.dumps(payload)
     )
     assert result.exit_code == 0, result.output
-    assert load_session(key)["file_cache"][str(path)] == "old\n"
+    (snapshots,) = load_session(key)["file_cache"].values()
+    assert snapshots[str(path)]["before"] == "old\n"
     assert "AGENTLINT_SESSION_ID" not in os.environ
     path.write_text("new\n")
     # Hook processes can have different parents; payload identity wins.

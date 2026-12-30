@@ -264,7 +264,10 @@ VARIABLE_REF = re.compile(r"\$(?:[a-zA-Z_]\w*|\{[a-zA-Z_]\w*\})")
 # expansion, redirects, pipelines or additional commands inside the word.
 _TEST_LOOKUP = re.compile(
     r'"\$\([ \t]*(?:'
-    r"git[ \t]+(?:rev-parse[ \t]+HEAD|status[ \t]+--porcelain)"
+    r"pwd|git[ \t]+(?:rev-parse[ \t]+HEAD|"
+    r"(?:--no-optional-locks[ \t]+)?"
+    r"""(?:-C[ \t]+(?P<directory>[\w./@:+-]+|'[\w ./@:+-]+'|"[\w ./@:+-]+")[ \t]+)?"""
+    r"(?P<status>status)[ \t]+--porcelain)"
     r"|readlink[ \t]+(?:--[ \t]+)?[\w./][\w./@:+-]*"
     r')[ \t]*\)"(?=$|[ \t\n;&|<>)])'
 )
@@ -276,6 +279,25 @@ class UnsupportedSubstitution:
 
     offset: int
     in_shell_test: bool
+    checkout_unknown: bool = False
+
+
+def _local_git_directory(value: str, project_dir: str | None, cwd: str | None) -> bool:
+    """Require a fixed status directory inside the selected tree, never a nested one."""
+    if not project_dir:
+        return False
+    try:
+        root = Path(project_dir).resolve(strict=True)
+        directory = (root / (cwd or ".") / value.strip("'\"")).resolve(strict=True)
+        if not directory.is_dir() or not directory.is_relative_to(root):
+            return False
+        while directory != root:
+            if directory.name == ".git" or (directory / ".git").exists():
+                return False
+            directory = directory.parent
+        return True
+    except (OSError, RuntimeError):
+        return False
 
 
 @dataclass(frozen=True)
@@ -620,7 +642,11 @@ def split_operations(command: str, *, for_writes: bool = False) -> list[Operatio
 
 
 def parse_operations(
-    command: str, *, for_writes: bool = False
+    command: str,
+    *,
+    for_writes: bool = False,
+    project_dir: str | None = None,
+    working_directory: str | None = None,
 ) -> list[Operation] | UnsupportedSubstitution | None:
     """Like split_operations, retaining the location of an unsupported substitution."""
     tokens = _tokenize(command, for_writes=for_writes)
@@ -670,6 +696,14 @@ def parse_operations(
             in_test = bool(words) and words[0] in {"test", "["}
             if is_op or expect_target or not in_test:
                 return UnsupportedSubstitution(start if is_op else start + 1, in_test)
+            lookup = _TEST_LOOKUP.match(command, start)
+            if lookup and lookup["status"]:
+                directory = lookup["directory"]
+                if any(op.binary not in {"test", "["} for op in operations) or (
+                    (directory or working_directory)
+                    and not _local_git_directory(directory or ".", project_dir, working_directory)
+                ):
+                    return UnsupportedSubstitution(start + 1, True, checkout_unknown=True)
         if expect_target is not None:
             if is_op:
                 return None

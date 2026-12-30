@@ -9,6 +9,7 @@ from tree_sitter import Node
 from agentlint.core.analysis import AnalysisDiagnostic
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.frontend.markup import jsx_attributes, statically_hidden
+from agentlint.packs.react.list_props import local_arguments
 from agentlint.packs.react.list_sources import FUNCTIONS, Lists, reference
 from agentlint.utils.syntax import expression, jsx_root, operator, required_tests
 
@@ -46,24 +47,79 @@ def _nonempty_branch(node: Node, selected: bool, length: bytes) -> bool:
     )
 
 
-def _visible_value(node: Node) -> bool:
+def _first_code(node: Node) -> Node | None:
+    return next((c for c in node.named_children if c.type != "comment"), None)
+
+
+def _visible_tag(tag: Node, length: bytes | None) -> bool:
+    if statically_hidden(jsx_attributes(tag)):
+        return False
+    for attr in tag.named_children:
+        if attr.type != "jsx_attribute" or attr.named_child_count != 2:
+            continue
+        name = attr.named_child(0).text
+        value = attr.named_child(1)
+        if name not in {b"style", b"hidden"} or value.type != "jsx_expression":
+            continue
+        if not (child := _first_code(value)):
+            continue
+        test = expression(child)
+        if name == b"style":
+            if test.type == "object" and any(
+                c.type == "pair"
+                and c.child_by_field_name("key").text.strip(b"'\"") == b"display"
+                and c.child_by_field_name("value").text in {b'"none"', b"'none'"}
+                for c in test.named_children
+            ):
+                return False
+        elif test.type not in {"false", "null", "undefined"} and (
+            length is None or not _nonempty_branch(test, True, length)
+        ):
+            # On an empty list, hidden={items.length > 0} is guaranteed
+            # false. An unrelated predicate can still hide the message.
+            return False
+    return True
+
+
+def _visible_value(node: Node, length: bytes | None, *, intentional: bool = False) -> bool:
+    """Check visible markup. An explicit empty return remains an intentional guard."""
     value = expression(node)
-    if value.type == "jsx_element":
-        value = value.child_by_field_name("open_tag")
-    if value.type in {"jsx_opening_element", "jsx_self_closing_element"}:
-        return not statically_hidden(jsx_attributes(value))
-    return value.type not in {"false", "true", "null", "undefined"}
+    if value.type in {"false", "true", "null", "undefined"}:
+        return intentional
+    pending = [value]
+    while pending:
+        child = pending.pop()
+        if child.type == "jsx_expression":
+            pending.extend(expression(c) for c in child.named_children if c.type != "comment")
+            continue
+        if child.type in {"false", "true", "null", "undefined"}:
+            continue
+        if child.type not in {"jsx_element", "jsx_self_closing_element"}:
+            return True
+        tag = child.child_by_field_name("open_tag") or child
+        if not _visible_tag(tag, length):
+            continue
+        name = tag.child_by_field_name("name")
+        if child.type == "jsx_self_closing_element" or (name and name.text[:1].isupper()):
+            return True
+        pending.extend(
+            c
+            for c in child.named_children
+            if c.type not in {"jsx_opening_element", "jsx_closing_element"}
+            and (c.type != "jsx_text" or c.text.strip())
+        )
+    return False
 
 
 def _fallback(node: Node, length: bytes) -> bool:
     """An adjacent empty indicator may render alongside the list in the same element."""
     if node.type == "jsx_element":
-        return _visible_value(node) and any(
+        return _visible_tag(node.child_by_field_name("open_tag"), length) and any(
             _fallback(c, length) for c in node.named_children if c.type == "jsx_expression"
         )
     if node.type != "jsx_expression" or not node.named_child_count:
         return False
-    content = next((c for c in node.named_children if c.type != "comment"), None)
+    content = _first_code(node)
     if not content:
         return False
     expr = expression(content)
@@ -71,7 +127,7 @@ def _fallback(node: Node, length: bytes) -> bool:
         condition = expr.child_by_field_name("condition")
         return any(
             _nonempty_branch(condition, selected, length)
-            and _visible_value(expr.child_by_field_name(fallback))
+            and _visible_value(expr.child_by_field_name(fallback), length)
             for selected, fallback in ((True, "alternative"), (False, "consequence"))
         )
     if expr.type != "binary_expression" or (op := operator(expr)) not in {b"&&", b"||"}:
@@ -83,14 +139,19 @@ def _fallback(node: Node, length: bytes) -> bool:
         value.type
         in {"jsx_element", "jsx_self_closing_element", "string", "template_string", "identifier"}
         and _nonempty_branch(expr.child_by_field_name("left"), op == b"||", length)
-        and _visible_value(value)
+        and _visible_value(value, length)
     )
 
 
-def _returns(node: Node) -> bool:
+def _returns(node: Node, length: bytes) -> bool:
+    if node.type == "else_clause":
+        node = _first_code(node)
     if node.type == "statement_block":
-        return any(c.type == "return_statement" for c in node.named_children)
-    return node.type == "return_statement"
+        node = next((c for c in node.named_children if c.type == "return_statement"), None)
+    if not node or node.type != "return_statement":
+        return False
+    value = _first_code(node)
+    return not value or _visible_value(value, length, intentional=True)
 
 
 def _guarded(method: Node, name: bytes | None, lists: Lists) -> bool:
@@ -109,7 +170,18 @@ def _guarded(method: Node, name: bytes | None, lists: Lists) -> bool:
             if (
                 positive or child == parent.child_by_field_name("alternative")
             ) and _nonempty_branch(parent.child_by_field_name("condition"), positive, length):
-                return True
+                other = parent.child_by_field_name("alternative" if positive else "consequence")
+                if parent.type == "ternary_expression":
+                    if _visible_value(other, length, intentional=True):
+                        return True
+                else:
+                    following = parent.next_named_sibling
+                    while following and following.type == "comment":
+                        following = following.next_named_sibling
+                    if not other and following and following.type == "return_statement":
+                        other = following
+                    if not other or _returns(other, length):
+                        return True
         elif parent.type == "binary_expression" and child == parent.child_by_field_name("right"):
             if (op := operator(parent)) in {b"&&", b"||"} and _nonempty_branch(
                 parent.child_by_field_name("left"), op == b"&&", length
@@ -125,8 +197,8 @@ def _guarded(method: Node, name: bytes | None, lists: Lists) -> bool:
                 if (
                     stmt.type == "if_statement"
                     and stmt.end_byte <= child.start_byte
-                    and _returns(stmt.child_by_field_name("consequence"))
                     and _nonempty_branch(stmt.child_by_field_name("condition"), False, length)
+                    and _returns(stmt.child_by_field_name("consequence"), length)
                 ):
                     return True
         if parent == binding or parent.start_byte <= last_change:
@@ -135,26 +207,47 @@ def _guarded(method: Node, name: bytes | None, lists: Lists) -> bool:
     return False
 
 
-def _source(target: Node) -> Node:
-    """A positive prefix retains at least one element of a nonempty source."""
-    if target.type == "call_expression":
-        method = target.child_by_field_name("function")
-        if (
-            method.type == "member_expression"
-            and method.child_by_field_name("property").text == b"slice"
-        ):
-            args = target.child_by_field_name("arguments").named_children
-            if not args or (
-                args[0].text == b"0"
-                and (
-                    len(args) == 1
-                    or len(args) == 2
-                    and args[1].text.isdigit()
-                    and args[1].text.strip(b"0")
-                )
-            ):
-                return method.child_by_field_name("object")
-    return target
+def _always_returns(node: Node | None, depth: int = 0) -> bool:
+    """Check simple callback paths without descending into nested functions."""
+    if node is None or depth > 32:
+        return False
+    if node.type in {"statement_block", "else_clause"}:
+        return any(_always_returns(c, depth + 1) for c in node.named_children)
+    if node.type == "if_statement":
+        return all(
+            _always_returns(node.child_by_field_name(key), depth + 1)
+            for key in ("consequence", "alternative")
+        )
+    return node.type in {"return_statement", "throw_statement"}
+
+
+def _callback_can_hide_rows(call: Node) -> bool:
+    """An inline mapper can discard every row even after a length check."""
+    args = call.child_by_field_name("arguments")
+    callback = _first_code(args)
+    if not callback or callback.type not in {"arrow_function", "function_expression"}:
+        return False
+    body = callback.child_by_field_name("body")
+    if body.type == "statement_block" and not _always_returns(body):
+        return True
+    pending = [body]
+    while pending:
+        node = expression(pending.pop())
+        if node.type in {"statement_block", "if_statement", "else_clause"}:
+            pending.extend(
+                c
+                for c in node.named_children
+                if c.type in {"return_statement", "if_statement", "statement_block", "else_clause"}
+            )
+        elif node.type == "return_statement":
+            if not (value := _first_code(node)):
+                return True
+            pending.append(value)
+        elif node.type == "ternary_expression":
+            pending.extend(node.child_by_field_name(k) for k in ("consequence", "alternative"))
+        elif operator(node) == b"&&" or not _visible_value(node, None):
+            return True
+    return False
 
 
 def _container(node: Node) -> Node:
@@ -179,12 +272,27 @@ def _displayed(container: Node) -> bool:
     return container.type in {"return_statement", "expression_statement"}
 
 
-def _needs_fallback(method: Node, target: Node, lists: Lists) -> bool:
-    target = _source(target)
-    if lists.nonempty(target) or _guarded(method, reference(target), lists):
-        return False
+def _covered(method: Node, source: Node, lists: Lists) -> bool:
+    if lists.nonempty(source) or _guarded(method, reference(source), lists):
+        return True
+    arguments = local_arguments(source, lists)
+    return bool(arguments) and all(_guarded(tag, name, lists) for tag, name in arguments)
+
+
+def _renders_jsx(call: Node) -> bool:
+    pending = [call.child_by_field_name("arguments")]
+    while pending:
+        node = pending.pop()
+        if node.type in {"jsx_element", "jsx_self_closing_element"}:
+            return True
+        pending.extend(node.named_children)
+    return False
+
+
+def _notice(method: Node, target: Node, lists: Lists) -> str | None:
     call = method.parent.parent
     container = _container(call)
+    uses = []
     if container.type == "variable_declarator":
         # The rendered array may be named and checked *after* mapping.
         name = container.child_by_field_name("name")
@@ -196,17 +304,15 @@ def _needs_fallback(method: Node, target: Node, lists: Lists) -> bool:
             and lists.scope(ref, name.text) == scope
             and _displayed(_container(ref))
         ]
-        if uses:
-            return any(not _guarded(ref, name.text, lists) for ref in uses)
-    if _displayed(container):
-        return True
-    pending = [call.child_by_field_name("arguments")]
-    while pending:
-        node = pending.pop()
-        if node.type in {"jsx_element", "jsx_self_closing_element"}:
-            return True
-        pending.extend(node.named_children)
-    return False
+    if not uses and not _displayed(container) and not _renders_jsx(call):
+        return None
+    if _callback_can_hide_rows(call):
+        return "The .map() callback can hide every row"
+    if uses and all(_guarded(ref, ref.text, lists) for ref in uses):
+        return None
+    if all(_covered(method, source, lists) for source in lists.sources(target)):
+        return None
+    return ".map() without empty state handling"
 
 
 class ReactEmptyState(Rule):
@@ -244,15 +350,19 @@ class ReactEmptyState(Rule):
             return []
 
         lists = Lists(root)
-        return [
-            Violation(
-                rule_id=self.id,
-                message=".map() without empty state handling",
-                severity=self.severity,
-                file_path=path,
-                line=method.start_point.row + 1,
-                suggestion="Check the length of the displayed list after filtering and render a fallback when empty.",
+        findings = []
+        for method, target in lists.calls:
+            message = _notice(method, target, lists)
+            if not message:
+                continue
+            findings.append(
+                Violation(
+                    rule_id=self.id,
+                    message=message,
+                    severity=self.severity,
+                    file_path=path,
+                    line=method.start_point.row + 1,
+                    suggestion="Check the length of the displayed list after filtering and render a fallback when empty.",
+                )
             )
-            for method, target in lists.calls
-            if _needs_fallback(method, target, lists)
-        ]
+        return findings

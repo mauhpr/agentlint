@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v2.18.5 (2026-12-30) — Reliable patch counts, guarded lists and Python operations
+
+- Pair live patch events by operation and file. Count insertions and removals separately, even for overlapping updates. A missing baseline no longer turns an existing file into a newly created one.
+- Detect ZIP creation and member writes. Recognize read-only ZIP member streams, string replacements on proven text and quoted Git status comparisons inside the current checkout.
+- Distinguish forwarded Python parameters and membership predicates from literal credentials. Keep unrecognized values and real literals protected.
+- Check hidden React fallbacks and map callbacks. Follow row-preserving transformations and guarded private components only with local evidence.
+- Name the checkout-dependent placeholder and show inspection commands when a checker cannot verify the chosen Git snapshot.
+
 ## v2.18.4 (2026-12-29) — AWK filters and output files
 
 - Allow read-only AWK filters such as `NR>1 && /ready/` and `NR>1 && !/^skip/`, including in pipelines with a literal `env` wrapper. When a matching action writes a file, report the actual output destination. Appends, computed destinations and shell redirects still receive write checks.

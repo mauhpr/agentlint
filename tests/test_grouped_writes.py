@@ -2,12 +2,74 @@
 
 import pytest
 
+from agentlint.models import HookEvent, RuleContext
+from agentlint.packs.security.no_bash_file_write import NoBashFileWrite
 from agentlint.utils.shell import parse_operations, split_operations
 from tests.test_awk_writes import evaluate
 from tests.test_shell_semantics import _rule_ids
 
 _COMPARE = """cat input | awk 'NF>=4 {print $1}' | sort"""
 _STATUS = 'test -z "$(git status --porcelain)"'
+
+
+def _probe(root, command, cwd=None):
+    context = RuleContext(
+        HookEvent.PRE_TOOL_USE,
+        "Bash",
+        {"command": command},
+        str(root),
+        working_directory=str(cwd or root),
+    )
+    return NoBashFileWrite().evaluate(context)
+
+
+def test_fixed_local_status_is_only_a_test_operand(tmp_path):
+    (tmp_path / ".git").mkdir()
+    child = tmp_path / "path with spaces"
+    child.mkdir()
+    for lookup in (
+        "pwd",
+        "git --no-optional-locks status --porcelain",
+        "git -C . status --porcelain",
+        "git --no-optional-locks -C 'path with spaces' status --porcelain",
+        f'git -C "{child}" status --porcelain',
+        f"git -C {tmp_path} status --porcelain",
+    ):
+        cmd = f'test -z "$({lookup})"'
+        assert not _probe(tmp_path, cmd)
+        assert split_operations(cmd) is None
+        [issue] = _probe(tmp_path, cmd + " > real.txt")
+        assert issue.file_path == "real.txt"
+    assert not _probe(tmp_path, '[ -z "$(git -C .. status --porcelain)" ]', child)
+
+
+def test_git_directory_must_resolve_in_the_selected_checkout(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / ".git").mkdir()
+    linked = root / "linked"
+    linked.mkdir()
+    (linked / ".git").touch()
+    (root / "escape").symlink_to(tmp_path, target_is_directory=True)
+    assert _probe(root, _STATUS, tmp_path)
+    assert _probe(root, _STATUS, linked)
+    assert _probe(root, "cd .. && " + _STATUS)
+    assert not _probe(root, _STATUS + " && " + _STATUS)
+    for path in ("..", "missing", "escape", "linked", ".git"):
+        cmd = f'test -z "$(git -C {path} status --porcelain)"'
+        [issue] = _probe(root, cmd)
+        assert "checkout" in issue.message.lower()
+        assert issue.file_path is None
+    for cmd in (
+        'test -z "$(git -C $dir status --porcelain)"',
+        'test -z "$(git -C . status --porcelain > out)"',
+        'test -z "$(git -C . status --porcelain; cp a b)"',
+        'cd .. && test -z "$(git -C . status --porcelain)"',
+        'test -z "$(pwd; touch out)"',
+        "test -z $(git -C . status --porcelain)",
+        'test -z "$(git -c core.pager=cat status --porcelain)"',
+    ):
+        assert _probe(root, cmd)
 
 
 @pytest.mark.parametrize(

@@ -55,7 +55,13 @@ class MaxFileSize(Rule):
         if line_count > limit:
             # Don't fire on pre-existing large files — only when crossing the threshold
             before = context.file_move.before if context.file_move else context.file_content_before
-            if before is not None:
+            if isinstance(context.edit_counts, tuple):
+                # A concurrent edit can make the preview stale. Verified hunks
+                # establish the size immediately before this specific patch.
+                added, removed = context.edit_counts
+                if line_count - added + removed > limit:
+                    return []
+            elif before is not None:
                 before_count = before.count("\n") + (
                     1 if before and not before.endswith("\n") else 0
                 )

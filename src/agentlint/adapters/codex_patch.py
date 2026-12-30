@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import re
 from dataclasses import replace
-from difflib import SequenceMatcher
 from pathlib import Path
 
-from agentlint.core.models import FileMove
+from agentlint.core.models import EditCounts, FileMove
 from agentlint.models import HookEvent, RuleContext
+from agentlint.session import edit_key, remember_edit
+from agentlint.utils.git import snapshot_counts
 from agentlint.utils.paths import is_safe_path
 
 MAX_PATCH_BYTES = 2_000_000
@@ -287,19 +289,42 @@ def _update(before: str, body: list[str], path: str | None = None) -> str:
     return "\n".join(output) + ("\n" if output else "")
 
 
-def _move_counts(body: list[str], before: str | None, after: str, pre: bool) -> tuple[int, int]:
-    """Use validated hunk counts, including replacements with no net growth."""
-    if not pre and before is not None:
-        try:
-            expected = _update(before, body)
-        except PatchError:
-            expected = None
-        if expected != after:
-            # The observed destination takes precedence over the requested edit.
-            old, new = before.splitlines(), after.splitlines()
-            unchanged = sum(b.size for b in SequenceMatcher(None, old, new).get_matching_blocks())
-            return len(new) - unchanged, len(old) - unchanged
+def _hunk_counts(body: list[str]) -> tuple[int, int]:
     return sum(s.startswith("+") for s in body), sum(s.startswith("-") for s in body)
+
+
+def _update_counts(body: list[str], after: str, matches_preview: bool) -> EditCounts:
+    """Use only this patch's changes, even when another edit landed in between."""
+    if not matches_preview:
+        # A missing pre-event or concurrent edit makes the base unreliable.
+        # Check that the reported hunks round-trip against the observed file.
+        # Never present the reconstruction as the original to other rules.
+        reverse = {"+": "-", "-": "+"}
+        inverse = [reverse.get(line[:1], line[:1]) + line[1:] for line in body]
+        try:
+            candidate = _update(after, inverse)
+            if _update(candidate, body) != after:
+                return "unknown"
+        except PatchError:
+            return "unknown"
+    return _hunk_counts(body)
+
+
+def _post_counts(
+    action: str,
+    path: Path,
+    body: list[str],
+    before: str | None,
+    after: str,
+    matches_preview: bool,
+) -> EditCounts:
+    if action == "update":
+        return _update_counts(body, after, matches_preview)
+    if action == "add":
+        return (len(body), 0) if after.splitlines() == [s[1:] for s in body] else "unknown"
+    if before is None or path.exists():
+        return "unknown"
+    return 0, len(before.splitlines())
 
 
 def patch_contexts(context: RuleContext) -> list[RuleContext]:
@@ -320,22 +345,26 @@ def patch_contexts(context: RuleContext) -> list[RuleContext]:
         )
     pre = context.event == HookEvent.PRE_TOOL_USE
     cache = context.session_state.setdefault("file_cache", {})
+    key = edit_key(context, hashlib.sha256(patch.encode()).hexdigest())
+    saved = cache.get(key, {})
+    pending = {}
     contexts: list[RuleContext] = []
     seen: set[Path] = set()
     i = 1
 
     def emit(
-        path: Path, before: str | None, after: str, action: str, move: FileMove | None = None
+        path: Path,
+        before: str | None,
+        after: str,
+        action: str,
+        counts: EditCounts | None,
+        move: FileMove | None = None,
     ) -> None:
         if path in seen:
             raise PatchError("Repeated patch target")
         seen.add(path)
         if len(seen) > MAX_FILES:
             raise PatchError("Patch exceeds the file inspection limit")
-        if pre and before is not None:
-            cache[str(path)] = before
-        if not pre:
-            before = cache.pop(str(path), None)
         payload = {
             "file_path": str(path),
             "content": after,
@@ -352,6 +381,7 @@ def patch_contexts(context: RuleContext) -> list[RuleContext]:
                 file_content=after,
                 file_content_before=before,
                 file_move=move,
+                edit_counts=counts,
             )
         )
 
@@ -396,15 +426,50 @@ def patch_contexts(context: RuleContext) -> list[RuleContext]:
             if destination != path and destination.exists():
                 raise PatchError("Move would overwrite an existing file")
         else:
-            before = None
+            before = saved.get(str(path), {}).get("before")
             after = "" if action == "Delete" else _read(destination)
-        if destination != path:
-            original = before if pre else cache.get(str(path))
-            added, removed = _move_counts(body, original, after, pre)
-            move = FileMove(str(path), str(destination), original, after, added, removed)
-            emit(path, before, "", "delete", move)
-            emit(destination, None, after, "add", move)
+        # Pair the operation once. A move has two policy targets but only one
+        # preview, one result and one set of attributable hunks.
+        checksum = hashlib.sha256(after.encode()).hexdigest()
+        counts = None
+        observed = None
+        moving = destination != path
+        previous = saved.get(str(path), {})
+        if pre:
+            pending[str(path)] = {"before": before, "preview": checksum}
+        elif (moving or action == "Delete") and path.exists():
+            counts = "unknown"
+        elif previous.get("observed") == checksum:
+            counts = previous["added"], previous["removed"]
+            if "snapshot" in previous:
+                observed = tuple(previous["snapshot"])
         else:
-            emit(path, before, after, action.lower())
+            matched = checksum == previous.get("preview")
+            counts = _post_counts(action.lower(), path, body, before, after, matched)
+            if moving and before is not None and not matched:
+                observed = snapshot_counts(before, after)
+        if context.tool_use_id and isinstance(counts, tuple):
+            # Retain only counts and a digest. Re-evaluate all policies on redelivery.
+            pending[str(path)] = {
+                "observed": checksum,
+                "added": counts[0],
+                "removed": counts[1],
+            }
+            if observed:
+                pending[str(path)]["snapshot"] = observed
+
+        if moving:
+            added, removed = (
+                _hunk_counts(body) if pre else counts if isinstance(counts, tuple) else (None, None)
+            )
+            move = FileMove(str(path), str(destination), before, after, added, removed, observed)
+            emit(path, before, "", "delete", counts, move)
+            emit(destination, None, after, "add", counts, move)
+        else:
+            emit(path, before, after, action.lower(), counts)
+    if pending:
+        remember_edit(cache, key, pending)
+    else:
+        cache.pop(key, None)
     related = {item.file_path: item.file_content for item in contexts}
     return [replace(item, related_files=related) for item in contexts]

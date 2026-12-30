@@ -123,6 +123,28 @@ def agent_drift_key(agent_id: str) -> str:
     return native_key(native_key("drift", _session_key()), agent_id)
 
 
+def edit_key(context, target: str) -> str:
+    """Scope a pending file or patch within the current session, without storing host IDs."""
+    identity = (
+        context.agent_platform,
+        context.agent_id,
+        os.path.abspath(context.project_dir),
+        os.path.abspath(context.working_directory or context.project_dir),
+        context.tool_name,
+        context.tool_use_id,
+        target,
+    )
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def remember_edit(cache: dict, key: str, value) -> None:
+    """Bound pending and recent calls, including calls whose post event never arrived."""
+    cache.pop(key, None)
+    cache[key] = value
+    if len(cache) > 128:
+        cache.pop(next(iter(cache)))
+
+
 def cleanup_session(key: str | None = None) -> None:
     """Remove the session file (called on Stop)."""
     path = _session_path(key)
