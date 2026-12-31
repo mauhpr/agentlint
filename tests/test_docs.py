@@ -93,6 +93,13 @@ def test_relative_links_and_anchors_resolve():
     assert broken == []
 
 
+def test_documented_subagent_notice_matches_hook():
+    from agentlint.packs.autopilot.subagent_safety_briefing import _SAFETY_MESSAGE
+
+    page = (ROOT / "docs/subagent-safety.md").read_text()
+    assert _SAFETY_MESSAGE in " ".join(page.split())
+
+
 def test_llms_index_covers_published_guides():
     docs = ROOT / "docs"
     base = "https://mauhpr.github.io/agentlint/"

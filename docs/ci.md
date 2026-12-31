@@ -298,8 +298,8 @@ installed hook. For a project using Python 3.14 syntax, run both commands
 with Python 3.14. These examples use uv to select the interpreter explicitly.
 
 ```bash
-uvx --python 3.14 --from agentlint==3.0.1 agentlint ci --staged --require-complete
-uvx --python 3.14 --from agentlint==3.0.1 agentlint ci --diff origin/main...HEAD --require-complete
+uvx --python 3.14 --from agentlint==3.0.2 agentlint ci --staged --require-complete
+uvx --python 3.14 --from agentlint==3.0.2 agentlint ci --diff origin/main...HEAD --require-complete
 ```
 
 If a rule cannot parse a file, CI identifies the rule, path, snapshot, error

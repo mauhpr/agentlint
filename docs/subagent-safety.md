@@ -34,26 +34,16 @@ two are rules in the `autopilot` pack, which is opt-in and experimental; add
 
 ### 1. Safety briefing injection (SubagentStart)
 
-When a subagent spawns, the `subagent-safety-briefing` rule injects a safety notice into the subagent's context via `additionalContext`. This tells the subagent:
+When a supported `SubagentStart` event reaches the enabled rule, AgentLint records the spawn and returns this advisory message in `additionalContext`.
 
-- It is not monitored by real-time guardrails
-- It should avoid destructive infrastructure commands without explicit user confirmation
-- Its actions will be audited on completion
-
-The briefing is advisory. It does not deny actions; host permissions and matching tool hooks apply separately.
-
-The briefing uses fixed text. It cannot determine whether hooks are active or whether the host will supply a readable transcript. Verify both conditions before relying on coverage.
-
-**What the subagent receives:**
-
-The following text is injected into the subagent's context via `additionalContext`:
-
+```text
+SAFETY NOTICE (AgentLint autopilot). Tool checks depend on the host's active
+hooks. A later audit requires a readable transcript and an enabled audit rule.
+Get explicit user confirmation before destructive infrastructure changes such as
+cloud resource deletion, terraform destroy, DROP DATABASE or iptables flush.
 ```
-SAFETY NOTICE (AgentLint autopilot): This subagent session is not monitored by real-time
-guardrails. Avoid destructive infrastructure commands (cloud resource deletion, terraform
-destroy, DROP DATABASE, iptables flush, etc.) without explicit user confirmation. Actions
-will be audited on completion.
-```
+
+The briefing cannot tell which hooks will run for a child or whether its transcript will be available at completion. Check the host configuration and observe a child tool event before relying on enforcement.
 
 ### 2. Post-hoc transcript audit (SubagentStop)
 
