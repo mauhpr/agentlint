@@ -74,7 +74,7 @@ How results reach Claude Code:
 ## Configuration notes
 
 - Project directory: `--project-dir`, then `AGENTLINT_PROJECT_DIR`, then `CLAUDE_PROJECT_DIR` (set by Claude Code), then the current directory.
-- Session state key: `AGENTLINT_SESSION_ID`, then `CLAUDE_SESSION_ID`, then the parent process ID.
+- For native checks, `AGENTLINT_SESSION_ID` takes precedence over the Claude `session_id` in the event. If both are missing, AgentLint checks host session variables such as `CLAUDE_SESSION_ID` and falls back to the parent process ID.
 - Passive observations, session start and post-tool failure specify `--adapter claude`. Other checks rely on agent detection. If the environment also contains another host's markers, check the adapter named in a decision.
 - Current Claude Code documentation describes session-wide hooks applying inside subagents. Verify your installed version and actual child workflow; a parent heartbeat alone does not establish child coverage. See [Subagent safety](../subagent-safety.md).
 

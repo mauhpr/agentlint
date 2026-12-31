@@ -6,6 +6,7 @@ import json
 
 import pytest
 
+from agentlint.adapters._utils import UnreadableSettingsError
 from agentlint.adapters.gemini import GeminiAdapter, _build_hooks, _settings_path
 from agentlint.models import AgentEvent, HookEvent, NormalizedTool
 
@@ -234,7 +235,8 @@ class TestUninstallHooks:
         settings_file.write_text("not json")
 
         adapter = GeminiAdapter()
-        adapter.uninstall_hooks(str(tmp_path), scope="project")
+        with pytest.raises(UnreadableSettingsError):
+            adapter.uninstall_hooks(str(tmp_path), scope="project")
 
         assert settings_file.read_text() == "not json"
 

@@ -6,6 +6,7 @@ import json
 
 import pytest
 
+from agentlint.adapters._utils import UnreadableSettingsError
 from agentlint.adapters.codex import CodexAdapter, _build_hooks, _hooks_path
 from agentlint.models import AgentEvent, HookEvent, NormalizedTool
 
@@ -233,5 +234,6 @@ class TestUninstallHooksExtra:
         hooks_file.parent.mkdir(parents=True)
         hooks_file.write_text("not json")
         adapter = CodexAdapter()
-        adapter.uninstall_hooks(str(tmp_path), scope="project")
+        with pytest.raises(UnreadableSettingsError):
+            adapter.uninstall_hooks(str(tmp_path), scope="project")
         assert hooks_file.read_text() == "not json"

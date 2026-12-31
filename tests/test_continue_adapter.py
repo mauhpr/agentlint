@@ -6,6 +6,7 @@ import json
 
 import pytest
 
+from agentlint.adapters._utils import UnreadableSettingsError
 from agentlint.adapters.continue_dev import ContinueAdapter, _build_hooks, _settings_path
 from agentlint.models import AgentEvent, HookEvent, NormalizedTool
 
@@ -228,5 +229,6 @@ class TestUninstallHooksExtra:
         settings_file.parent.mkdir(parents=True)
         settings_file.write_text("not json")
         adapter = ContinueAdapter()
-        adapter.uninstall_hooks(str(tmp_path), scope="project")
+        with pytest.raises(UnreadableSettingsError):
+            adapter.uninstall_hooks(str(tmp_path), scope="project")
         assert settings_file.read_text() == "not json"

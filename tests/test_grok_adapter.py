@@ -6,6 +6,7 @@ import json
 
 import pytest
 
+from agentlint.adapters._utils import UnreadableSettingsError
 from agentlint.adapters.grok import GrokAdapter, _build_hooks
 from agentlint.adapters.grok import _settings_path as _hooks_path
 from agentlint.models import AgentEvent, HookEvent, NormalizedTool
@@ -226,5 +227,6 @@ class TestUninstallHooksExtra:
         settings_file.parent.mkdir(parents=True)
         settings_file.write_text("not json")
         adapter = GrokAdapter()
-        adapter.uninstall_hooks(str(tmp_path), scope="project")
+        with pytest.raises(UnreadableSettingsError):
+            adapter.uninstall_hooks(str(tmp_path), scope="project")
         assert settings_file.read_text() == "not json"

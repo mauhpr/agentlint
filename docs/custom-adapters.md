@@ -28,7 +28,7 @@ It is responsible for:
 4. Supplying the output formatter whose JSON and exit code the agent understands.
 5. Installing and removing AgentLint's hook entries in the agent's config file.
 
-All abstract members:
+The base class provides `build_rule_context`. Implement the other members in this table.
 
 | Member | Signature | Used by |
 |--------|-----------|---------|

@@ -160,6 +160,16 @@ def _without_managed_tables(source: str) -> str:
             except tomllib.TOMLDecodeError:
                 hooks = []
             if len(hooks) == 1 and is_agentlint_flat_entry(hooks[0]):
+                # A comment introducing the next table belongs to the user.
+                lines = chunk.splitlines(keepends=True)
+                start = len(lines)
+                while start and (
+                    not lines[start - 1].strip() or lines[start - 1].lstrip().startswith("#")
+                ):
+                    start -= 1
+                trailing = "".join(lines[start:])
+                if trailing.strip():
+                    kept.append(trailing)
                 continue
         kept.append(chunk)
     return "".join(kept)
@@ -170,8 +180,6 @@ def _update_config(path: Path, additions: list[dict] | None, dry_run: bool = Fal
     try:
         config = tomllib.loads(source)
     except (tomllib.TOMLDecodeError, RecursionError) as exc:
-        if additions is None:
-            return
         raise UnreadableSettingsError(path) from exc
     hooks = config.get("hooks", [])
     if not isinstance(hooks, list) or not all(isinstance(hook, dict) for hook in hooks):
@@ -180,9 +188,8 @@ def _update_config(path: Path, additions: list[dict] | None, dry_run: bool = Fal
     if dry_run:
         import click
 
-        click.echo(f"\nDry run — would write to {path}:")
+        click.echo(f"\nDry run — AgentLint entries for {path} (other settings omitted):")
         click.echo(_render_hooks(additions or []))
-        return
     if additions is None and kept == hooks:
         return
 
@@ -203,7 +210,7 @@ def _update_config(path: Path, additions: list[dict] | None, dry_run: bool = Fal
         raise UnreadableSettingsError(
             path, "Cannot safely edit these TOML tables. Preview with --dry-run and edit manually."
         ) from exc
-    if text != source:
+    if not dry_run and text != source:
         save_settings(path, text if text.strip() else None, original)
 
 

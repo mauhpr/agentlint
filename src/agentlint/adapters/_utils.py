@@ -212,20 +212,23 @@ def update_json_hooks(
         if not isinstance(existing, dict):
             raise ValueError("Expected settings object")
         updated = update_hooks(existing, additions, flat=cursor)
-        if cursor and additions is not None:
-            if existing.get("version", 1) != 1:
+        if cursor:
+            version = existing.get("version", 1)
+            if type(version) is not int or version != 1:
                 raise UnreadableSettingsError(path, "Unsupported Cursor hooks version.")
-            updated["version"] = 1
+            if additions is not None:
+                updated["version"] = 1
         text = json.dumps(updated, indent=2, allow_nan=False) + "\n"
     except (ValueError, RecursionError) as exc:
-        if additions is None:
-            return
         raise UnreadableSettingsError(path) from exc
     if dry_run:
         import click
 
-        click.echo(f"\nDry run — would write to {path}:")
-        click.echo(text, nl=False)
+        preview = {"hooks": additions}
+        if cursor:
+            preview["version"] = 1
+        click.echo(f"\nDry run — AgentLint entries for {path} (other settings omitted):")
+        click.echo(json.dumps(preview, indent=2))
     elif updated != existing:
         empty = not updated or (cursor and updated == {"version": 1})
         save_settings(path, None if empty else text, original)

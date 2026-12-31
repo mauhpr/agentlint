@@ -9,6 +9,7 @@ from unittest.mock import patch
 import pytest
 
 from agentlint.adapters._utils import (
+    UnreadableSettingsError,
     is_agentlint_flat_entry,
     is_agentlint_nested_entry,
     read_json_config,
@@ -224,7 +225,8 @@ class TestCorruptedConfigProtection:
         settings_file.write_text("{not valid json")
 
         adapter = ClaudeAdapter()
-        adapter.uninstall_hooks(str(tmp_path), scope="project")
+        with pytest.raises(UnreadableSettingsError):
+            adapter.uninstall_hooks(str(tmp_path), scope="project")
 
         # Corrupted file should still exist
         assert settings_file.exists()
@@ -238,7 +240,8 @@ class TestCorruptedConfigProtection:
         hooks_file.write_text("{not valid json")
 
         adapter = CursorAdapter()
-        adapter.uninstall_hooks(str(tmp_path), scope="project")
+        with pytest.raises(UnreadableSettingsError):
+            adapter.uninstall_hooks(str(tmp_path), scope="project")
 
         assert hooks_file.exists()
 
@@ -250,7 +253,8 @@ class TestCorruptedConfigProtection:
         config_file.write_text("[[hooks\nnot valid toml")
 
         adapter = KimiAdapter()
-        adapter.uninstall_hooks(str(tmp_path), scope="project")
+        with pytest.raises(UnreadableSettingsError):
+            adapter.uninstall_hooks(str(tmp_path), scope="project")
 
         assert config_file.exists()
 

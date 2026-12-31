@@ -28,7 +28,7 @@ agentlint status --summary
 agentlint setup claude --dry-run
 ```
 
-Review the preview locally. It can include unrelated host settings.
+Review the generated hooks locally. The 3.0.1 release can print unrelated host settings in the preview.
 Use a trusted checkout before running project checks or loading custom
 Python rules. [Offline execution](offline.md) still permits local file access.
 Check [policy precedence](configuration.md#creating-a-policy) first.
