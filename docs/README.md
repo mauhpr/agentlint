@@ -161,7 +161,7 @@ AgentLint includes 77 built-in rules in 8 packs. Some checks happen after edits 
 - [Diagnostics](diagnostics.md) — check observation and investigate a finding
 - [CI](ci.md) — check file changes on pull requests
 - [MCP server](mcp.md) — check content, patches, and events on demand
-- [Local execution and migration](agentchute.md) — offline requirements, legacy caches and queues
+- [Local execution and migration](offline.md) — offline requirements, legacy caches and queues
 - [CLI reference](cli.md) — generated command and option reference
 
 ## Extending AgentLint

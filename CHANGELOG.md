@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## v3.0.1 (2026-12-31) — Local snapshots and policy integrity
+
+- Retire the manual AgentChute companion. Hooks, CLI, MCP and the plugin use local data. Existing locked rules remain active. Native tools stop on a broken cache and report how to inspect it. Old delivery commands fail without sending data.
+- Supply trusted JSON files through `AGENTLINT_LOCAL_FEEDS_DIR` to run nine snapshot-backed rules without an account. Review the [local snapshot guide](https://mauhpr.github.io/agentlint/offline/#local-snapshots) for formats, freshness and migration.
+- Compare the actual GitHub push or pull request in new `ci-setup` workflows. Pin the engine and actions, limit permissions and keep existing workflows intact.
+- Check literal package operands across supported installers, including scoped names and version pins. Validate advisory bounds, summaries, CPEs and pattern severity. Keep private URL parts out of fetch diagnostics.
+- Keep security blocks in force on repeated attempts. The circuit breaker respects the configured severity for these rules even after three identical findings.
+- Inspect retained queues without exposing session keys. Refuse damaged cursors or concurrent backlog changes. Remove only intact managed shell profile blocks and preserve unrelated content. Policy diagnostics no longer rewrite cache metadata.
+- Enforce required external checks through filters, failures and timeouts. Report unsupported tools, missing snapshots and failed rule execution as incomplete across the CLI, MCP and SDK adapters.
+- Keep ambiguous completions, interrupted reruns and filtered imported receipts from certifying a full suite. Match concurrent starts by worktree, session, agent and call. Recheck the revision before reporting proof.
+- Preserve warnings for lost Python validation and blank React states after alias mutations or conditional rendering. Recognize incremental Python exports and function parameter scope.
+- Bound pending edit snapshots, keep them out of custom rule requests and reuse local snapshots and guard summaries within a patch. Release syntax trees between targets. Split Codex patches above 40 MB of expanded source, counting the original and edited text. Count shifted repeated lines accurately and report a comparison gap if the bounded diff cannot finish.
+- On a session’s first pre-tool check, overlap the checkout read with local logging after rules finish. Wait for the read before returning. Load version parsing, TOML and Python diff helpers only when needed.
+
 ## v3.0.0 (2026-12-30) — Versioned local decisions
 
 - From the project root, pipe one JSON proposal to `agentlint check --adapter generic --event pre_tool_use --project-dir . --format decision`. Require a valid versioned `allow` and exit 0. A denial exits 1. Incomplete input or analysis exits 2. Native hooks keep their host protocols.

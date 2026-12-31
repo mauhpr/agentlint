@@ -101,7 +101,8 @@ class AgentLintConfig:
         )
 
     def get_rule_config(self, rule_id: str) -> dict:
-        return self.rules.get(rule_id, {})
+        settings = self.rules.get(rule_id)
+        return settings if isinstance(settings, dict) else {}
 
     def effective_severity(self, base: Severity) -> Severity:
         if self.severity == "strict":

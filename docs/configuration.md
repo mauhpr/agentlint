@@ -134,7 +134,7 @@ Inside a file:
 
 These directives can suppress optional warnings and errors. Neither inline
 directives nor session preferences can silence [required workspace
-rules](#workspace-policy) or [locked cached policy rules](agentchute.md).
+rules](#workspace-policy) or [locked cached policy rules](offline.md).
 A `reason="..."` appears in the session summary (`agentlint report --summary`).
 
 `no-destructive-commands` and `no-bash-file-write` treat `/tmp/`,
@@ -223,9 +223,11 @@ If an ERROR rule keeps firing, the circuit breaker lowers it step by step
 (`ERROR → WARNING → INFO → off`) so a misfiring rule can't stall a session.
 Degraded findings are labelled, a notice explains how to re-enable the rule,
 and `agentlint report --summary` shows each rule's history. `no-secrets`,
-`no-env-commit`, `no-bash-file-write`, `file-scope`, `cicd-pipeline-guard`,
-required rules and organization rules never degrade. Repeating a denied write
-does not grant permission.
+`no-env-commit`, `no-bash-file-write`, `no-network-exfil`, `no-force-push`,
+`package-publish-guard`, `file-scope`, `cicd-pipeline-guard`, required rules and
+locked organization rules never degrade. The same protection covers all eight
+[security checks backed by local snapshots](offline.md#local-snapshots).
+A warning stays a warning unless policy raises its severity.
 
 ```yaml
 circuit_breaker:
@@ -299,10 +301,10 @@ evidence:
 See [Approvals and evidence](approvals-and-evidence.md). For path-specific
 checks and manual reviews, declare [evidence requirements](impact.md#declare-the-checks).
 
-## Local recording and legacy settings
+## Local recording and settings
 
 `recording:` controls optional local session recordings. Legacy `agentchute:`
-settings cannot enable delivery. Review the [offline requirements](agentchute.md)
+settings cannot enable delivery. Review the [offline requirements](offline.md)
 before configuring project commands or Python extensions.
 
 ## AGENTS.md import
@@ -325,6 +327,7 @@ file). With `stack: auto`, AGENTS.md keywords can also enable extra packs.
 | `AGENTLINT_APPROVALS_FILE`, `AGENTLINT_APPROVAL_AUDIT_FILE` | Approvals and their audit log |
 | `AGENTLINT_EXCEPTION_AUDIT_FILE` | Exception audit log |
 | `AGENTLINT_RECORDING`, `AGENTLINT_RECORDINGS_DIR` | Local session recordings |
+| `AGENTLINT_LOCAL_FEEDS_DIR` | Trusted absolute directory of [local rule snapshots](offline.md#local-snapshots) |
 | `AGENTCHUTE_*`, `AGENTLINT_AGENTCHUTE_*`, `AGENTLINT_FEEDS_DIR` | [Legacy settings and local caches](agentchute.md) |
 
 ## Complete example

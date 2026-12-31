@@ -78,7 +78,7 @@ rules enforced. Restart the agent after changing its environment.
 
 Delivery stays off. Use `agentlint queue status` and `agentlint queue inspect`
 to review old events. AgentLint preserves the queue until explicitly retired.
-See [migration guidance](agentchute.md) for archived data and offline execution.
+See [migration guidance](offline.md) for archived data and offline execution.
 
 ## Verification and file writes
 

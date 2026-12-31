@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from tree_sitter import Node
@@ -103,6 +103,16 @@ class AnalysisDiagnostic:
 
 
 @dataclass
+class PatchAnalysis:
+    """Derived facts shared by one patch, without retaining its source trees."""
+
+    snapshots: dict[str, Any] = field(default_factory=dict)
+    errors: dict[str, str] = field(default_factory=dict)
+    advisory_index: dict[tuple[str, str], list[dict]] | None = None
+    inspected: dict[Path, str] | None = None
+
+
+@dataclass
 class FileAnalysis:
     """Share one parse per source within an edit, never across projects or scans."""
 
@@ -116,6 +126,16 @@ class FileAnalysis:
     # Count a rule only after its language, input and exemption checks.
     checked_rules: set[str] = field(default_factory=set, repr=False)
     skipped_rules: dict[str, str] = field(default_factory=dict, repr=False)
+
+    patch: PatchAnalysis | None = field(default=None, repr=False)
+
+    def release_parses(self) -> None:
+        """Retain the evidence for reports without retaining the source trees."""
+        self.patch = None
+        self._trees.clear()
+        self._bindings.clear()
+        self._roots.clear()
+        self._scripts.clear()
 
     def bindings(self, tree: ast.AST) -> Counter[str]:
         if tree not in self._bindings:

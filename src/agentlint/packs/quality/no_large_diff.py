@@ -94,7 +94,18 @@ class NoLargeDiff(Rule):
         max_added = rule_config.get("max_lines_added", _DEFAULT_MAX_ADDED)
         max_removed = rule_config.get("max_lines_removed", _DEFAULT_MAX_REMOVED)
 
+        lower_bound = ""
         move = context.file_move
+        if move and move.net_change is not None:
+            context.analysis.diagnostics.append(
+                AnalysisDiagnostic(
+                    self.id,
+                    context.file_path or "",
+                    "edit",
+                    "unknown",
+                    "The move exceeds the local snapshot comparison budget. Only verified hunks and net line growth or loss are known.",
+                )
+            )
         if context.edit_counts == "unknown" or (
             not move
             and context.diff_counts is None
@@ -111,7 +122,7 @@ class NoLargeDiff(Rule):
                     "The edit size is unknown because its snapshots or patch could not be verified.",
                 )
             )
-            if not move or move.snapshot_counts is None:
+            if not move or (move.snapshot_counts is None and move.net_change is None):
                 return []
         if move:
             # Charge removals to the old path and additions to the new one.
@@ -120,7 +131,13 @@ class NoLargeDiff(Rule):
             size = (move.added if destination else move.removed) or 0
             threshold = max_added if destination else max_removed
             scope = "during a file move"
-            if move.snapshot_counts:
+            if move.net_change is not None:
+                minimum = move.net_change if destination else -move.net_change
+                if minimum > threshold >= size:
+                    size = minimum
+                    lower_bound = "At least "
+                    scope = "between move snapshots (net line change, may include concurrent edits)"
+            elif move.snapshot_counts:
                 observed = move.snapshot_counts[0 if destination else 1]
                 if observed > threshold >= size:
                     size = observed
@@ -139,7 +156,19 @@ class NoLargeDiff(Rule):
         else:
             scope = "in a single edit"
             limit_label = "max"
-            added, removed = context.edit_counts or snapshot_counts(content_before, content_after)
+            counts = context.edit_counts or snapshot_counts(content_before, content_after)
+            if counts is None:
+                context.analysis.diagnostics.append(
+                    AnalysisDiagnostic(
+                        self.id,
+                        context.file_path or "",
+                        "edit",
+                        "unknown",
+                        "The edit exceeds the local snapshot comparison budget.",
+                    )
+                )
+                return []
+            added, removed = counts
 
         context.analysis.checked_rules.add(self.id)
         violations: list[Violation] = []
@@ -153,7 +182,7 @@ class NoLargeDiff(Rule):
             violations.append(
                 Violation(
                     rule_id=self.id,
-                    message=f"{added} lines added {scope} ({limit_label} {max_added})",
+                    message=f"{lower_bound}{added} lines added {scope} ({limit_label} {max_added})",
                     size=SizeMeasurement("added", added, max_added),
                     severity=self.severity,
                     file_path=context.file_path,
@@ -173,7 +202,7 @@ class NoLargeDiff(Rule):
                     message=(
                         f"Deleting file removes {removed} lines (max {max_removed})"
                         if deleting
-                        else f"{removed} lines removed {scope} ({limit_label} {max_removed})"
+                        else f"{lower_bound}{removed} lines removed {scope} ({limit_label} {max_removed})"
                     ),
                     severity=self.severity,
                     file_path=context.file_path,
@@ -188,7 +217,7 @@ class NoLargeDiff(Rule):
             )
 
         measured = context.diff_counts is not None or isinstance(context.edit_counts, tuple)
-        if measured and not violations:
+        if measured and not violations and not (move and move.net_change is not None):
             context.analysis.verified.append(
                 VerifiedFact(
                     self.id,

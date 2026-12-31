@@ -62,4 +62,4 @@ Only AgentLint `[[hooks]]` entries are removed. If the file cannot be parsed, un
 ## Troubleshooting
 
 - **Hooks not firing:** confirm `.kimi/config.toml` (or `~/.kimi/config.toml`) has `[[hooks]]` entries with `agentlint` commands.
-- See [diagnostics](../diagnostics.md) and [offline requirements](../agentchute.md).
+- See [diagnostics](../diagnostics.md) and [offline requirements](../offline.md).

@@ -22,7 +22,6 @@ from agentlint.packs.security.no_leaked_secret_pattern import (
     _MAX_VIOLATIONS_PER_FILE,
     NoLeakedSecretPattern,
     _compile,
-    _compiled_cache,
 )
 
 
@@ -47,7 +46,7 @@ def _ctx(content: str, *, tool: str = "Write") -> RuleContext:
 def setup_module():
     """Clear the compile cache between modules so test ordering doesn't
     matter."""
-    _compiled_cache.clear()
+    _compile.cache_clear()
 
 
 def test_compile_caches():
@@ -178,6 +177,24 @@ class TestHappyPath:
         assert len(v) == 1
         assert "good" in v[0].message
 
+    def test_advisories_cannot_crowd_out_blocking_matches(self):
+        advisories = [
+            {"id": f"notice-{i}", "regex": "marker", "severity": "low"}
+            for i in range(_MAX_VIOLATIONS_PER_FILE)
+        ]
+        critical = {"id": "block", "regex": "marker", "severity": "critical"}
+        for patterns in (advisories + [critical], [critical] + advisories):
+            with self._patch({"patterns": patterns}):
+                result = self.rule.evaluate(_ctx("marker"))
+            assert result[0].severity.value == "error"
+            assert "block" in result[0].message and "marker" not in result[0].message
+            assert len(result) == _MAX_VIOLATIONS_PER_FILE + 1
+            assert "truncated" in result[-1].message
+        with self._patch({"patterns": advisories}):
+            result = self.rule.evaluate(_ctx("marker"))
+        assert len(result) == _MAX_VIOLATIONS_PER_FILE
+        assert all(v.severity.value == "warning" for v in result)
+
     def test_caps_violations_per_file(self, monkeypatch):
         # Hit more than _MAX_VIOLATIONS_PER_FILE distinct rules → cap kicks in
         monkeypatch.setenv("AGENTCHUTE_LICENSE_KEY", "ac_team_test")
@@ -213,3 +230,12 @@ class TestHappyPath:
         )
         with self._patch(feed):
             assert self.rule.evaluate(_ctx("nothing matching here")) == []
+
+
+def test_retained_patterns_are_bounded_across_snapshot_updates():
+    from agentlint.feeds import MAX_PATTERNS
+
+    for n in range(MAX_PATTERNS + 5):
+        assert _compile(f"example_{n}", "rotating")
+    assert _compile.cache_info().currsize <= MAX_PATTERNS
+    assert _compile("example_0", "rotating").fullmatch("example_0")

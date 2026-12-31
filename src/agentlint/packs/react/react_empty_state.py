@@ -82,8 +82,12 @@ def _visible_tag(tag: Node, length: bytes | None) -> bool:
     return True
 
 
-def _visible_value(node: Node, length: bytes | None, *, intentional: bool = False) -> bool:
+def _visible_value(
+    node: Node, length: bytes | None, *, intentional: bool = False, depth: int = 0
+) -> bool:
     """Check visible markup. An explicit empty return remains an intentional guard."""
+    if depth > 32:
+        return False
     value = expression(node)
     if value.type in {"false", "true", "null", "undefined"}:
         return intentional
@@ -94,6 +98,23 @@ def _visible_value(node: Node, length: bytes | None, *, intentional: bool = Fals
             pending.extend(expression(c) for c in child.named_children if c.type != "comment")
             continue
         if child.type in {"false", "true", "null", "undefined"}:
+            continue
+        if child.type == "ternary_expression":
+            condition = child.child_by_field_name("condition")
+            visible_on_empty = all(
+                (length is not None and _nonempty_branch(condition, branch, length))
+                or _visible_value(child.child_by_field_name(field), length, depth=depth + 1)
+                for branch, field in ((True, "consequence"), (False, "alternative"))
+            )
+            if visible_on_empty:
+                return True
+            continue
+        if child.type == "binary_expression" and (op := operator(child)) in {b"&&", b"||"}:
+            left = expression(child.child_by_field_name("left"))
+            if (length is not None and _nonempty_branch(left, op == b"||", length)) or (
+                left.type == ("true" if op == b"&&" else "false")
+            ):
+                pending.append(expression(child.child_by_field_name("right")))
             continue
         if child.type not in {"jsx_element", "jsx_self_closing_element"}:
             return True
@@ -226,7 +247,10 @@ def _callback_can_hide_rows(call: Node) -> bool:
     """An inline mapper can discard every row even after a length check."""
     args = call.child_by_field_name("arguments")
     callback = _first_code(args)
-    if not callback or callback.type not in {"arrow_function", "function_expression"}:
+    if not callback:
+        return False
+    callback = expression(callback)
+    if callback.type not in {"arrow_function", "function_expression"}:
         return False
     body = callback.child_by_field_name("body")
     if body.type == "statement_block" and not _always_returns(body):

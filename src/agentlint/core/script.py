@@ -116,7 +116,8 @@ def _declaration_scope(scope: Node, declaration: Node) -> Node:
     """A var declaration escapes a loop or block to its enclosing function."""
     kind = declaration.child_by_field_name("kind")
     if declaration.type == "variable_declaration" or kind and kind.text == b"var":
-        while scope.parent and scope.type not in FUNCTIONS:
+        # Parameter initializers are evaluated outside the body var scope.
+        while scope.parent and scope.parent.type not in FUNCTIONS:
             scope = scope.parent
     return scope
 
@@ -149,6 +150,8 @@ class ScriptFacts:
         self._aliases: dict[tuple[Node, bytes], tuple[Node | None, bytes]] = {}
         self._changes: dict[tuple[Node | None, bytes], list[int]] = defaultdict(list)
         self.identifiers: dict[bytes, list[Node]] = defaultdict(list)
+        aliases = []
+        mutations = []
         pending = [(root, root)]
         while pending:
             node, scope = pending.pop()
@@ -183,11 +186,10 @@ class ScriptFacts:
                 for name, _ in _bindings(pattern):
                     owner = _declaration_scope(scope, node.parent)
                     self.constants[owner, name] = expression(value) if constant and value else None
-                    # Only aliases declared so far can participate. Resolve each
-                    # link once and share a single mutation history in both directions.
-                    if constant and value and (target := _receiver(value)):
-                        origin = self.scope(target, target.text), target.text
-                        self._aliases[owner, name] = self._aliases.get(origin, origin)
+                    # Mutable bindings and destructured properties can share
+                    # a receiver too. Copy-producing calls have no receiver.
+                    if value and (target := _receiver(value)):
+                        aliases.append(((owner, name), target))
             elif node.type == "call_expression":
                 callee = node.child_by_field_name("function")
                 if callee and callee.type == "member_expression":
@@ -196,24 +198,40 @@ class ScriptFacts:
                     if method.text == b"map":
                         self.calls.append((method, target))
                     elif method.text in {b"pop", b"shift", b"splice"}:
-                        self._invalidate(target)
+                        mutations.append(target)
             elif node.type in {"assignment_expression", "augmented_assignment_expression"}:
-                self._invalidate(node.child_by_field_name("left"))
+                mutations.append(node.child_by_field_name("left"))
             elif node.type == "update_expression" or (
                 node.type == "unary_expression" and operator(node) == b"delete"
             ):
-                self._invalidate(node.child_by_field_name("argument"))
+                mutations.append(node.child_by_field_name("argument"))
             pending.extend((c, scope) for c in reversed(node.named_children))
+
+        # Functions can refer to declarations that appear later in the file.
+        # Resolve after indexing, then combine mutation histories in both directions.
+        for alias, target in aliases:
+            origin = self._owner((self.scope(target, target.text), target.text))
+            if origin != alias:
+                self._aliases[alias] = origin
+        for node in mutations:
+            self._invalidate(node)
+
+    def _owner(self, key):
+        while key in self._aliases:
+            parent = self._aliases[key]
+            self._aliases[key] = self._aliases.get(parent, parent)
+            key = self._aliases[key]
+        return key
 
     def _invalidate(self, node: Node):
         if target := _receiver(node):
             key = self.scope(target, target.text), target.text
-            self._changes[self._aliases.get(key, key)].append(node.start_byte)
+            self._changes[self._owner(key)].append(node.start_byte)
 
     def changes(self, scope: Node | None, name: bytes) -> list[int]:
-        """All known changes to the same receiver, through any const alias."""
+        """All known changes to the same receiver, through any known alias."""
         key = scope, name
-        return self._changes.get(self._aliases.get(key, key), [])
+        return self._changes.get(self._owner(key), [])
 
     def scope(self, node: Node, name: bytes) -> Node | None:
         scope = node.parent

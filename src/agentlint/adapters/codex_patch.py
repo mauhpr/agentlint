@@ -8,133 +8,19 @@ import re
 from dataclasses import replace
 from pathlib import Path
 
+from agentlint.adapters.patch_diagnostics import PatchError
+from agentlint.adapters.patch_diagnostics import redacted_excerpt as _excerpt
+from agentlint.core.analysis import FileAnalysis
 from agentlint.core.models import EditCounts, FileMove
 from agentlint.models import HookEvent, RuleContext
 from agentlint.session import edit_key, remember_edit
 from agentlint.utils.git import snapshot_counts
-from agentlint.utils.paths import MAX_FILE_BYTES, is_safe_path, read_snapshot
+from agentlint.utils.paths import MAX_FILE_BYTES, read_snapshot
 
 MAX_PATCH_BYTES = 2_000_000
 MAX_FILES = 200
-
-
-_SECRETISH_RE = re.compile(
-    r"(?i)\b(?:api[_-]?key|token|secret|passw(?:or)?d|bearer|authorization)\b\S*\s*[:=]?\s*\S+"
-    r"|[A-Za-z0-9_\-+/]{24,}"
-)
-_EXCERPT_CHARS = 120
-_CREDENTIAL_LABEL_RE = re.compile(
-    r"(?i)\b(?:api[_-]?key|token|secret|passw(?:or)?d|bearer|authorization)\b"
-)
-_GIT_OID = r"(?:[0-9a-f]{64}|[0-9a-f]{40})\b"
-_TYPED_GIT_RE = re.compile(
-    r"(?i)\b(?:commit(?:[_ -]?(?:sha|hash|id))?|(?:base|head)[_-]?(?:commit|sha)"
-    r'|git[_ -]?(?:sha|hash))[\s"\']*[:=]?[\s"\'`]*(' + _GIT_OID + ")"
-)
-_GIT_COMMAND_RE = re.compile(
-    r"(?i)\bgit\s+(?:show|log|diff|rev-parse|cat-file\s+-e)\s+("
-    + _GIT_OID
-    + r")(?:\.{2,3}("
-    + _GIT_OID
-    + "))?"
-)
-
-
-def _excerpt(text: str) -> str:
-    """Return a short single-line excerpt with credential-like values masked."""
-    text = text.strip()
-    public_ids = {
-        match.span(group)
-        for pattern in (_TYPED_GIT_RE, _GIT_COMMAND_RE)
-        for match in pattern.finditer(text)
-        for group in range(1, len(match.groups()) + 1)
-        if match.group(group) is not None
-        and not _CREDENTIAL_LABEL_RE.search(text[: match.start(group)])
-    }
-    text = _SECRETISH_RE.sub(
-        lambda match: match.group() if match.span() in public_ids else "[redacted]",
-        text,
-    )
-    if len(text) > _EXCERPT_CHARS:
-        text = text[: _EXCERPT_CHARS - 1] + "\u2026"
-    return text
-
-
-class PatchError(ValueError):
-    """A patch could not be fully inspected; do not silently allow a partial check.
-
-    Location details are optional so envelope-level failures stay simple, while
-    hunk failures can name the file, hunk, repeated context and candidate lines.
-    """
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        path: str | None = None,
-        hunk: int | None = None,
-        reason: str | None = None,
-        excerpt: str | None = None,
-        candidate_lines: list[int] | None = None,
-    ):
-        super().__init__(message)
-        self.message = message
-        self.path = path
-        self.hunk = hunk
-        self.reason = reason
-        self.excerpt = excerpt
-        self.candidate_lines = candidate_lines or []
-
-    @property
-    def line(self) -> int | None:
-        return self.candidate_lines[0] if self.candidate_lines else None
-
-    def describe(self) -> str:
-        """Human-readable message including every known location detail."""
-
-        if self.reason == "boundary" and self.path and is_safe_path(self.path):
-            return (
-                "For disposable scratch output use Bash (exec_command), "
-                "e.g. `printf '%s' data > /tmp/diagnostic.txt`. "
-                f"apply_patch stays inside the checkout. {self.path}: {self.message}"
-            )
-        if self.path is None:
-            return self.message
-        where = f"{self.path}" + (f" hunk {self.hunk}" if self.hunk else "")
-        text = f"{where}: {self.message}"
-        if self.excerpt:
-            text += f" (context starts with: `{self.excerpt}`)"
-        if len(self.candidate_lines) > 1:
-            shown = ", ".join(str(n) for n in self.candidate_lines[:10])
-            more = "" if len(self.candidate_lines) <= 10 else ", \u2026"
-            text += f"; matches at lines {shown}{more}"
-        return text
-
-    def correction(self) -> str:
-        if self.reason == "ambiguous":
-            return (
-                "Use an `@@ def name(...):` or `@@ class Name:` anchor for the containing "
-                "Python scope, or add unique surrounding context so the hunk matches once. "
-                "Other anchors only skip matches before their anchor line."
-            )
-        if self.reason == "boundary":
-            correction = (
-                "AgentLint's selected project is an inspection boundary; OS writable roots "
-                "do not expand it. Keep the patch inside the named project, or have the human "
-                "align the hook's --project-dir with the intended workspace."
-            )
-
-            if self.path and is_safe_path(self.path):
-                correction += " Use shell redirection for disposable scratch files only."
-            return correction
-        if self.reason == "read":
-            return "Re-read the named input file and check its existence, encoding and read permissions."
-        if self.reason in {"missing", "anchor-missing"}:
-            return (
-                "Re-read the file; the hunk context (or anchor) must match the current "
-                "content exactly, in order after any previous hunk."
-            )
-        return "Use a supported, unambiguous patch; no files were changed by AgentLint."
+# A tiny patch can refer to hundreds of large source files.
+MAX_EXPANDED_BYTES = 40_000_000
 
 
 def _path(value: str, root: Path, directory: Path) -> Path:
@@ -326,7 +212,7 @@ def _post_counts(
     return 0, len(before.splitlines())
 
 
-def patch_contexts(context: RuleContext) -> list[RuleContext]:
+def patch_contexts(context: RuleContext, *, pending_edits: dict | None = None) -> list[RuleContext]:
     """Inspect all add/update/delete/rename targets, including both sides of a move."""
     patch = context.tool_input.get("command")
     if not isinstance(patch, str) or "\0" in patch:
@@ -353,6 +239,7 @@ def patch_contexts(context: RuleContext) -> list[RuleContext]:
     key = edit_key(context, hashlib.sha256(patch.encode()).hexdigest())
     saved = cache.get(key, {})
     pending = {}
+    expanded_bytes = 0
     contexts: list[RuleContext] = []
     seen: set[Path] = set()
     i = 1
@@ -387,6 +274,7 @@ def patch_contexts(context: RuleContext) -> list[RuleContext]:
                 file_content_before=before,
                 file_move=move,
                 edit_counts=counts,
+                analysis=FileAnalysis(snapshot=context.analysis.snapshot),
             )
         )
 
@@ -435,9 +323,20 @@ def patch_contexts(context: RuleContext) -> list[RuleContext]:
             after = "" if action == "Delete" else _read(destination)
         # Pair the operation once. A move has two policy targets but only one
         # preview, one result and one set of attributable hunks.
-        checksum = hashlib.sha256(after.encode()).hexdigest()
+        encoded = after.encode()
+        if len(encoded) > MAX_FILE_BYTES:
+            raise PatchError("File exceeds the patch inspection size limit", path=str(destination))
+        expanded_bytes += len(encoded) + len(before.encode("utf-8") if before else b"")
+        if expanded_bytes > MAX_EXPANDED_BYTES:
+            raise PatchError(
+                f"Combined before and after files exceed the {MAX_EXPANDED_BYTES:,}-byte patch inspection budget",
+                path=str(path),
+                reason="budget",
+            )
+        checksum = hashlib.sha256(encoded).hexdigest()
         counts = None
         observed = None
+        net_change = None
         moving = destination != path
         previous = saved.get(str(path), {})
         if pre:
@@ -446,6 +345,7 @@ def patch_contexts(context: RuleContext) -> list[RuleContext]:
             counts = "unknown"
         elif previous.get("observed") == checksum:
             counts = previous["added"], previous["removed"]
+            net_change = previous.get("net_change")
             if "snapshot" in previous:
                 observed = tuple(previous["snapshot"])
         else:
@@ -453,6 +353,8 @@ def patch_contexts(context: RuleContext) -> list[RuleContext]:
             counts = _post_counts(action.lower(), path, body, before, after, matched)
             if moving and before is not None and not matched:
                 observed = snapshot_counts(before, after)
+                if observed is None:
+                    net_change = len(after.splitlines()) - len(before.splitlines())
         if context.tool_use_id and isinstance(counts, tuple):
             # Retain only counts and a digest. Re-evaluate all policies on redelivery.
             pending[str(path)] = {
@@ -460,6 +362,8 @@ def patch_contexts(context: RuleContext) -> list[RuleContext]:
                 "added": counts[0],
                 "removed": counts[1],
             }
+            if net_change is not None:
+                pending[str(path)]["net_change"] = net_change
             if observed:
                 pending[str(path)]["snapshot"] = observed
 
@@ -467,12 +371,24 @@ def patch_contexts(context: RuleContext) -> list[RuleContext]:
             added, removed = (
                 _hunk_counts(body) if pre else counts if isinstance(counts, tuple) else (None, None)
             )
-            move = FileMove(str(path), str(destination), before, after, added, removed, observed)
+            move = FileMove(
+                str(path),
+                str(destination),
+                before,
+                after,
+                added,
+                removed,
+                observed,
+                net_change,
+            )
             emit(path, before, "", "delete", counts, move)
             emit(destination, None, after, "add", counts, move)
         else:
             emit(path, before, after, action.lower(), counts)
-    if pending:
+    if pre and pending_edits is not None:
+        if pending:
+            pending_edits[key] = pending
+    elif pending:
         remember_edit(cache, key, pending)
     else:
         cache.pop(key, None)

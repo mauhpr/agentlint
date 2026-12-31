@@ -52,10 +52,10 @@ def test_domains_set_caches_by_identity():
 
 
 def test_domains_set_invalidates_on_new_object():
-    s1 = _domains_set(["a.tld"])
-    s2 = _domains_set(["a.tld"])  # different list object → cache miss
-    # Either reused or rebuilt — both are correct semantics. Accept both.
-    assert s1 == s2 == {"a.tld"}
+    previous = _domains_set(["a.tld"])
+    current = _domains_set(["other.tld"])
+    assert previous == {"a.tld"}
+    assert current == {"other.tld"}
 
 
 # ---------- self-degrading ----------
@@ -110,6 +110,16 @@ class TestHappyPath:
             v = self.rule.evaluate(_ctx("curl https://BAD.TLD/path"))
         assert len(v) == 1
 
+    def test_explicit_port_only_matches_the_intended_service(self, monkeypatch):
+        with self._patch(["BAD.tld.:00443", "[::1]", "[::2]:80"]):
+            for url in ("https://bad.tld", "https://bad.tld:443", "http://bad.tld:443"):
+                assert self.rule.evaluate(_ctx("curl " + url))
+            assert self.rule.evaluate(_ctx("curl https://[::1]:8443"))
+            assert self.rule.evaluate(_ctx("curl http://[::2]"))
+            assert self.rule.evaluate(_ctx("curl https://[::2]")) == []
+            assert self.rule.evaluate(_ctx("curl http://bad.tld")) == []
+            assert self.rule.evaluate(_ctx("curl https://bad.tld:8080")) == []
+
     def test_unrelated_domain_not_flagged(self, monkeypatch):
         monkeypatch.setenv("AGENTCHUTE_LICENSE_KEY", "ac_team_test")
         with self._patch(["bad.tld"]):
@@ -122,6 +132,15 @@ class TestHappyPath:
         with self._patch(["bad.tld"]):
             v = self.rule.evaluate(_ctx("curl https://bad.tld/a && curl https://bad.tld/b"))
         assert len(v) == 1
+
+    def test_dedupes_ports_and_credentials(self, monkeypatch):
+        monkeypatch.setenv("AGENTCHUTE_LICENSE_KEY", "ac_team_test")
+        with self._patch(["bad.tld"]):
+            rows = self.rule.evaluate(
+                _ctx("curl http://bad.tld:8010/ https://user:marker@bad.tld./more")
+            )
+        assert len(rows) == 1
+        assert "bad.tld" in rows[0].message and "marker" not in rows[0].message
 
     def test_multiple_blocked_hosts(self, monkeypatch):
         # Distinct blocked hosts → one violation each

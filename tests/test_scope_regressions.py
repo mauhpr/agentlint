@@ -63,6 +63,12 @@ def test_commonjs_repeated_local_names_require_linear_scope_lookups(monkeypatch)
         ("data = {'tool': 1}", ["tool"]),
         ("def f() -> 'tool': pass", []),
         ("__all__=['tool']", []),
+        ("__all__=[]\n__all__.append('tool')", []),
+        ("__all__=[]\n__all__.extend(['other','tool'])", []),
+        ("__all__=[]\n__all__.extend(('other','tool'))", []),
+        ("others=[]\nothers.append('tool')", ["tool"]),
+        ("__all__=[]\n__all__.append('tool extra')", ["tool"]),
+        ("__all__=[]\n__all__.extend(['tool.child'])", ["tool"]),
         ("__all__: list[str] = ['tool']", []),
         ("__all__ = []\n__all__ += ['tool']", []),
         ("def f(x: tool): return x", []),
@@ -202,3 +208,42 @@ def test_mutating_original_invalidates_guard_on_alias_only(value, expected, acti
     )
     assert bool(ReactEmptyState().evaluate(context)) is expected
     assert bool(context.analysis.verified) is not expected
+
+
+@pytest.mark.parametrize("ext", ["js", "tsx"])
+def test_function_body_declarations_never_hide_outer_parameter_initializers(ext):
+    prefix = 'import {clock} from "time"; '
+    for kind in ("var", "let", "const"):
+        local = f"if(ok) {{ {kind} clock = 1 }} return x"
+        assert _find_unused(f"module.{ext}", prefix + "function f(x=clock()){" + local + "}") == []
+    assert _find_unused(
+        f"module.{ext}", prefix + "function f(x){if(x){var clock=1}return clock}"
+    ) == ["clock"]
+
+
+@pytest.mark.parametrize("ext", ["jsx", "tsx"])
+@pytest.mark.parametrize(
+    "binding,guard,mutation",
+    [
+        ("const {items} = props", "items", "props.items.pop()"),
+        ("const {items: rows} = props", "props.items", "rows.splice(0)"),
+        ("const {items: rows = []} = props", "props.items", "rows.splice(0)"),
+        ("const {items = []} = props", "props.items", "items.splice(0)"),
+        ("const {...rest} = props", "props.items", "rest.items.pop()"),
+        ("let rows = props.items", "props.items", "rows.pop()"),
+        ("const rows = props.items; const copy = rows", "rows", "copy.pop()"),
+    ],
+)
+def test_destructured_and_mutable_receivers_share_known_mutations(ext, binding, guard, mutation):
+    code = f"function List(props) {{ {binding}; if(!{guard}.length) return <p>Empty</p>; {mutation}; return {guard}.map(render) }}"
+    problems, gaps = scan(code, ext)
+    assert problems and not gaps
+
+
+@pytest.mark.parametrize("decl_first", [True, False])
+def test_later_bound_receivers_do_not_hide_mutations(decl_first):
+    declaration = "const items = [1]; const alias = items; "
+    app = "function View(){const copy=alias;copy.pop();return items.map(x=><p>{x}</p>)}"
+    code = declaration + app if decl_first else app + declaration
+    assert scan(code)[0]
+    assert not scan(code.replace("pop", "reverse"))[0]

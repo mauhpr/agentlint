@@ -291,3 +291,30 @@ def test_invalid_sdk_input_object_is_incomplete(tmp_path):
     result = OpenAIAgentsAdapter().evaluate_tool_call("Bash", ["private-marker"], str(tmp_path))
     assert result["decision"] == "incomplete"
     assert "private-marker" not in str(result)
+
+
+@pytest.mark.parametrize("alias", ["cmd", "command"])
+def test_explicit_tool_mapping_is_authoritative(fake_sdk, tmp_path, alias):
+    guard = OpenAIAgentsAdapter().tool_input_guardrail(
+        "Bash", arguments={"command": "operation"}, project_dir=str(tmp_path)
+    )
+    assert _call(guard, {alias: "pwd"}).kind == "reject"
+    assert _call(guard, {"operation": "pwd"}).kind == "allow"
+    assert _call(guard, {"operation": "pwd", alias: "pwd"}).kind == "allow"
+
+
+def test_unselected_edit_shape_needs_no_alias(fake_sdk, tmp_path):
+    guard = OpenAIAgentsAdapter().tool_input_guardrail(
+        "Edit",
+        arguments={
+            "file_path": "where",
+            "old_string": "before",
+            "new_string": "after",
+            "content": "body",
+        },
+        project_dir=str(tmp_path),
+    )
+    (tmp_path / "file.py").write_text("x=0\n")
+    assert _call(guard, {"where": "file.py", "body": "x=1\n"}).kind == "allow"
+    assert _call(guard, {"where": "file.py", "before": "x=0", "after": "x=1"}).kind == "allow"
+    assert _call(guard, {"where": "file.py", "content": "x=2\n"}).kind == "reject"

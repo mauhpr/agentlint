@@ -240,8 +240,10 @@ def main():
         try:
             engines = (args.engine, args.baseline)
             resolvers = (args.plugin, args.baseline_plugin)
-            if args.engine.samefile(args.baseline) or any(
-                engine.samefile(resolver) for engine in engines for resolver in resolvers
+            if (
+                args.engine.samefile(args.baseline)
+                or args.plugin.samefile(args.baseline_plugin)
+                or any(engine.samefile(resolver) for engine in engines for resolver in resolvers)
             ):
                 cli.error("Use distinct engines and separate plugin resolvers for --check.")
         except OSError:

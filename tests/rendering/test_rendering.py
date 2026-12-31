@@ -22,7 +22,7 @@ BLANK = OBSERVATIONS["blank"]
 def test_recording_matches_inputs():
     assert OBSERVATIONS["sha256"] == hashlib.sha256(RAW.encode()).hexdigest()
     assert COMPONENTS.keys() == BLANK.keys()
-    assert len(COMPONENTS) == len(set(COMPONENTS.values())) == 60
+    assert len(COMPONENTS) == len(set(COMPONENTS.values())) == 76
     assert len(STATES) == 12
     for name, vector in BLANK.items():
         assert len(vector) == len(STATES) and set(vector) <= {".", "B"}, name
@@ -51,9 +51,17 @@ def test_alias_mutation_changes_only_singleton_views():
         ("wrapped-receiver", "wrapped-copy"),
         ("chain-mutation", "chain-copy"),
         ("var-shadow", "var-guard"),
+        ("conditional-direct", "conditional-length"),
+        ("conditional-child", "fixed-sibling"),
+        ("nullable-child", "nonnullable-child"),
+        ("optional-hidden", "length-hidden"),
+        ("parenthesized-null", "parenthesized-visible"),
+        ("destructured-alias", "destructured-reverse"),
+        ("mutable-alias", "mutable-copy"),
+        ("late-pop", "late-reverse"),
     ],
 )
-def test_alias_and_binding_mutations_have_browser_witnesses(alias, copy):
+def test_mutations_and_conditional_content_have_browser_witnesses(alias, copy):
     assert "B" in BLANK[alias]
     assert set(BLANK[copy]) == {"."}
 
@@ -69,5 +77,7 @@ def test_react_empty_state_matches_rendered_text(name, tmp_path):
     findings = ReactEmptyState().evaluate(context)
     assert not context.analysis.diagnostics
     witnesses = [state for state, marker in zip(STATES, BLANK[name], strict=True) if marker == "B"]
+    if witnesses:
+        assert not context.analysis.verified
     expected = ["react-empty-state"] if witnesses else []
     assert [finding.rule_id for finding in findings] == expected, f"blank inputs: {witnesses}"

@@ -15,6 +15,7 @@ from agentlint.ci_changes import _git
 from agentlint.evidence import (
     _parse_age,
     _passed,
+    applies_to_revision,
     command_id,
     git_head,
     receipt_command_id,
@@ -22,7 +23,13 @@ from agentlint.evidence import (
     scope_id,
 )
 from agentlint.review_store import evidence_keys
-from agentlint.runners import identify_runner, runner_operations, selection_detail, selection_limit
+from agentlint.runners import (
+    identify_runner,
+    runner_operations,
+    selection_detail,
+    selection_limit,
+    suite_words,
+)
 from agentlint.verification import ProjectChanges
 
 REASONS = {
@@ -124,12 +131,12 @@ def _observation(row: dict, command: str, reason: str | None, oldest: float) -> 
     ):
         revision = None
     capture = row.get("capture")
-    words = shlex.split(command)
+    words = suite_words(command)
     limit, option = selection_detail(words)
     if reason == "filtered":
         observed = row.get("command")
         if isinstance(observed, str) and _extended(command, observed):
-            limit, option = selection_detail(shlex.split(observed))
+            limit, option = selection_detail(suite_words(observed))
         limit = limit or "filtered"
     if row["kind"] == "test-run" and _passed(row):
         result = "passed"
@@ -242,7 +249,7 @@ class Proof:
         """Check scope before revealing anything about the result."""
         if row["repo"] != self.root:
             return "other_worktree"
-        if row.get("git_sha") != self.revision:
+        if not applies_to_revision(row, self.revision):
             return "stale_commit" if row.get("git_sha") else "unknown_inputs"
         if row["_created_ts"] < self.oldest:
             return "expired"
@@ -328,6 +335,8 @@ class Proof:
                     else "unknown",
                     row,
                 )
+            if limit := selection_limit(suite_words(command)):
+                return result(limit, row)
             stamps = row.get("project_snapshots")
             if (
                 not isinstance(stamps, dict)

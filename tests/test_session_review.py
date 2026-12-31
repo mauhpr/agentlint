@@ -547,3 +547,85 @@ def test_impact_committed_write_and_adapter_isolation(repo):
         ["--session-id", "current", "--agent-id", ""],
     ):
         assert "session" in cli(repo, "impact", *flags, code=1)
+
+
+def test_fresh_checkout_overlaps_activity_only_after_rules(repo, monkeypatch):
+    from threading import Event
+
+    from agentlint import activity
+    from agentlint import cli as commands
+
+    capture = review_store.baseline
+    evaluate = commands._evaluate_tool_call
+    observed = Event()
+    started = Event()
+    done = []
+    order = []
+
+    def rules(*args, **kwargs):
+        result = evaluate(*args, **kwargs)
+        order.append("rules")
+        return result
+
+    def read(*args, **kwargs):
+        order.append("checkout")
+        started.set()
+        done.append(observed.wait(timeout=3))
+        return capture(*args, **kwargs)
+
+    def observe(*args, **kwargs):
+        if not observed.is_set():
+            assert started.wait(timeout=3)
+            observed.set()
+        order.append("activity")
+
+    monkeypatch.setattr(commands, "_evaluate_tool_call", rules)
+    monkeypatch.setattr(review_store, "baseline", read)
+    monkeypatch.setattr(activity, "observe", observe)
+    (repo / "untouched.py").write_text("old = 1\n")
+    for _ in range(2):
+        assert "deny" in hook(repo, "PreToolUse", "Bash", dict(command="cp a b"))
+    assert order == ["rules", "checkout", "activity", "rules", "activity"]
+    assert done == [True]
+    assert summary(repo)["files"]["preexisting"] == 1
+
+
+def test_worker_unavailable_keeps_serial_baseline_and_block(repo, monkeypatch):
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("cannot start worker")
+
+    monkeypatch.setattr(ThreadPoolExecutor, "submit", unavailable)
+    (repo / "start.py").write_text("edited = 2\n")
+    assert "deny" in hook(repo, "PreToolUse", "Bash", dict(command="cp a b"))
+    assert summary(repo)["files"]["preexisting"] == 1
+
+
+def test_prepared_baseline_cannot_cross_worktrees_or_replace_sibling(repo, monkeypatch):
+    from concurrent.futures import Future
+
+    prepared = Future()
+    prepared.set_result({"status": "unavailable", "files": {}})
+    monkeypatch.setenv("AGENTLINT_SESSION_ID", "shared")
+    root = str(repo)
+    with review_store.update(root, before=True, prepared=(root + "-elsewhere", prepared)) as data:
+        data["sibling"] = True
+    with review_store.update(root, before=True, prepared=(root, prepared)) as data:
+        data["caller"] = True
+    scope, row = review_store.read(root, session_id="shared")
+    assert scope.status == "complete" and row == {"sibling": True, "caller": True}
+
+
+def test_failed_checkout_worker_finishes_without_changing_denial(repo, monkeypatch):
+    from threading import current_thread
+
+    workers = []
+
+    def fail_capture(*args, **kwargs):
+        workers.append(current_thread())
+        raise OSError("private-checkout-marker")
+
+    monkeypatch.setattr(review_store, "baseline", fail_capture)
+    reply = hook(repo, "PreToolUse", "Bash", dict(command="cp a b"))
+    assert "deny" in reply and "no-bash-file-write" in reply
+    assert "private-checkout-marker" not in reply
+    assert len(workers) == 1 and not workers[0].is_alive()

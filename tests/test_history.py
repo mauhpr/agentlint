@@ -353,3 +353,34 @@ def test_origin_numbering_is_not_silently_repaired():
     data["review_scope"]["stack"]["finding_origins"] = []
     with pytest.raises(ValueError):
         check_summary(data, data["review_scope"])
+
+
+def test_strict_import_preserves_failed_checkout_without_certifying_success():
+    data = report()
+    data["status"] = "incomplete"
+    data["external_checks"] = [
+        dict(status="incomplete", input_status="mismatch", checkout_status="failed"),
+        dict(status="incomplete", input_status="unknown", checkout_status="passed"),
+    ]
+    summary = check_summary(data, data["review_scope"])
+    assert summary["external_checks"] == {"failed": 1, "unverified": 1}
+    assert summary["external_input_issues"] == {"unknown": 1, "mismatch": 1}
+    data["status"] = "passed"
+    with pytest.raises(ValueError):
+        check_summary(data, data["review_scope"])
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        dict(status="passed", checkout_status="failed"),
+        dict(status="incomplete", checkout_status="failed"),
+        dict(status="incomplete", input_status="unknown", checkout_status="filtered"),
+        dict(status="incomplete", input_status="mismatch", checkout_status=True),
+    ],
+)
+def test_strict_import_rejects_inconsistent_checkout_status(invalid):
+    data = report()
+    data.update(status="incomplete", external_checks=[invalid])
+    with pytest.raises(ValueError):
+        check_summary(data, data["review_scope"])

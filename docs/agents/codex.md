@@ -84,7 +84,11 @@ A patch is denied if it:
 - touches a path outside the project, including through a symlink;
 - has a missing or ambiguous hunk, or an unsupported envelope;
 - overwrites an existing file with an Add or Move operation;
-- exceeds 2 MB, targets a file over 5 MB, or touches more than 200 files.
+- exceeds 2 MB, targets a file over 5 MB, touches more than 200 files, or
+  expands to over 40 MB of combined UTF-8 source before and after editing.
+
+The combined limit bounds inspection of small patches against many large files.
+Split such a patch into smaller groups. A move counts the original and result once.
 
 Relative paths resolve against the tool's working directory, bounded by the project directory. A denied ambiguous hunk names the file, the hunk, the repeated context line and the candidate line numbers. A named Python function/class `@@` anchor bounds inspection to that parsed scope; repeated matches inside it still require more context. Other anchors only skip matches before the anchor line. Do not reroute a rejected patch through a shell write.
 
@@ -127,4 +131,4 @@ Only AgentLint entries are removed. `[features].hooks` in `~/.codex/config.toml`
 - **Never observed:** trust the hooks in `/hooks`, confirm `hooks = true` is under `[features]`, and start a fresh Codex session.
 - **Edits not checked:** make sure the matcher includes `apply_patch`. Codex reports `apply_patch`, not `Write`/`Edit`. Rerun `agentlint setup codex` in the scope you use and re-trust.
 - **Patch denied as ambiguous or missing:** follow the line numbers in the denial and preview with `agentlint check-patch`.
-- See [diagnostics](../diagnostics.md) and [offline requirements](../agentchute.md).
+- See [diagnostics](../diagnostics.md) and [offline requirements](../offline.md).

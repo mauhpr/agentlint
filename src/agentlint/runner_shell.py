@@ -131,8 +131,15 @@ def runner_operations(command: str, suites=()) -> list[Operation] | None:
     op = operations[0]
     # A shell can wrap a literal test, including a directory change. Keep
     # the outer spelling so it cannot impersonate an exact project command.
-    if op.binary in {"sh", "bash", "zsh"} and len(op.words) == 3 and op.words[1] in {"-c", "-lc"}:
-        inner = split_operations(op.words[2])
+    words = invocation_words(list(op.words)) or []
+    if (
+        len(words) == 3
+        and words[0].rsplit("/", 1)[-1] in {"sh", "bash", "zsh"}
+        and words[1] in {"-c", "-lc"}
+    ):
+        if any(word.startswith("PYTEST_ADDOPTS=") for word in op.words[:-3]):
+            return None
+        inner = split_operations(words[2])
         if (
             not inner
             or op.separator != "\n"

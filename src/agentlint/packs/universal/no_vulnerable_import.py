@@ -1,40 +1,12 @@
-"""Rule: warn on import/require of a package with active GHSA advisories.
+"""Warn about imports listed in the local advisory snapshot.
 
-Hybrid rule (Phase 19) — sibling to no-vulnerable-version-install.
-Where that one matches *pinned installs* (and knows the version), this
-one matches *imports / requires* in source code (which usually have no
-inline version).
-
-The trade-off:
-    The import statement doesn't know the version, so we can't make
-    the same precise "this version is vulnerable" claim. We can only
-    say "this package CURRENTLY has open advisories — verify your
-    locked version is past the fix." That's WARNING severity, not ERROR.
-
-Self-degrading: when AgentChute is not configured, the rule is a no-op.
-The OSS user gets nothing extra; only AgentChute-licensed teams get
-the import-time GHSA cross-reference.
-
-Sourcing: same ``ghsa-vulns`` cloud feed as no-vulnerable-version-install.
-The OSS rule reads the feed once, builds a set of (ecosystem, package)
-tuples, and does O(1) lookups against parsed imports.
-
-Limitations (V0):
-    - Only covers JS/TS (``import`` and ``require``) and Python
-      (``import``, ``from``). Java/Go/Rust import-statement parsing
-      is post-V0.
-    - Doesn't try to resolve relative imports — ``import ./local`` is
-      ignored.
-    - Doesn't dedupe across an Edit + Write of the same file in the
-      same session — the developer might see the warning twice. The
-      Phase 14 dashboard's session-level dedup makes this harmless.
-"""
+An import alone does not establish the installed version. Check the lockfile."""
 
 from __future__ import annotations
 
 import re
-from typing import Any
 
+from agentlint import feeds
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.file_patterns import JS_TS_EXTENSIONS
 
@@ -218,30 +190,7 @@ class NoVulnerableImport(Rule):
         if not imports:
             return []
 
-        # Lazy import: keep cold-start fast for OSS users not on AgentChute.
-        try:
-            from agentlint.agentchute import cloud_feed
-        except ImportError:
-            return []
-
-        feed_data = cloud_feed.get("ghsa-vulns", default={"records": []}, allow_network=False)
-        if not isinstance(feed_data, dict):
-            return []
-        records = feed_data.get("records") or []
-        if not records:
-            return []
-
-        # Build (ecosystem, package) → list of GHSA records
-        index: dict[tuple[str, str], list[dict[str, Any]]] = {}
-        for rec in records:
-            if not isinstance(rec, dict):
-                continue
-            eco = rec.get("ecosystem")
-            pkg = rec.get("package")
-            if not eco or not pkg:
-                continue
-            index.setdefault((eco, pkg.lower()), []).append(rec)
-
+        index = feeds.advisory_index(context.analysis.patch)
         violations: list[Violation] = []
         for ecosystem, name in imports:
             matches = index.get((ecosystem, name)) or []

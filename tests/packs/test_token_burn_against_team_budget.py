@@ -74,7 +74,8 @@ class TestStatusField:
         assert "exceeded" in violations[0].message.lower()
         assert "cached" in violations[0].message.lower()
         assert "will be billed" not in violations[0].message.lower()
-        assert "app.agentchute.com" in violations[0].suggestion
+        assert "snapshot date" in violations[0].suggestion
+        assert "agentchute" not in str(violations[0]).lower()
 
     def test_status_warning_fires_warning(self):
         with _patch_feed({"status": "warning", "percent_used": 85.0}):

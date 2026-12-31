@@ -48,6 +48,9 @@ exclude_docs: |
   /overrides/
   /plans/
 
+not_in_nav: |
+  /agentchute.md
+
 validation:
   nav:
     omitted_files: warn
@@ -86,7 +89,7 @@ nav:
       - Continuous integration: ci.md
       - MCP server: mcp.md
       - Upgrade to AgentLint 3: migration-v3.md
-      - Local execution and migration: agentchute.md
+      - Local execution: offline.md
       - Performance and regression checks: performance.md
       - CLI reference: cli.md
   - Extending AgentLint:

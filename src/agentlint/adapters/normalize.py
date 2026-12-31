@@ -13,7 +13,7 @@ import os
 
 from agentlint.core.models import AgentEvent, HookEvent, NormalizedTool, RuleContext, to_hook_event
 
-_CANONICAL = {
+CANONICAL_TOOLS = {
     NormalizedTool.SHELL.value: "Bash",
     NormalizedTool.FILE_WRITE.value: "Write",
     NormalizedTool.FILE_EDIT.value: "Edit",
@@ -35,12 +35,28 @@ _TOOL_FIELDS = {
 }
 
 
-def unique_fields(entries):
-    """Do not let the JSON decoder choose between multiple tool proposals."""
-    fields = dict(entries)
-    if len(fields) != len(entries):
-        raise ValueError("Duplicate fields make the proposal ambiguous.")
-    return fields
+def completion_payload(stream) -> tuple[dict, bool]:
+    """Keep unambiguous command identity, never choose between duplicate outcomes."""
+    import json
+
+    ambiguous = False
+
+    def read_object(pairs):
+        nonlocal ambiguous
+        fields = {}
+        for key, value in pairs:
+            if key in fields:
+                ambiguous = True
+                fields[key] = None
+            else:
+                fields[key] = value
+        return fields
+
+    raw = json.load(stream, object_pairs_hook=read_object)
+    if ambiguous and isinstance(raw, dict):
+        raw["tool_response"] = {"status": "unknown"}
+        raw.pop("tool_output", None)
+    return raw, ambiguous
 
 
 def native_tool_name(raw: dict) -> str:
@@ -58,7 +74,7 @@ def canonical_tool_call(adapter, tool_name: str, tool_input: dict) -> tuple[str,
     canonical = tool_name
     if tool_name not in _TOOL_FIELDS:
         try:
-            canonical = _CANONICAL.get(adapter.normalize_tool_name(tool_name))
+            canonical = CANONICAL_TOOLS.get(adapter.normalize_tool_name(tool_name))
         except Exception:  # noqa: BLE001 - unknown tools keep their native name
             return tool_name, tool_input
         if canonical is None:
@@ -323,16 +339,20 @@ def host_response(payload: dict) -> dict | None:
 
 def hook_context(platform, event, payload, project_dir, session_state, working_directory):
     """All evaluation paths use the same normalized hook metadata."""
-    project_dir = os.path.abspath(project_dir)
+    project_dir = os.path.realpath(project_dir)
     event = to_hook_event(event)
     content = None
     inputs = payload["tool_input"]
-    if payload["tool_name"] in ("Write", "Edit", "Read"):
+    if payload["tool_name"] in ("Write", "Edit", "Read") or (
+        platform == "mcp" and payload["tool_name"] != "Bash" and "file_path" in inputs
+    ):
         name = inputs.get("file_path")
-        if isinstance(name, str) and name and not os.path.isabs(name):
-            base = working_directory or os.path.abspath(project_dir)
-            inputs = {**inputs, "file_path": os.path.join(base, name)}
-        if event == HookEvent.PRE_TOOL_USE and payload["tool_name"] != "Read":
+        if isinstance(name, str) and name and "\0" not in name:
+            # Select the pack for the physical parent. The target may itself
+            # be a symlink, which proposal validation needs to see.
+            parent, leaf = os.path.split(os.path.join(working_directory or project_dir, name))
+            inputs = {**inputs, "file_path": os.path.join(os.path.realpath(parent), leaf)}
+        if event == HookEvent.PRE_TOOL_USE and payload["tool_name"] in ("Write", "Edit"):
             content = inputs.get("content")
     return RuleContext(
         event=event,

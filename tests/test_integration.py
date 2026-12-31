@@ -158,36 +158,38 @@ class TestEndToEnd:
         assert "AgentLint Session Report" in output["systemMessage"]
 
     def test_circuit_breaker_degrades_after_threshold(self, tmp_path):
-        """After 3 identical blocks from same rule, should degrade to warning."""
-        (tmp_path / "agentlint.yml").write_text("packs:\n  - universal\n")
-        cache_dir = str(tmp_path / "cb_cache")
-        env = {
-            "CLAUDE_SESSION_ID": "test-cb-e2e",
-            "AGENTLINT_CACHE_DIR": cache_dir,
-        }
-
-        for i in range(3):
-            result = self._run_agentlint(
-                ["check", "--event", "PreToolUse"],
-                stdin_data={
-                    "tool_name": "Bash",
-                    "tool_input": {"command": "git push --force origin main"},
-                },
-                project_dir=str(tmp_path),
-                env=env,
-            )
-            assert result.returncode == 0
-            output = json.loads(result.stdout)
-
-            if i < 2:
-                # First 2 fires should block (deny protocol)
-                assert "hookSpecificOutput" in output, f"Fire {i + 1} should block"
-                assert output["hookSpecificOutput"]["permissionDecision"] == "deny"
+        """Strict mode upgrades a hygiene warning until the retry threshold."""
+        (tmp_path / "agentlint.yml").write_text("severity: strict\npacks: [universal]\n")
+        for attempt in range(3):
+            output = self._retry_decision(tmp_path, "pip install requests", attempt)
+            if attempt < 2:
+                assert output["permissionDecision"] == "deny"
+                assert "dependency-hygiene" in output["permissionDecisionReason"]
             else:
-                # 3rd fire should be degraded to warning (additionalContext, not deny)
-                assert "hookSpecificOutput" in output, f"Fire {i + 1} should be degraded to warning"
-                assert "additionalContext" in output["hookSpecificOutput"]
-                assert "permissionDecision" not in output["hookSpecificOutput"]
+                assert "dependency-hygiene" in output["additionalContext"]
+                assert "permissionDecision" not in output
+
+    def test_force_push_retries_remain_blocked(self, tmp_path):
+        (tmp_path / "agentlint.yml").write_text("packs: [universal]\n")
+        for attempt in range(5):
+            output = self._retry_decision(tmp_path, "git push --force origin main", attempt)
+            assert output["permissionDecision"] == "deny"
+            assert "no-force-push" in output["permissionDecisionReason"]
+
+    def _retry_decision(self, tmp_path, command, attempt):
+        result = self._run_agentlint(
+            ["check", "--event", "PreToolUse"],
+            stdin_data={
+                "session_id": "retry-test",
+                "tool_use_id": str(attempt),
+                "tool_name": "Bash",
+                "tool_input": {"command": command},
+            },
+            project_dir=str(tmp_path),
+            env={"AGENTLINT_CACHE_DIR": str(tmp_path / "cache")},
+        )
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)["hookSpecificOutput"]
 
     def test_circuit_breaker_never_degrades_secrets(self, tmp_path):
         """no-secrets should never be degraded by circuit breaker."""

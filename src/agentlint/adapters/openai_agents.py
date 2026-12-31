@@ -189,7 +189,8 @@ agent = Agent(name="builder", tools=[run_shell])
         from agents import ToolGuardrailFunctionOutput
         from agents.decorators import tool_input_guardrail
 
-        from agentlint.adapters.normalize import unique_fields
+        from agentlint.adapters.normalize import canonical_tool_call
+        from agentlint.utils import unique_fields
 
         mapping = arguments or {}
 
@@ -205,8 +206,13 @@ agent = Agent(name="builder", tools=[run_shell])
                 return ToolGuardrailFunctionOutput.reject_content(
                     "Supply one JSON tool input object with unique fields."
                 )
-            tool_input = dict(raw)
+            _, tool_input = canonical_tool_call(self, tool_name, raw)
+            tool_input = dict(tool_input)
             for agentlint_key, tool_key in mapping.items():
+                if tool_key not in raw and agentlint_key in tool_input:
+                    return ToolGuardrailFunctionOutput.reject_content(
+                        "A mapped tool argument is missing."
+                    )
                 if tool_key in raw:
                     if agentlint_key in raw and raw[agentlint_key] != raw[tool_key]:
                         return ToolGuardrailFunctionOutput.reject_content(

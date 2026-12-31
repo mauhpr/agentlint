@@ -40,3 +40,28 @@ def test_scratch_creation_explains_shell_alternative_without_expanding_patch_sco
     context.tool_name = "Bash"
     context.tool_input = {"command": f"printf '%s' data > {path}"}
     assert NoBashFileWrite().evaluate(context) == []
+
+
+@pytest.mark.parametrize("reason", ["missing", "anchor-missing"])
+def test_missing_context_redacts_before_truncation_and_preserves_input(tmp_path, reason):
+    source = tmp_path / "target.py"
+    source.write_text("original = 1\n")
+    marker = "m" * 32
+    missing = f"# {marker} " + "public context " * 12
+    hunk = "@@\n-" + missing if reason == "missing" else f"@@ {missing}\n-original = 1"
+    patch = f"*** Begin Patch\n*** Update File: target.py\n{hunk}\n+new = 2\n*** End Patch"
+    context = RuleContext(
+        event=HookEvent.PRE_TOOL_USE,
+        tool_name="apply_patch",
+        tool_input={"command": patch},
+        project_dir=str(tmp_path),
+    )
+    with pytest.raises(PatchError) as error:
+        patch_contexts(context)
+    detail = error.value
+    assert detail.reason == reason
+    assert marker not in detail.describe()
+    assert detail.excerpt.startswith("# [redacted] public context")
+    assert detail.excerpt.endswith("…") and len(detail.excerpt) == 120
+    assert "Re-read the file" in detail.correction()
+    assert source.read_text() == "original = 1\n"

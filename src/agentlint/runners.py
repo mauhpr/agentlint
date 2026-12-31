@@ -156,6 +156,14 @@ def _positionals(args: list[str], value_options: set[str]):
             yield arg
 
 
+def suite_words(command: str) -> list[str]:
+    """Inspect the same literal runner as live hooks, including shell wrappers."""
+    operations = runner_operations(command)
+    if not operations or len(operations) != 1 or operations[0].separator in {"&", "|", "||", "&&"}:
+        return []
+    return list(operations[0].words)
+
+
 def selection_limit(words: list[str]) -> str | None:
     """Identify options that list or narrow tests, independently of a suite's exit code."""
     return selection_detail(words)[0]
@@ -163,6 +171,8 @@ def selection_limit(words: list[str]) -> str | None:
 
 def selection_detail(words: list[str]) -> tuple[str | None, str | None]:
     """Return only a known selector name. Its argument may contain sensitive data."""
+    if not words or any(word.startswith("PYTEST_ADDOPTS=") for word in words):
+        return "unknown", None
     for word in words:
         option = word.split("=", 1)[0]
         if option in _NON_EXECUTION:
@@ -195,11 +205,30 @@ def selection_detail(words: list[str]) -> tuple[str | None, str | None]:
         flag = arg.split("=", 1)[0].split(":", 1)[0]
         if flag in selectors:
             return "filtered", flag
-    module = args[1:3] == ["-m", "pytest"]
-    if binary in {"pytest", "py.test"} or module:
+    if binary == "go" and args[1:2] == ["test"]:
+        for word in args[2:]:
+            flag = word.partition("=")[0]
+            if flag in {"-c", "-n", "-test.list", "--test.list"}:
+                return "not_executed", flag
+            if flag.lstrip("-") in {
+                "run",
+                "skip",
+                "test.run",
+                "test.skip",
+                "short",
+                "test.short",
+            } and flag.startswith("-"):
+                return "filtered", flag
+    module = args[1:2] == ["-m"] and len(args) >= 3 and re.fullmatch(r"python(3(\.\d+)?)?", binary)
+    runner = args[2] if module else binary
+    if runner in {"pytest", "py.test", "unittest"}:
         for word in args[3 if module else 1 :]:
-            if word.startswith(("-k", "-m")):
-                return "filtered", word[:2]
+            selector = re.match(r"^-[qvxsfb]*([km])", word)
+            if selector and (runner != "unittest" or selector[1] == "k"):
+                return "filtered", "-" + selector[1]
+            option = word.partition("=")[0]
+            if runner != "unittest" and option in {"--ignore", "--ignore-glob"}:
+                return "filtered", option
     return None, None
 
 

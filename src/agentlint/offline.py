@@ -146,6 +146,7 @@ def popen_offline(
     text: bool = False,
     errors: str | None = None,
     deadline: float | None = None,
+    start_new_session: bool = False,
 ) -> subprocess.Popen:
     """Start a literal command only after receiving proof of policy installation."""
     if sys.platform not in {"linux", "darwin"}:
@@ -165,6 +166,7 @@ def popen_offline(
     directory = os.getcwd() if cwd is None else os.fspath(cwd)
     if directory and not os.path.isabs(directory):
         directory = os.path.join(os.getcwd(), directory)
+    isolated = start_new_session or deadline is not None
     reader, writer = os.pipe()
     with os.fdopen(reader, "rb") as status:
         try:
@@ -173,7 +175,7 @@ def popen_offline(
                 cwd="/",
                 env=launch_env,
                 pass_fds=(writer,),
-                start_new_session=deadline is not None,
+                start_new_session=isolated,
                 stdin=stdin,
                 stdout=stdout,
                 stderr=stderr,
@@ -205,7 +207,7 @@ def popen_offline(
             raise OfflineUnavailable(f"Offline execution unavailable: {detail}")
         except BaseException:
             with proc:
-                if deadline is not None:
+                if isolated:
                     stop_group(proc)
                 else:
                     proc.kill()

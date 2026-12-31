@@ -744,3 +744,401 @@ def test_overlapping_stops_do_not_claim_a_commit(repo):
         observation = explain(repo, UNIT)["observation"]
         assert observation["result"] == "cancelled"
         assert observation["revision"] is None
+
+
+def _pass_unit(repo, *, session="active"):
+    hook(repo, UNIT, event="PreToolUse", session=session)
+    hook(repo, UNIT, session=session)
+    assert explain(repo, UNIT)["status"] == "verified"
+
+
+@pytest.mark.parametrize(
+    "outcome", [{"exit_code": 1}, {"status": "cancelled"}, {"status": "skipped"}]
+)
+def test_overlapping_failures_invalidate_pass_but_never_guess_revision(repo, outcome):
+    _pass_unit(repo)
+    for _ in range(2):
+        hook(repo, UNIT, event="PreToolUse")
+    for _ in range(2):
+        hook(repo, UNIT, report=outcome)
+        row = explain(repo, UNIT)
+        assert row["status"] == "unverified"
+        assert row["proof"] is None and row["observation"]["revision"] is None
+        assert not find_receipts(str(repo))
+    _pass_unit(repo)
+
+
+def test_ambiguous_rerun_only_invalidates_possible_start_commits(repo):
+    git = GitRepo().git
+    for name in ("one", "two", "three"):
+        git(repo, "commit", "-qm", name, "--allow-empty")
+        git(repo, "branch", name)
+        _pass_unit(repo)
+    for name in ("one", "two"):
+        git(repo, "switch", "-q", name)
+        hook(repo, UNIT, event="PreToolUse")
+    for _ in range(2):
+        hook(repo, UNIT, result=1)
+    for name in ("one", "two", "three"):
+        git(repo, "switch", "-q", name)
+        assert bool(find_receipts(str(repo))) == (name == "three")
+        assert (explain(repo, UNIT)["status"] == "verified") == (name == "three")
+
+
+@pytest.mark.parametrize("output", [[], ["--json"]])
+def test_evidence_never_combines_results_from_moving_head(repo, monkeypatch, output):
+    from agentlint import proof
+
+    _pass_unit(repo)
+    records = proof.records
+
+    def change_commit(*args):
+        GitRepo().git(repo, "commit", "-qm", "moved", "--allow-empty")
+        yield from records(*args)
+
+    monkeypatch.setattr(proof, "records", change_commit)
+    report = invoke(repo, "evidence", "--explain", "--command", UNIT, *output, exit_code=1)
+    assert "HEAD changed" in report and "verified" not in report
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason"), [(KeyboardInterrupt, "cancelled"), (OSError, "unknown")]
+)
+def test_interrupt_stops_suite_and_revokes_pass(repo, monkeypatch, failure, reason):
+    from unittest.mock import MagicMock
+
+    import agentlint.verification as verification
+
+    _pass_unit(repo)
+    proc = MagicMock()
+    proc.__enter__.return_value = proc
+    proc.stdout.read1.side_effect = failure
+    # Only interrupt the suite. In a checkout with Git filters the initial
+    # input capture also uses the offline launcher and must run normally.
+    runner = MagicMock(spec=verification.offline)
+    runner.popen_offline.return_value = proc
+    monkeypatch.setattr(verification, "offline", runner)
+    verify(repo, UNIT, code=1)
+    runner.popen_offline.assert_called_once()
+    assert runner.popen_offline.call_args.kwargs["start_new_session"]
+    runner.stop_group.assert_called_once_with(proc)
+    proc.__exit__.assert_called_once()
+    assert explain(repo, UNIT)["reason"] == reason
+    assert not find_receipts(str(repo))
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        '"tool_response":{"exit_code":1,"exit_code":0,"stdout":"1 passed"}',
+        '"tool_response":{"exit_code":1},"tool_response":{"exit_code":0}',
+    ],
+)
+def test_duplicate_result_fields_never_create_passing_evidence(repo, response):
+    _pass_unit(repo)
+    hook(repo, UNIT, event="PreToolUse")
+    event = {
+        "tool_name": "Bash",
+        "tool_input": {"command": UNIT},
+        "cwd": str(repo),
+        "session_id": "active",
+        "agent_id": "worker",
+    }
+    payload = json.dumps(event)[:-1] + "," + response + "}"
+    result = CliRunner().invoke(
+        main,
+        ["check", "--adapter", "claude", "--event", "PostToolUse", "--project-dir", str(repo)],
+        input=payload,
+    )
+    assert result.exit_code == 0
+    assert "duplicate" in result.stderr.lower()
+    assert not find_receipts(str(repo))
+    assert explain(repo, UNIT)["reason"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    "partial",
+    [
+        "pytest api -k unit",
+        "bash -lc 'pytest api -k unit'",
+        "bash -lc 'pytest api -qk unit'",
+        "pytest api -qk unit",
+        "env MODE=local pytest api -k unit",
+        "env MODE=local bash -lc 'pytest api -k unit'",
+        "bash -lc 'pytest api --collect-only'",
+        "go test ./... -test.list=HiddenName",
+        "pytest api --ignore=api/integration",
+        "uv run pytest api --ignore-glob api/integration",
+        "env MODE=local python -m pytest --ignore api/integration",
+        "python -m unittest -k smoke",
+        "python3 -m unittest discover -ksmoke",
+        "go test ./... -run TestSmoke",
+        "go test -run=TestSmoke ./...",
+        "go test ./... -skip TestDatabase",
+        "env MODE=local go test ./... -test.run=TestSmoke",
+    ],
+)
+def test_imported_filtered_pass_is_only_an_observation(repo, partial):
+    from agentlint.evidence import command_id
+    from tests.test_project_evidence import statuses
+
+    settings = {
+        "packs": ["universal"],
+        "projects": {"api/": {}},
+        "evidence": {"suites": [{"command": cmd, "projects": ["api"]} for cmd in (UNIT, partial)]},
+    }
+    (repo / "agentlint.yml").write_text(yaml.safe_dump(settings))
+    (repo / "api/test.py").write_text("changed = 1\n")
+    _pass_unit(repo)
+    [path] = receipts_dir().glob("*.json")
+    row = json.loads(path.read_text())
+    assert statuses(json.loads(invoke(repo, "evidence", "--json")))["api"] == "verified"
+    row.update(command=partial, producer="external")
+    if partial.startswith("env"):
+        row.update(command="[redacted]", command_id=command_id(partial))
+    path.write_text(json.dumps(row))
+    data = json.loads(invoke(repo, "evidence", "--explain", "--json", "--command", partial))
+    suite = next(r for r in data["suites"] if r["command"] == partial)
+    reason = (
+        "not_executed" if "--collect-only" in partial or "-test.list" in partial else "filtered"
+    )
+    assert suite["reason"] == data["command_scope"]["reason"] == reason
+    assert suite["proof"] is None and suite["observation"]["selection"] == reason
+    assert statuses(json.loads(invoke(repo, "evidence", "--json")))["api"] == "unverified"
+    assert statuses(json.loads(invoke(repo, "ci", "--format", "json")))["api"] == "unverified"
+
+
+def test_lost_completion_cannot_reuse_prior_suite_success(repo, monkeypatch):
+    from agentlint import verification
+
+    verify(repo)
+    observe = verification.observe_run
+
+    def observe_start_only(context):
+        if context.event == verification.HookEvent.PRE_TOOL_USE:
+            return observe(context)
+        return None
+
+    monkeypatch.setattr(verification, "observe_run", observe_start_only)
+    assert "Unknown test scope" in verify(repo, code=1)
+    assert explain(repo)["reason"] == "unknown"
+    assert not find_receipts(str(repo))
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason"), [(KeyboardInterrupt, "cancelled"), (OSError, "unknown")]
+)
+@pytest.mark.parametrize("phase", ["assessment", "receipt"])
+def test_interrupted_completion_revokes_prior_success(repo, monkeypatch, failure, reason, phase):
+    from agentlint import evidence, verification
+
+    verify(repo)
+    observe = verification.observe_run
+
+    def interrupt_completion(context=None, *args, **kwargs):
+        if phase == "assessment" and context.event == verification.HookEvent.PRE_TOOL_USE:
+            return observe(context)
+        raise failure
+
+    if phase == "assessment":
+        monkeypatch.setattr(verification, "observe_run", interrupt_completion)
+    else:
+        monkeypatch.setattr(evidence, "write_receipt", interrupt_completion)
+    verify(repo, code=1)
+    assert explain(repo)["reason"] == reason
+    assert not find_receipts(str(repo))
+
+
+def test_selection_is_scoped_to_runner_and_does_not_include_arguments():
+    from agentlint.runners import selection_detail
+
+    for command in (
+        "project-check --ignore inputs",
+        "custom -run worker",
+        "go build -run task",
+        "python -m app -k keep",
+    ):
+        assert selection_detail(shlex.split(command)) == (None, None)
+    assert selection_detail(["go", "test", "-list", "HiddenName"]) == ("not_executed", "-list")
+    assert selection_detail(["go", "test", "-test.skip=HiddenName"]) == ("filtered", "-test.skip")
+    assert selection_detail(["python", "-m", "unittest", "-kHiddenName"]) == ("filtered", "-k")
+
+
+def test_unfiltered_wrapped_suite_still_certifies_its_project(repo):
+    command = "bash -lc 'pytest api -q'"
+    config = yaml.safe_load((repo / "agentlint.yml").read_text())
+    config["evidence"]["suites"][1]["command"] = command
+    (repo / "agentlint.yml").write_text(yaml.safe_dump(config))
+    hook(repo, command, event="PreToolUse")
+    hook(repo, command)
+    assert explain(repo, command)["status"] == "verified"
+
+
+def test_stale_session_copies_cannot_hide_overlapping_starts(repo, monkeypatch):
+    from agentlint import cli
+
+    # Both pre hooks loaded their session state before either saved it.
+    with monkeypatch.context() as patches:
+        patches.setattr(cli, "load_session", lambda *args, **kwargs: {})
+        hook(repo, UNIT, event="PreToolUse")
+        GitRepo().git(repo, "commit", "-qm", "second checkout", "--allow-empty")
+        hook(repo, UNIT, event="PreToolUse")
+    for _ in range(2):
+        hook(repo, UNIT)
+        assert explain(repo, UNIT)["status"] == "unverified"
+        assert not find_receipts(str(repo))
+
+
+def test_ambiguous_runs_with_different_project_lists_revoke_each_candidate(repo):
+    git = GitRepo().git
+    git(repo, "branch", "original")
+    _pass_unit(repo)
+    config = yaml.safe_load((repo / "agentlint.yml").read_text())
+    config["evidence"]["suites"][1]["projects"] = ["shared"]
+    (repo / "agentlint.yml").write_text(yaml.safe_dump(config))
+    git(repo, "add", "agentlint.yml")
+    git(repo, "commit", "-qm", "suite reassigned")
+    git(repo, "branch", "other")
+    _pass_unit(repo)
+    for branch in ("original", "other"):
+        git(repo, "switch", "-q", branch)
+        hook(repo, UNIT, event="PreToolUse")
+    for _ in range(2):
+        hook(repo, UNIT, result=1)
+    for branch in ("original", "other"):
+        git(repo, "switch", "-q", branch)
+        row = explain(repo, UNIT)
+        assert row["status"] == "unverified"
+        assert row["observation"]["revision"] is None
+        assert not find_receipts(str(repo))
+
+
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP"])
+def test_termination_stops_child_and_records_cancellation(repo, name):
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    # Both runs have identical suite inputs. The second waits for cancellation.
+    child = "import pathlib,time; pathlib.Path('ready').touch(); time.sleep(1.5); pathlib.Path('orphan').touch()"
+    source = (
+        "import pathlib,subprocess,sys\n"
+        "if pathlib.Path('wait').exists():\n"
+        f"    subprocess.run([sys.executable,'-I','-c',{child!r}],check=True)\n"
+        "print('1 passed')\n"
+    )
+    (repo / "api/test.py").write_text(source)
+    verify(repo)
+    (repo / "wait").touch()
+    signum = getattr(signal, name)
+    with subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "from agentlint.cli import main; main()",
+            "verify",
+            "--project-dir",
+            str(repo),
+            "--",
+            *shlex.split(CHECK),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as proc:
+        limit = time.monotonic() + 12
+        while not (repo / "ready").exists() and time.monotonic() < limit and proc.poll() is None:
+            time.sleep(0.01)
+        assert (repo / "ready").exists(), proc.communicate(timeout=3)
+        proc.send_signal(signum)
+        output = proc.communicate(timeout=5)
+        assert proc.returncode in (-signum, 128 + signum), output
+    assert explain(repo)["reason"] == "cancelled"
+    assert not find_receipts(str(repo))
+    time.sleep(1.6)
+    assert not (repo / "orphan").exists()
+
+
+@pytest.mark.parametrize("outcome", [0, 1])
+def test_normalized_command_with_changed_host_spelling_cannot_borrow_proof(repo, outcome):
+    _pass_unit(repo)
+    hook(repo, UNIT, event="PreToolUse", call="identical")
+    hook(repo, UNIT + "\n", result=outcome, call="identical")
+    row = explain(repo, UNIT)
+    assert row["status"] == "unverified" and not find_receipts(str(repo))
+    assert row["observation"]["revision"] is None
+
+
+def test_verify_signal_handlers_preserve_the_host(monkeypatch):
+    import signal
+    from concurrent.futures import ThreadPoolExecutor
+
+    import click
+
+    from agentlint.cli import _verify_signals
+
+    original = {signal.SIGTERM: signal.SIG_DFL, signal.SIGHUP: signal.SIG_IGN}
+    handlers = original.copy()
+
+    def install(number, handler):
+        previous = handlers[number]
+        handlers[number] = handler
+        return previous
+
+    monkeypatch.setattr(signal, "signal", install)
+    monkeypatch.setattr(signal, "getsignal", handlers.__getitem__)
+
+    def background():
+        with _verify_signals():
+            assert handlers == original
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(background).result()
+    with pytest.raises(click.exceptions.Exit) as stop, _verify_signals():
+        assert handlers[signal.SIGHUP] is signal.SIG_IGN
+        handlers[signal.SIGTERM](signal.SIGTERM, None)
+    assert stop.value.exit_code == 143
+    assert handlers == original
+
+
+def test_pending_runs_cleanup_keeps_sibling_session_and_rejects_corruption(tmp_path, monkeypatch):
+    import sqlite3
+
+    from agentlint import session
+
+    monkeypatch.setenv("AGENTLINT_CACHE_DIR", str(tmp_path))
+    for identity in ("one", "two"):
+        monkeypatch.setenv("AGENTLINT_SESSION_ID", identity)
+        with session.pending_test_runs("repo", "agent", 10, 5) as pending:
+            assert pending == {}
+            pending["pending"] = {"id": identity}
+    session.cleanup_session("one")
+    for identity in ("one", "two"):
+        monkeypatch.setenv("AGENTLINT_SESSION_ID", identity)
+        with session.pending_test_runs("repo", "agent", 11, 5) as pending:
+            assert pending == ({} if identity == "one" else {"pending": {"id": "two"}})
+    with sqlite3.connect(tmp_path / "pending-tests.sqlite3") as db:
+        db.execute("UPDATE runs SET data='[]'")
+    db.close()
+    with (
+        pytest.raises(OSError, match="Invalid pending test state"),
+        session.pending_test_runs("repo", "agent", 12, 5),
+    ):
+        pytest.fail("Corrupt state was treated as a new run")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "pytest || true",
+        'pytest "unterminated',
+        "pytest &",
+        "env PYTEST_ADDOPTS=-kchoice bash -lc 'pytest'",
+        "PYTEST_ADDOPTS=--collect-only pytest",
+    ],
+)
+def test_ambiguous_suite_words_cannot_certify_imported_proof(command):
+    from agentlint.runners import selection_detail, suite_words
+
+    assert selection_detail(suite_words(command)) == ("unknown", None)

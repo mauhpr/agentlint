@@ -58,6 +58,8 @@ def assess_test(context) -> tuple[str, str] | None:
 
 def superseding_gap(context, assessment: TestAssessment, run: ScopedRun | None) -> str | None:
     """Only a completed rerun can invalidate earlier evidence for this command."""
+    if run and run.possible_scopes:
+        return run.gap
     if assessment.result == "passed" or (run and not run.projects):
         return None
     if assessment.result == "unknown":
@@ -292,6 +294,7 @@ def observe_gap(
     exit_code: int | None = None,
     capture: str | None = None,
     observed_result: str | None = None,
+    possible_revisions: tuple[str, ...] = (),
 ) -> None:
     """Store digests and a fixed verdict. A gap is never a passing receipt."""
     from agentlint.session import _session_key
@@ -312,6 +315,7 @@ def observe_gap(
             session_id=_session_key(),
             agent_id=agent_id,
             git_sha=revision,
+            possible_revisions=possible_revisions,
             created_at=datetime.now(UTC).isoformat(),
         ),
     )
@@ -374,6 +378,20 @@ def records(extra_dirs: list[str] | None = None) -> Iterator[dict]:
             yield {**data, "_created_ts": created, "_path": str(path), "_source": source}
 
 
+def applies_to_revision(row: dict, revision: str | None) -> bool:
+    """An ambiguous completion may invalidate a candidate revision, never verify it."""
+    if row.get("git_sha") == revision:
+        return True
+    candidates = row.get("possible_revisions")
+    return bool(
+        revision
+        and row.get("kind") == "test-observation"
+        and not row.get("git_sha")
+        and isinstance(candidates, list)
+        and revision in candidates
+    )
+
+
 def find_receipts(
     repo: str,
     *,
@@ -413,7 +431,7 @@ def find_receipts(
                 if data["kind"] == "test-observation"
                 else scope_id(receipt_command_id(data), data.get("projects"))
             )
-            if isinstance(key, str) and data.get("git_sha") == head:
+            if isinstance(key, str) and applies_to_revision(data, head):
                 invalidated[key] = max(invalidated.get(key, 0), created)
             continue
         if (kind and data["kind"] != kind) or (

@@ -87,7 +87,7 @@ Only `allow` means the preview completed without a blocking violation. `incomple
 
 ### `check_event`
 
-Check any event in AgentLint's normalized form, for frameworks whose tool input does not fit `check_content`.
+Use `check_event` for normalized events and custom tools. A pre-tool event with an unrecognized name reports unknown coverage unless an evaluated rule explicitly selects that tool. Use `Write`, `Edit`, `Bash` or `check_patch` for the corresponding built-in checks. Custom rules receive supplied file text on non-shell events. Only file writes and edits can apply inline exceptions.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
@@ -104,7 +104,7 @@ Returns the same array as `check_content`. Both tools resolve project packs usin
 |-----------|------|---------|-------------|
 | `pack` | string or null | `null` | Only rules from this pack |
 
-Returns every available rule, not only the active ones: all built-in packs, installed rule plugins, the project's `custom_rules_dir`, and cached [AgentChute](agentchute.md) policy rules. Sorted by pack, then id.
+Returns every available rule, not only the active ones: all built-in packs, installed rule plugins, the project's `custom_rules_dir`, and [cached workspace policy](offline.md) rules. Sorted by pack, then id.
 
 ```json
 [

@@ -1,12 +1,12 @@
 """Queue-related Click commands.
 
-Kept outside the main CLI module so queue presentation and lifecycle behavior
-can evolve without adding more responsibilities to ``agentlint.cli``.
+Inspect retained metadata without revealing arbitrary fields from historic events.
 """
 
 from __future__ import annotations
 
 import json
+from collections import deque
 from typing import Any
 
 import click
@@ -15,7 +15,7 @@ import click
 def register_queue_commands(main: Any) -> None:
     """Register the local AgentChute queue command group."""
 
-    @main.group("queue")
+    @main.group("queue", hidden=True)
     def queue_group() -> None:
         """Inspect or retire legacy AgentChute queue data locally."""
 
@@ -36,13 +36,15 @@ def register_queue_commands(main: Any) -> None:
     @queue_group.command("discard-pending")
     @click.option("--yes", is_flag=True, help="Skip confirmation")
     def queue_discard_pending_command(yes: bool) -> None:
-        """Mark pending AgentChute events delivered without uploading them."""
-        from agentlint.agentchute.queue import mark_existing_events_delivered, queue_status
+        """Retire pending entries locally. The original file remains available."""
+        from agentlint.agentchute.queue import mark_existing_events_delivered, pending_snapshot
 
-        status_data = queue_status()
-        if status_data.get("error"):
-            raise click.ClickException(status_data["error"])
-        pending = int(status_data.get("pending", 0) or 0)
+        try:
+            snapshot = pending_snapshot()
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
+        cursor, total, _ = snapshot
+        pending = total - cursor
         if pending <= 0:
             click.echo("AgentChute queue: no pending events.")
             return
@@ -53,7 +55,7 @@ def register_queue_commands(main: Any) -> None:
             click.echo("AgentChute queue unchanged.")
             return
         try:
-            skipped = mark_existing_events_delivered()
+            skipped = mark_existing_events_delivered(expected=snapshot)
         except ValueError as exc:
             raise click.ClickException(str(exc)) from exc
         except OSError as exc:
@@ -61,28 +63,48 @@ def register_queue_commands(main: Any) -> None:
         click.echo(f"AgentChute queue: discarded {skipped} pending event(s) locally.")
 
     @queue_group.command("inspect")
-    @click.option("--last", "last_n", default=5, type=int, help="Show the last N queued events")
+    @click.option(
+        "--last",
+        "last_n",
+        default=5,
+        type=click.IntRange(min=1, max=1000),
+        help="Show the last N queued events",
+    )
     def queue_inspect(last_n: int) -> None:
         """Show privacy-safe queued event summaries."""
         from agentlint.agentchute.queue import _queue_path, _read_lines
+        from agentlint.models import HookEvent
+
+        allowed_events = tuple(e.value for e in HookEvent) + ("AgentLintTest",)
+
+        def summary(raw: str) -> str:
+            try:
+                item = json.loads(raw)
+            except (ValueError, RecursionError):
+                return "poison line: invalid JSON"
+            event = item.get("event") if isinstance(item, dict) else None
+            if not isinstance(event, dict):
+                return "Invalid event envelope."
+            kind = event.get("event")
+            tool = event.get("tool_name")
+            offset = item.get("line_offset")
+            issues = event.get("violations", [])
+            if kind not in allowed_events:
+                kind = "unknown event"
+            if tool not in ("Bash", "Read", "Write", "Edit", "Glob", "Grep", "agentlint"):
+                tool = "other"
+            return (
+                f"{offset if type(offset) is int else '?'}: {kind} {tool} "
+                f"violations={len(issues) if isinstance(issues, list) else '?'}"
+            )
 
         try:
-            lines = _read_lines()
+            lines = deque((summary(line) for line in _read_lines()), maxlen=last_n)
         except ValueError as exc:
             raise click.ClickException(str(exc)) from exc
         if not lines:
             click.echo("Queue is empty.")
             return
-        for raw in lines[-last_n:]:
-            try:
-                item = json.loads(raw)
-            except json.JSONDecodeError:
-                click.echo("poison line: invalid JSON")
-                continue
-            event = item.get("event") or {}
-            click.echo(
-                f"{item.get('line_offset', '?')}: {event.get('event', '?')} "
-                f"{event.get('tool_name', '')} session={item.get('session_key', '')} "
-                f"violations={len(event.get('violations') or [])}"
-            )
+        for line in lines:
+            click.echo(line)
         click.echo(f"Queue file: {_queue_path()}")

@@ -331,3 +331,46 @@ def test_required_checkpoint_blocks_when_its_offline_launcher_is_unavailable(
     assert "Offline execution unavailable" in result.violations[0].message
     assert (repo / "file").read_text() == "uncommitted\n"
     assert not git(repo, "stash", "list").stdout
+
+
+@pytest.mark.parametrize("stage", ["rev-parse", "status", "stash"])
+@pytest.mark.parametrize("failure", ["exit", "timeout", "io"])
+def test_required_checkpoint_never_confuses_git_errors_with_clean_state(
+    repo, monkeypatch, stage, failure
+):
+    from agentlint.config import AgentLintConfig
+    from agentlint.engine import Engine
+    from agentlint.models import HookEvent, RuleContext
+    from agentlint.packs.universal.git_checkpoint import GitCheckpoint
+
+    def local(root, operation, *args, **kwargs):
+        if operation == stage:
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired("git", 5)
+            if failure == "io":
+                raise OSError("private-path")
+            return subprocess.CompletedProcess(["git"], 128, b"", "private detail")
+        return subprocess.CompletedProcess(["git"], 0, b"M file", "")
+
+    monkeypatch.setattr(helpers, "local_git", local)
+    engine = Engine(
+        AgentLintConfig(packs=["universal"], required_rules=["git-checkpoint"]), [GitCheckpoint()]
+    )
+    ctx = RuleContext(HookEvent.PRE_TOOL_USE, "Bash", {"command": "git clean -fd"}, str(repo))
+    data = engine.evaluate(ctx)
+    assert data.decision == "deny" and data.failed_rule_ids == ["git-checkpoint"]
+    assert "private" not in data.violations[0].message
+
+
+def test_required_checkpoint_allows_a_genuine_nonrepository(tmp_path):
+    assert not helpers.is_git_repo(str(tmp_path), strict=True)
+
+
+def test_strict_checkpoint_needs_a_saved_snapshot(repo, monkeypatch):
+    monkeypatch.setattr(
+        helpers,
+        "local_git",
+        lambda *a, **k: subprocess.CompletedProcess(["git"], 0, "No local changes to save", ""),
+    )
+    with pytest.raises(ValueError, match="did not create"):
+        helpers.git_stash_push(str(repo), "before", strict=True)

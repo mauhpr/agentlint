@@ -10,12 +10,12 @@ For each array, read collapsed then expanded. A `B` means the trimmed visible
 body text was empty. A `.` means text was present. Any `B` calls for a notice.
 The test reports the inputs that produced blank views if the prediction differs.
 
-The 60 components cover guards, filters, slices, row callbacks, hidden fallbacks
+The 76 components cover guards, filters, slices, row callbacks, hidden fallbacks
 and local child props. Zero and negative rows expose a callback that drops
 nonpositive values. On singletons, popping through an alias empties the list
 while reversing it preserves the row. Each view gets a fresh array.
-Fourteen additional controls cover mutations through aliases in both
-directions, methods that copy or share a receiver and function-scoped names.
+Paired controls cover conditional children, aliases in both directions,
+mutable and destructured bindings, later declarations and parenthesized mappers.
 
 ## Recheck or update the recording
 
@@ -37,7 +37,7 @@ Review the JSON diff before replacing `observations.json`, then run both
 `--check` and pytest.
 
 React generates static markup. An isolated, offline Chrome context reads
-`body.innerText` with page JavaScript disabled. The recording contains 162
-blank views among 720 states, spanning 31 of 60 components. These observations
+`body.innerText` with page JavaScript disabled. The recording contains 196
+blank views among 912 states, spanning 39 of 76 components. These observations
 cover only this input matrix and visible text. They cannot establish hydration
 behavior, accessibility or whether an empty view was intentional.

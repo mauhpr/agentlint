@@ -29,6 +29,7 @@ _TIMEOUT = 10
 
 def _context_data(context: RuleContext) -> dict:
     data = {key: getattr(context, key) for key in _CONTEXT_KEYS}
+    data["session_state"] = {k: v for k, v in context.session_state.items() if k != "file_cache"}
     data["event"] = context.event.value
     data["snapshot"] = context.analysis.snapshot
     if context.file_move:
@@ -64,6 +65,7 @@ def _evaluate(rule: Rule, data: dict) -> dict:
     findings = [dict(v.to_dict(), comparison_key=v.comparison_key) for v in rule.evaluate(ctx)]
     if not isinstance(ctx.session_state, dict):
         raise TypeError("Invalid custom rule session state")
+    ctx.session_state.pop("file_cache", None)
     return {
         "findings": findings,
         "state": ctx.session_state,
@@ -148,6 +150,8 @@ class ExtensionBudget:
         if self.deadline is None:
             yield start + _TIMEOUT
             return
+        if self.remaining <= 0 or start >= self.deadline:
+            raise offline.OfflineUnavailable("Offline rule process unavailable (TimeoutError)")
         try:
             yield min(self.deadline, start + self.remaining)
         finally:
@@ -265,6 +269,8 @@ class _Extension(Rule):
         if response["skipped"] is not None:
             analysis.skipped_rules[self.id] = response["skipped"]
         state = response["state"]
+        if "file_cache" in context.session_state:
+            state["file_cache"] = context.session_state["file_cache"]
         if context.session_state != state:
             context.session_state.clear()
             context.session_state.update(state)

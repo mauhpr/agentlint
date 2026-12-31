@@ -346,3 +346,20 @@ def test_check_patch_allows_clean_patch_and_runs_rules(tmp_path):
     denied = _preview(tmp_path, secret)
     assert denied.exit_code == 1
     assert "no-secrets" in denied.output and "DENIED" in denied.output
+
+
+@pytest.mark.parametrize("move", ["", "*** Move to: target.txt\n"])
+def test_preview_checks_final_utf8_size_before_remembering_patch(tmp_path, monkeypatch, move):
+    from agentlint.adapters import codex_patch
+
+    monkeypatch.setattr(codex_patch, "MAX_FILE_BYTES", 8)
+    (tmp_path / "input.txt").write_text("abc\nold\n")
+    base = "*** Update File: input.txt\n" + move + "@@\n abc\n-old\n+"
+    ok = context(tmp_path, envelope(base + "aé"))
+    assert patch_contexts(ok)[-1].file_content == "abc\naé\n"
+    over = context(tmp_path, envelope(base + "éé"))
+    with pytest.raises(PatchError, match="size limit"):
+        patch_contexts(over)
+    assert not over.session_state.get("file_cache")
+    assert (tmp_path / "input.txt").read_text() == "abc\nold\n"
+    assert not (tmp_path / "target.txt").exists()

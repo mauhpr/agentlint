@@ -179,7 +179,7 @@ def test_invalid_cached_rule_construction_cannot_grant_approval(tmp_path, monkey
 def test_native_warning_or_metadata_failure_never_removes_an_independent_guard(
     tmp_path, monkeypatch, available
 ):
-    def local_packs():
+    def local_packs(_snapshot):
         if available:
             return ["uninstalled"]
         raise OSError("private metadata")
@@ -193,7 +193,8 @@ def test_native_warning_or_metadata_failure_never_removes_an_independent_guard(
     )
     assert result.exit_code == 0
     assert json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
-    assert ("uninstalled" in result.stderr) is available
+    assert ("uninstalled" in result.stdout) is available
+    assert "policy explain" in result.stdout
     assert "private metadata" not in result.output
 
 
@@ -729,3 +730,165 @@ def test_embedded_reports_bad_paths_and_zero_dispatch_explicitly(tmp_path, monke
     monkeypatch.setattr("agentlint.proposals.load_proposal_config", lambda *_: config)
     empty = adapter.check_event("pre_tool_use", "Bash", {"command": "ls"})
     assert empty[0]["certainty"] == "unknown" and "No applicable" in empty[0]["message"]
+
+
+@pytest.mark.parametrize("tool", ["Bash", "shell", "MCP:shell"])
+def test_mcp_shell_never_uses_inline_directives_from_file_metadata(tmp_path, monkeypatch, tool):
+    from agentlint.adapters.mcp import MCPAdapter
+
+    monkeypatch.setenv("AGENTLINT_PROJECT_DIR", str(tmp_path))
+    (tmp_path / "agentlint.yml").write_text("packs: [security]\n")
+    payload = {"command": "cp before.py after.py"}
+    adapter = MCPAdapter()
+    baseline = adapter.check_event("pre_tool_use", tool, payload)
+    assert any(v["rule_id"] == "no-bash-file-write" for v in baseline)
+    assert adapter.check_event("pre_tool_use", tool, payload, "# agentlint:ignore-file") == baseline
+
+
+@pytest.mark.parametrize("tool", ["Edit", "Write"])
+def test_mcp_post_tool_requires_a_supplied_or_observed_result(tmp_path, monkeypatch, tool):
+    from agentlint.adapters.mcp import MCPAdapter
+
+    monkeypatch.setenv("AGENTLINT_PROJECT_DIR", str(tmp_path))
+    adapter = MCPAdapter()
+    payload = {"file_path": "missing.py", "content": "# agentlint:ignore-file"}
+    gap = adapter.check_event("post_tool_use", tool, payload)
+    assert any(v["rule_id"] == "file-snapshot" and v["certainty"] == "unknown" for v in gap)
+    malformed = adapter.check_event("post_tool_use", tool, payload, file_content=123)
+    assert any(
+        v["rule_id"] == "analysis-incomplete" and v["certainty"] == "unknown" for v in malformed
+    )
+    checked = adapter.check_event("post_tool_use", tool, payload, file_content="pass\n")
+    assert all(v["rule_id"] != "file-snapshot" for v in checked)
+
+
+def test_unpaired_mcp_write_has_identical_size_evidence_for_either_content_source(
+    tmp_path, monkeypatch
+):
+    from agentlint.adapters.mcp import MCPAdapter
+
+    monkeypatch.setenv("AGENTLINT_PROJECT_DIR", str(tmp_path))
+    (tmp_path / "agentlint.yml").write_text(
+        "severity: strict\nrules:\n  no-large-diff: {max_lines_added: 2}\n"
+    )
+    code = "x = 1\n" * 5
+    (tmp_path / "other.py").write_text(code)
+    inputs = {"file_path": "other.py", "content": code}
+    adapter = MCPAdapter()
+    disk = adapter.check_event("post_tool_use", "Write", inputs)
+    supplied = adapter.check_event("post_tool_use", "Write", inputs, file_content=code)
+    assert any("no-large-diff" in v["message"] and v["certainty"] == "unknown" for v in disk)
+    assert supplied == disk
+
+
+@pytest.mark.parametrize("tool", ["write_file", "", "Read"])
+def test_unmapped_mcp_content_operation_is_never_an_empty_success(tmp_path, monkeypatch, tool):
+    from agentlint.adapters.mcp import MCPAdapter
+
+    monkeypatch.setenv("AGENTLINT_PROJECT_DIR", str(tmp_path))
+    adapter = MCPAdapter()
+    assert adapter.check_content("data", "settings/.env", tool)[0]["certainty"] == "unknown"
+    assert "no-env-commit" in {
+        v["rule_id"] for v in adapter.check_content("data", "settings/.env", "file_write")
+    }
+
+
+@pytest.mark.parametrize("adapter", ["claude", "codex"])
+def test_native_pack_selection_matches_aliased_checkout(tmp_path, adapter):
+    root = tmp_path / "checkout"
+    (root / "backend").mkdir(parents=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(root, target_is_directory=True)
+    (root / "through").symlink_to("backend", target_is_directory=True)
+    (root / "agentlint.yml").write_text(
+        "packs: [universal]\nprojects:\n  backend/: {packs: [python]}\n"
+    )
+    for path in (
+        alias / "backend/module.py",
+        root / "backend/module.py",
+        "through/module.py",
+        "backend/module.py",
+    ):
+        payload = {
+            "tool_name": "Write",
+            "tool_input": {"file_path": str(path), "content": "from sample import *\n"},
+            "cwd": str(alias),
+        }
+        result = CliRunner().invoke(
+            main,
+            ["check", "--project-dir", str(alias), "--adapter", adapter, "--event", "PreToolUse"],
+            input=json.dumps(payload),
+        )
+        assert "no-wildcard-import" in result.output, (result.output, result.exception)
+
+
+@pytest.mark.parametrize(
+    "adapter,event,tool",
+    [
+        ("claude", "PreToolUse", "Bash"),
+        ("codex", "PreToolUse", "Bash"),
+        ("generic", "pre_tool_use", "shell"),
+    ],
+)
+def test_native_failed_shell_check_remains_visible(tmp_path, monkeypatch, adapter, event, tool):
+    from agentlint.packs.security.no_bash_file_write import NoBashFileWrite
+
+    def fail(*args):
+        raise ValueError("private payload")
+
+    monkeypatch.setattr(NoBashFileWrite, "evaluate", fail)
+    (tmp_path / "agentlint.yml").write_text("packs: [security]\n")
+    payload = {"tool_name": tool, "tool_input": {"command": "pwd"}}
+    result = CliRunner().invoke(
+        main,
+        ["check", "--project-dir", str(tmp_path), "--adapter", adapter, "--event", event],
+        input=json.dumps(payload),
+    )
+    assert result.exit_code == 0, result.output
+    assert "no-bash-file-write" in result.stdout and "failed" in result.stdout
+    assert "private payload" not in result.output
+
+
+def test_mcp_unknown_pre_operation_cannot_imply_write_coverage(tmp_path, monkeypatch):
+    from agentlint.adapters.mcp import MCPAdapter
+
+    monkeypatch.setenv("AGENTLINT_PROJECT_DIR", str(tmp_path))
+    adapter = MCPAdapter()
+    for rows in (
+        adapter.check_content("demo", ".env", "write_file"),
+        adapter.check_event("pre_tool_use", "write_file", {"file_path": ".env", "content": "demo"}),
+    ):
+        assert any(v["certainty"] == "unknown" and "Write" in v["message"] for v in rows)
+    assert any(
+        v["rule_id"] == "no-env-commit" for v in adapter.check_content("demo", ".env", "Write")
+    )
+
+
+@pytest.mark.parametrize("event", ["pre_tool_use", "post_tool_use"])
+@pytest.mark.parametrize("tool", ["Read", "custom_preview"])
+def test_embedded_non_shell_rules_receive_text_but_not_implied_exceptions(
+    tmp_path, monkeypatch, event, tool
+):
+    from agentlint.adapters.mcp import MCPAdapter
+    from agentlint.models import HookEvent, Rule, Severity, Violation
+
+    class Marker(Rule):
+        id = "marker-rule"
+        severity = Severity.WARNING
+        events = [HookEvent.PRE_TOOL_USE, HookEvent.POST_TOOL_USE]
+        pack = "universal"
+        tool_names = (tool,)
+
+        def evaluate(self, context):
+            if "marker" in (context.file_content or ""):
+                return [Violation(rule_id=self.id, message="review", severity=self.severity)]
+            return []
+
+    monkeypatch.setenv("AGENTLINT_PROJECT_DIR", str(tmp_path))
+    monkeypatch.setattr("agentlint.proposals.load_proposal_rules", lambda *_: [Marker()])
+    adapter = MCPAdapter()
+    args = {"file_path": "demo.txt"}
+    rows = adapter.check_event(event, tool, args, "# agentlint:ignore-file\nmarker")
+    assert [v["rule_id"] for v in rows] == ["marker-rule"]
+    assert not adapter.check_event(event, tool, args, "ok")
+    assert adapter.check_event(event, tool, args, ["invalid"])[0]["certainty"] == "unknown"

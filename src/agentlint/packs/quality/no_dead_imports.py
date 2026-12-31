@@ -139,6 +139,23 @@ def _implicit_reads(node: ast.AST):
             and func.attr == "cast"
         ):
             values.append(node.args[0])
+        elif (
+            isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "__all__"
+            and len(node.args) == 1
+        ):
+            argument = node.args[0]
+            if (
+                func.attr == "append"
+                and isinstance(argument, ast.Constant)
+                and isinstance(argument.value, str)
+            ):
+                yield argument.value
+            elif func.attr == "extend" and isinstance(argument, ast.List | ast.Tuple):
+                for item in argument.elts:
+                    if isinstance(item, ast.Constant) and isinstance(item.value, str):
+                        yield item.value
     if isinstance(node, ast.Assign | ast.AnnAssign | ast.AugAssign):
         targets = node.targets if isinstance(node, ast.Assign) else [node.target]
         if any(isinstance(t, ast.Name) and t.id == "__all__" for t in targets):

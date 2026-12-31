@@ -18,7 +18,7 @@ alone until the new installation passes the same tests as the old one.
 | OpenAI Agents SDK | The guardrail also rejects incomplete checks. Inspect `decision` and `violations` to distinguish missing verification from a policy denial. |
 | Saved CI and impact reports | Check `report_type` and `schema_version` before interpreting the data. Fresh report imports verify the scope and snapshot as well. |
 | Python rules | Keep the `Rule.evaluate` method. Existing rules can continue handling tool selection inside the rule. The offline worker now preserves declared `tool_names`. Use canonical names and test both matching and unrelated calls. |
-| Project commands and cached policy | Read the [offline requirements](agentchute.md). A missing policy pack, invalid configuration or unreadable cached policy prevents a complete portable decision. |
+| Project commands and cached policy | Read the [offline requirements](offline.md). A missing policy pack, invalid configuration or unreadable cached policy prevents a complete portable decision. |
 
 Inline exceptions and session preferences cannot hide locked policy or approval protections. If a cached policy declares a local distribution, give each `required_packs` entry a nonempty `name`. The portable checker also rejects dangling policy links and unsupported active rule sources.
 

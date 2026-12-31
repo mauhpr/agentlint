@@ -251,7 +251,8 @@ class NoSecrets(Rule):
                 context,
                 tool_input={**context.tool_input, "content": before},
                 file_content=before,
-            )
+            ),
+            snapshot="before",
         )
         existing = Counter(item.finding_id for item in previous)
         introduced = []
@@ -262,7 +263,7 @@ class NoSecrets(Rule):
                 introduced.append(item)
         return introduced
 
-    def _scan(self, context: RuleContext) -> list[Violation]:
+    def _scan(self, context: RuleContext, *, snapshot: str | None = None) -> list[Violation]:
         if context.tool_name not in _WRITE_TOOLS and context.tool_name not in _BASH_TOOLS:
             return []
 
@@ -367,7 +368,11 @@ class NoSecrets(Rule):
             shell or (file_path and file_path.endswith((".py", ".pyw")))
         ):
             flags, logged = python_credentials(
-                content, shell=shell, analysis=context.analysis, file_path=file_path
+                content,
+                shell=shell,
+                analysis=context.analysis,
+                file_path=file_path,
+                snapshot=snapshot,
             )
             for offset, call in logged:
                 report(

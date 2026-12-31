@@ -162,3 +162,19 @@ def test_removing_an_explicit_conditional_raise_is_visible(condition):
 def test_unrelated_branches_are_not_implicit_exception_guards(body):
     source = f"def read(item):\n    if enabled:\n        {body}\n    return item.id\n"
     assert not changes("work.py", source, "def read(item):\n    return item.id\n")
+
+
+def test_else_raise_is_independent_from_the_main_condition():
+    start = "def read(item):\n    if item:\n        return item\n"
+    before = start + "    else:\n        raise ValueError()\n"
+    [missing] = changes("work.py", before, start)
+    assert missing.line == 5 and "guard" in missing.message
+    [empty] = changes("work.py", before, before.replace("raise ValueError()", "pass"))
+    assert "empty" in empty.message
+    assert [(s["snapshot"], s["line"]) for s in empty.review_sites] == [("before", 5), ("after", 4)]
+    assert not changes("work.py", before, before.replace("ValueError()", "TypeError()"))
+    nested = start + "    elif item is None:\n        raise TypeError()\n"
+    assert len(changes("work.py", nested, start)) == 1
+    both = before.replace("return item", "raise RuntimeError()")
+    [lost] = changes("work.py", both, both.replace("raise ValueError()", "pass"))
+    assert lost.review_sites[0]["line"] == 5

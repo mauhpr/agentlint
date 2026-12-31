@@ -15,6 +15,7 @@ import os
 import sqlite3
 from pathlib import Path
 
+from agentlint.utils.paths import MAX_FILE_BYTES
 from agentlint.utils.storage import write_atomic
 
 
@@ -122,12 +123,67 @@ def edit_key(context, target: str) -> str:
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
+_MAX_PENDING_BYTES = 2 * MAX_FILE_BYTES
+
+
+def _snapshot_bytes(entry) -> int:
+    if isinstance(entry, str):
+        return len(entry.encode("utf-8"))
+    if isinstance(entry, dict):
+        return sum(
+            len(item["before"].encode("utf-8"))
+            for item in entry.values()
+            if isinstance(item, dict) and isinstance(item.get("before"), str)
+        )
+    return 0
+
+
 def remember_edit(cache: dict, key: str, value) -> None:
     """Bound pending and recent calls, including calls whose post event never arrived."""
     cache.pop(key, None)
+    size = _snapshot_bytes(value)
+    if size > _MAX_PENDING_BYTES:
+        return
+    total = sum(_snapshot_bytes(item) for item in cache.values()) + size
+    while cache and (len(cache) >= 128 or total > _MAX_PENDING_BYTES):
+        total -= _snapshot_bytes(cache.pop(next(iter(cache))))
     cache[key] = value
-    if len(cache) > 128:
-        cache.pop(next(iter(cache)))
+
+
+@contextlib.contextmanager
+def pending_test_runs(root: str, agent_id: str | None, now: float, max_age: float):
+    """Pair concurrent native hooks atomically. Git and the runner execute outside this lock."""
+    from agentlint.utils.cache_db import cache_writer
+
+    session = native_key("pending", _session_key())
+    scope = native_key("checkout", json.dumps([root, agent_id]))
+    with cache_writer(_cache_dir() / "pending-tests.sqlite3") as db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS runs (session TEXT, scope TEXT, expires REAL, "
+            "data TEXT, PRIMARY KEY(session,scope))"
+        )
+        db.execute(
+            "DELETE FROM runs WHERE expires < ? AND (session != ? OR scope != ?)",
+            (now, session, scope),
+        )
+        row = db.execute(
+            "SELECT data FROM runs WHERE session=? AND scope=?", (session, scope)
+        ).fetchone()
+        try:
+            pending = json.loads(row[0]) if row else {}
+            if not isinstance(pending, dict):
+                raise ValueError
+        except (ValueError, RecursionError) as exc:
+            raise OSError(errno.EINVAL, "Invalid pending test state") from exc
+        yield pending
+        if pending:
+            # Remember expired starts long enough to reject their late completions.
+            db.execute(
+                "INSERT OR REPLACE INTO runs VALUES (?,?,?,?)",
+                (session, scope, now + max(30 * 86400, max_age), json.dumps(pending)),
+            )
+        elif row:
+            db.execute("DELETE FROM runs WHERE session=? AND scope=?", (session, scope))
 
 
 def cleanup_session(key: str | None = None) -> None:
@@ -137,6 +193,14 @@ def cleanup_session(key: str | None = None) -> None:
         path.unlink(missing_ok=True)
         for child in _drift_files(key):
             child.unlink(missing_ok=True)
+    database = _cache_dir() / "pending-tests.sqlite3"
+    if database.is_file():
+        from agentlint.utils.cache_db import cache_writer
+
+        with contextlib.suppress(OSError, sqlite3.Error), cache_writer(database) as db:
+            db.execute(
+                "DELETE FROM runs WHERE session=?", (native_key("pending", key or _session_key()),)
+            )
 
 
 def native_key(platform: str, identity: str) -> str:

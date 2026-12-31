@@ -1,73 +1,36 @@
-"""Rule: block writes that contain leaked-secret patterns from gitleaks.
-
-Hybrid rule (Phase 19, security pack). Runs the cloud-curated set of
-gitleaks regexes against new file content. Catches AWS keys, GH tokens,
-Stripe keys, RSA private keys, and ~200 other patterns gitleaks
-maintains. The pattern set is refreshed daily from gitleaks's MIT
-codebase.
-
-Why this hybrid rule and not the existing ``no-secrets`` rule:
-    ``no-secrets`` (universal pack) ships ~30 hardcoded prefixes
-    (AKIA, ghp_, sk_live_, etc.) — perfect for the offline, OSS-only
-    case. This rule augments that with the full ~220-pattern gitleaks
-    set, which catches longer-tail vendors (1Password, Adafruit,
-    SendGrid, etc.) without bloating OSS package size or relying on
-    gitleaks-style regex engines locally.
-
-Self-degrading: when AgentChute isn't configured, this rule is a no-op
-and the user falls back to the offline ``no-secrets`` coverage.
-"""
-
 from __future__ import annotations
 
 import logging
 import re
+from functools import lru_cache
 from typing import Any
 
+from agentlint import feeds
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 
 logger = logging.getLogger("agentlint.security.no_leaked_secret_pattern")
 
 
-# Cap how many patterns we run per evaluation. The full gitleaks set is
-# ~220 regexes; running all of them on every Edit/Write is fine
-# performance-wise (each regex is < 1KB and Python's re is fast) but
-# we cap at 500 as defense in depth against a malicious feed payload.
-_MAX_PATTERNS = 500
-
-# Cap per-rule output. 5 hits per file is plenty — past that we collapse
-# into a single "5+ leaked secrets detected" message to avoid spamming
-# the agent with redundant violations.
+_MAX_PATTERNS = feeds.MAX_PATTERNS
 _MAX_VIOLATIONS_PER_FILE = 5
 
 
-# Process-level memo of compiled patterns keyed by (rule_id, regex).
-# Compiles each pattern once and reuses across all Edit/Write events
-# in the same Python process. Cleared automatically when the process
-# exits (no need to invalidate on feed refresh — fresh feed → new
-# regex strings → new memo entries; old entries become unreachable).
-_compiled_cache: dict[tuple[str, str], re.Pattern[str] | None] = {}
-
-
+@lru_cache(maxsize=_MAX_PATTERNS)
 def _compile(pattern: str, rule_id: str) -> re.Pattern[str] | None:
-    """Compile a regex with caching. Returns None if the regex is
-    invalid (and logs at DEBUG so a single bad upstream pattern
-    doesn't fail the rule)."""
-    key = (rule_id, pattern)
-    if key in _compiled_cache:
-        return _compiled_cache[key]
     try:
-        compiled = re.compile(pattern)
-    except re.error as e:
-        logger.debug("invalid regex for %s: %s", rule_id, e)
-        compiled = None  # cache the failure too
-    _compiled_cache[key] = compiled
-    return compiled
+        return re.compile(pattern)
+    except re.error as exc:
+        logger.debug("invalid regex for %s: %s", rule_id, exc)
+        return None
+
+
+def _advisory(pattern: dict[str, Any]) -> bool:
+    return str(pattern.get("severity", "")).upper() in {"LOW", "MEDIUM", "INFO"}
 
 
 class NoLeakedSecretPattern(Rule):
-    """Block Edit/Write of content matching cloud-curated gitleaks
-    patterns. Self-degrades when AgentChute isn't configured.
+    """Block Edit/Write of content matching trusted local
+    patterns.
     """
 
     id = "no-leaked-secret-pattern"
@@ -85,16 +48,10 @@ class NoLeakedSecretPattern(Rule):
         if not content:
             return []
 
-        # Lazy import keeps cold-start fast for OSS users not on AgentChute.
-        try:
-            from agentlint.agentchute import cloud_feed
-        except ImportError:
-            return []
-
-        feed_data = cloud_feed.get(
+        feed_data = feeds.get(
             "secret-patterns",
             default={"patterns": []},
-            allow_network=False,
+            patch=context.analysis.patch,
         )
         if not isinstance(feed_data, dict):
             return []
@@ -107,14 +64,17 @@ class NoLeakedSecretPattern(Rule):
         file_path = context.tool_input.get("file_path") or context.file_path
         violations: list[Violation] = []
 
-        for pat in patterns:
-            if len(violations) >= _MAX_VIOLATIONS_PER_FILE:
-                break
-            if not isinstance(pat, dict):
-                continue
-            rule_id = pat.get("id") or ""
-            regex = pat.get("regex") or ""
-            if not rule_id or not regex:
+        # A display limit must never hide a denial behind lower-severity matches.
+        candidates = (p for p in patterns if isinstance(p, dict))
+        for pat in sorted(candidates, key=_advisory):
+            rule_id = pat.get("id")
+            regex = pat.get("regex")
+            if (
+                not isinstance(rule_id, str)
+                or not rule_id
+                or not isinstance(regex, str)
+                or not regex
+            ):
                 continue
 
             compiled = _compile(regex, rule_id)
@@ -125,22 +85,16 @@ class NoLeakedSecretPattern(Rule):
             if match is None:
                 continue
 
-            severity_str = (pat.get("severity") or "HIGH").upper()
-            sev = Severity.ERROR if severity_str in ("CRITICAL", "HIGH") else Severity.WARNING
+            if len(violations) == _MAX_VIOLATIONS_PER_FILE:
+                break
+            sev = Severity.WARNING if _advisory(pat) else Severity.ERROR
             title = pat.get("title") or rule_id
-
-            # Don't echo the matched literal; gitleaks-format secrets
-            # are sensitive even in lint output. Mention only the rule
-            # and a redacted match indicator.
-            redacted = match.group(0)
-            redacted = redacted[:4] + "…" + redacted[-4:] if len(redacted) > 8 else "***"
 
             violations.append(
                 Violation(
                     rule_id=self.id,
                     message=(
-                        f"Possible {title} ({rule_id}) detected in content "
-                        f"(redacted match: {redacted})"
+                        f"Possible {title} ({rule_id}) detected in content (redacted match: ***)"
                     ),
                     severity=sev,
                     file_path=file_path,
@@ -153,18 +107,19 @@ class NoLeakedSecretPattern(Rule):
                 )
             )
 
-        if len(violations) == _MAX_VIOLATIONS_PER_FILE:
-            # Indicate the cap was hit — see config to lift if needed.
-            violations.append(
-                Violation(
-                    rule_id=self.id,
-                    message=(
-                        f"…additional matches truncated at {_MAX_VIOLATIONS_PER_FILE}; "
-                        f"review the full file for further leaks."
-                    ),
-                    severity=Severity.WARNING,
-                    file_path=file_path,
-                )
+        else:
+            return violations
+
+        violations.append(
+            Violation(
+                rule_id=self.id,
+                message=(
+                    f"…additional matches truncated at {_MAX_VIOLATIONS_PER_FILE}; "
+                    f"review the full file for further leaks."
+                ),
+                severity=Severity.WARNING,
+                file_path=file_path,
             )
+        )
 
         return violations

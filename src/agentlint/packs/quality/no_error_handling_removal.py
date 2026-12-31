@@ -49,6 +49,22 @@ def _python_guards(tree: ast.Module, *, include_empty: bool = False) -> list[Pyt
                 guards.append(
                     PythonGuard(scope, "guard", ast.dump(test), node, node.lineno, node.body)
                 )
+            direct_else_raise_line = next(
+                (stmt.lineno for stmt in node.orelse if isinstance(stmt, ast.Raise)), None
+            )
+            if node.orelse and (
+                direct_else_raise_line or (include_empty and first_action(node.orelse) is None)
+            ):
+                guards.append(
+                    PythonGuard(
+                        scope,
+                        "guard",
+                        "else:" + ast.dump(test),
+                        node,
+                        direct_else_raise_line or node.orelse[0].lineno,
+                        node.orelse,
+                    )
+                )
         elif isinstance(node, ast.Try | ast.TryStar):
             for handler in node.handlers:
                 caught = ast.dump(handler.type) if handler.type else "*"
@@ -99,6 +115,18 @@ def _compare_guards(
     return missing, emptied
 
 
+def _is_generator(function: ast.FunctionDef) -> bool:
+    """Calling a generator does not execute its guard."""
+    pending = list(function.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.Yield | ast.YieldFrom):
+            return True
+        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | ast.Lambda):
+            pending.extend(ast.iter_child_nodes(node))
+    return False
+
+
 def _verified_relocation(
     context: RuleContext,
     old: ast.Module,
@@ -116,7 +144,13 @@ def _verified_relocation(
         new_bindings = context.analysis.bindings(new)
         root = Path(context.project_dir).resolve()
         current = (root / (context.file_path or "")).resolve()
-        inspected = {Path(path).resolve(): text for path, text in context.related_files.items()}
+        patch = context.analysis.patch
+        if patch is not None and patch.inspected is not None:
+            inspected = patch.inspected
+        else:
+            inspected = {Path(path).resolve(): text for path, text in context.related_files.items()}
+            if patch is not None:
+                patch.inspected = inspected
         helpers = {}
         for stmt in new.body:
             if not isinstance(stmt, ast.ImportFrom) or not stmt.module:
@@ -129,9 +163,9 @@ def _verified_relocation(
                 [base / relative] if stmt.level else [root / relative, root / "src" / relative]
             )
             targets = [
-                path.resolve()
-                for path in targets
-                if path.resolve() in inspected and path.resolve().is_relative_to(root)
+                path
+                for path in (candidate.resolve() for candidate in targets)
+                if path in inspected and path.is_relative_to(root)
             ]
             if len(targets) != 1:
                 continue
@@ -184,6 +218,7 @@ def _verified_relocation(
         new_scopes = scopes(new)
         if len(old_scopes) != 1 or len(new_scopes) != 1:
             return False
+        dependencies = guarded_names.intersection(context.analysis.bindings(old_scopes[0]))
         reachable = []
         for statement in new_scopes[0].body:
             reachable.append(statement)
@@ -203,7 +238,7 @@ def _verified_relocation(
             ):
                 continue
             helper = helpers.get(call.func.id)
-            if helper is None or helper.decorator_list or call.keywords:
+            if helper is None or helper.decorator_list or call.keywords or _is_generator(helper):
                 continue
             params = helper.args.posonlyargs + helper.args.args
             if (
@@ -211,6 +246,7 @@ def _verified_relocation(
                 or helper.args.kwarg
                 or helper.args.kwonlyargs
                 or len(params) != len(call.args)
+                or not dependencies.issubset(param.arg for param in params)
                 or any(
                     not isinstance(arg, ast.Name) or arg.id != param.arg
                     for arg, param in zip(call.args, params, strict=True)
@@ -436,7 +472,7 @@ class NoErrorHandlingRemoval(Rule):
                     ),
                 )
             )
-        if review and context.ci_scan is None:
+        if review and context.ci_scan is None and context.analysis.patch is None:
             index = GuardIndex()
             index.add(file_path, context.analysis, old_content, new_content)
             for path, text in context.related_files.items():
