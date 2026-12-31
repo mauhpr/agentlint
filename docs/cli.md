@@ -18,7 +18,7 @@ Run `agentlint <command> --help` for the same text in your terminal.
 - [`agentlint feedback`](#agentlint-feedback) — Label a local intervention by ID.
 - [`agentlint impact`](#agentlint-impact) — Preview changed components, remaining proof and expected CI without starting jobs.
 - [`agentlint import-agents-md`](#agentlint-import-agents-md) — Import conventions from AGENTS.md into AgentLint config.
-- [`agentlint init`](#agentlint-init) — Initialize AgentLint config in the project.
+- [`agentlint init`](#agentlint-init) — Create a project policy only if no supported policy file exists.
 - [`agentlint list-rules`](#agentlint-list-rules) — List all available rules.
 - [`agentlint observe`](#agentlint-observe) — Passively record native lifecycle state.
 - [`agentlint onboard`](#agentlint-onboard) — Create a local configuration, install hooks and run a smoke test.
@@ -31,7 +31,7 @@ Run `agentlint <command> --help` for the same text in your terminal.
 - [`agentlint recordings show`](#agentlint-recordings-show) — Print formatted timeline for a session.
 - [`agentlint recordings stats`](#agentlint-recordings-stats) — Aggregate insights: top tools, top rules fired, patterns.
 - [`agentlint report`](#agentlint-report) — Generate session summary report (for Stop event).
-- [`agentlint setup`](#agentlint-setup) — Install AgentLint hooks into agent settings.
+- [`agentlint setup`](#agentlint-setup) — Install native hooks or print integration instructions.
 - [`agentlint setup-agent`](#agentlint-setup-agent) — Detect and add AgentLint hooks for coding agents.
 - [`agentlint status`](#agentlint-status) — Show hook coverage, effective policy and local verification status.
 - [`agentlint suppress`](#agentlint-suppress) — Suppress a warning rule for the rest of the session.
@@ -275,7 +275,7 @@ Usage: agentlint import-agents-md [OPTIONS]
 Options:
   --project-dir TEXT  Project directory
   --dry-run           Preview config without writing
-  --merge             Merge with existing agentlint.yml
+  --merge             Add to the existing project policy
   --help              Show this message and exit.
 ```
 
@@ -284,7 +284,7 @@ Options:
 ```text
 Usage: agentlint init [OPTIONS]
 
-  Initialize AgentLint config in the project.
+  Create a project policy only if no supported policy file exists.
 
 Options:
   --project-dir TEXT  Project directory
@@ -458,7 +458,7 @@ Options:
 ```text
 Usage: agentlint setup [OPTIONS] [PLATFORM]
 
-  Install AgentLint hooks into agent settings.
+  Install native hooks or print integration instructions.
 
 Options:
   --global            Install to user settings

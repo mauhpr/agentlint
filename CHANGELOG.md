@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## v3.0.2 (2026-12-31) — Safer setup and verified examples
+
+- Keep the active policy across setup, onboarding and repairs. `init` refuses to overwrite any supported policy. Global and instructions-only setup leave project files alone.
+- Preview only AgentLint hook entries. Preserve other commands in shared matchers, validate JSON and TOML before replacement, and report unreadable settings during removal.
+- Preview `AGENTS.md` imports against the selected policy. Merge keeps existing rule choices and detected packs, refuses duplicate keys and avoids editing shared YAML aliases.
+- Explain that subagent checks depend on active host hooks and that a later audit needs a readable transcript. The advisory rule keeps the same severity and scope.
+- Fix the example policy and integration snippets. Add a staged verification exercise and check the documentation index against the published guides.
+
+For existing installations, upgrade the engine and keep working hooks in place. Review `agentlint status --summary` before changing policy. Check for an unintended `agentlint.yml` if a previous setup ran beside `agentlint.yaml` or `.agentlint.yml`. Compare both files before merging settings.
+
 ## v3.0.1 (2026-12-31) — Local snapshots and policy integrity
 
 - Retire the manual AgentChute companion. Hooks, CLI, MCP and the plugin use local data. Existing locked rules remain active. Native tools stop on a broken cache and report how to inspect it. Old delivery commands fail without sending data.

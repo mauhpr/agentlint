@@ -13,10 +13,10 @@ See [hook coverage](../diagnostics.md#coverage-configured-enabled-observed).
 
 ## 1. Confirm the linter runs in your project
 
-For a Python project that already uses Ruff:
+For a project with Ruff installed in its local `.venv`, check the binary directly.
 
 ```bash
-uv run ruff check src/app.py --output-format=concise
+.venv/bin/ruff check src/app.py --output-format=concise
 ```
 
 For a JavaScript project that already installs ESLint locally:
@@ -25,7 +25,7 @@ For a JavaScript project that already installs ESLint locally:
 ./node_modules/.bin/eslint src/app.js --format stylish
 ```
 
-Use a command that works from the repository root and is available in the environment that starts your coding agent.
+Adjust the binary and source paths to your project. Use a command that works from the repository root and is available in the environment that starts your coding agent.
 AgentLint does not install these tools or provide their configuration.
 
 ## 2. Add a post-edit check
@@ -41,7 +41,7 @@ rules:
     commands:
       - name: ruff
         glob: "**/*.py"
-        command: "uv run ruff check {file.path} --output-format=concise"
+        command: ".venv/bin/ruff check {file.path} --output-format=concise"
 ```
 
 `cli-integration` belongs to the default `universal` pack. No extra AgentLint package is required.
@@ -76,20 +76,30 @@ For Ruff's concise `path:line:column` output, `diff_only: true` filters located 
 New files and edits without a pre-edit snapshot retain all findings. Unlocated failures remain visible.
 
 If no check appears, verify the file glob, the installed post-tool hook, the linter command, and the agent's inherited `PATH`.
-An unresolvable placeholder skips the command. A timeout or startup error is logged rather than emitted as a linter finding; run the command directly when investigating.
+If a command cannot start, times out or has a missing placeholder, a
+required check reports unknown coverage as an error. CI, snapshot checks
+and an unavailable offline boundary also surface incomplete checks.
+An optional ordinary hook can skip a command without a finding. Review
+diagnostics and try the same command in a trusted checkout.
 
-## Optional: format after each edit
+## Optional formatting
 
-For a deterministic formatter, add an entry with `mode: auto-fix`:
+Prefer a read-only check when the same policy runs in CI. For example, this
+command reports formatting differences without rewriting the file.
 
 ```yaml
+rules:
+  cli-integration:
+    commands:
       - name: ruff-format
         glob: "**/*.py"
-        command: "uv run ruff format {file.path}"
-        mode: auto-fix
+        command: ".venv/bin/ruff format --check {file.path}"
+        timeout: 3
 ```
 
-This command changes the file after the agent's write. Success is silent; a nonzero exit produces a finding.
-Review your diff as usual and keep CI checks for the final repository state.
+A command with `mode: auto-fix` can modify the checkout during a scan as
+well as after an edit. Use it only where those side effects are intended.
+For checks against index or committed bytes, select `{file.snapshot}` in
+check mode and keep any formatter read-only.
 
 Read the [`cli-integration` reference](../rules.md#cli-integration) for placeholders and per-command options, or [add AgentLint to CI](../ci.md).

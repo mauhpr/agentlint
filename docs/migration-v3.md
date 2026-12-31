@@ -6,6 +6,16 @@ then the matching Claude plugin if you use it. Run `agentlint --version`,
 that your host refuses the action. Leave an active checkout and its policy
 alone until the new installation passes the same tests as the old one.
 
+If you used AgentChute, follow [the local migration steps](agentchute.md).
+Automatic delivery ended in 2.20. AgentLint 3.0.1 also removed the manual
+delivery companion. Check `agentlint policy status` for cached rules
+before changing legacy settings. Existing locked rules still apply.
+
+Check the [policy filenames](configuration.md#creating-a-policy) before
+rerunning setup, especially when upgrading from 3.0.1. Preview host
+changes with `--dry-run`. Keep a copy of host settings and compare the
+effective packs after upgrading.
+
 ## Check your integration
 
 | Current use | Action |
@@ -46,7 +56,7 @@ one component cannot certify an entire file, test suite or pull request.
 1. Save your current versions, policy and hook configuration. Reproduce a
    harmless read and a prohibited write in a scratch checkout.
 2. Compare `agentlint ci --staged --require-complete --format json` on the
-   same index with both engines. Investigate unsupported parsers, missing
+   same index with both engines when those flags are supported. Investigate unsupported parsers, missing
    Git objects and project checks that need a matching checkout.
 3. Check `agentlint impact --staged` and `agentlint evidence --explain`.
    Verify the worktree, revision, suite and outcome before counting a run.

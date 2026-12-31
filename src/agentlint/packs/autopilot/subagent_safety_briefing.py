@@ -5,10 +5,10 @@ from __future__ import annotations
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 
 _SAFETY_MESSAGE = (
-    "SAFETY NOTICE (AgentLint autopilot): This subagent session is not monitored "
-    "by real-time guardrails. Avoid destructive infrastructure commands (cloud resource "
-    "deletion, terraform destroy, DROP DATABASE, iptables flush, etc.) without explicit "
-    "user confirmation. Actions will be audited on completion."
+    "SAFETY NOTICE (AgentLint autopilot). Tool checks depend on the host's active "
+    "hooks. A later audit requires a readable transcript and an enabled audit rule. "
+    "Get explicit user confirmation before destructive infrastructure changes such as "
+    "cloud resource deletion, terraform destroy, DROP DATABASE or iptables flush."
 )
 
 

@@ -60,13 +60,14 @@ credentials, branch protection and review. Missed detections that are not a
 documented guarantee are bugs, not vulnerabilities; report them as normal
 issues.
 
-The `security` pack is opt-in because its rules are stricter and may produce
-false positives (for example, build scripts that write files through the
-shell). Enable it with:
+The `security` pack applies stricter checks to shell writes and potential
+network exfiltration. It can be enabled explicitly or through `AGENTS.md`
+detection. Inspect the effective packs with `agentlint status`. When adding
+an explicit list, include the stack packs you still need. For a Python
+project this could be
 
 ```yaml
-packs:
-  - security
+packs: [python, security]
 ```
 
 See [docs/rules.md](docs/rules.md) for what each rule covers.

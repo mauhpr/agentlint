@@ -2,7 +2,7 @@
 
 **Check proposed actions and see what still needs testing.**
 
-AgentLint checks proposed file changes and shell commands locally. It blocks detected secret writes and plain force-pushes to `main` or `master`, warns about risky operations, and gives your agent feedback it can act on. Run `agentlint impact` to see which changes have matching test evidence and what to verify next. Decisions stay local and require no model.
+AgentLint checks proposed file changes and shell commands locally. It blocks detected secret writes and plain force-pushes to `main` or `master`, warns about risky operations, and gives your agent feedback it can act on. Run `agentlint impact` to see which changes have matching test evidence and what to verify next. AgentLint runs locally without a model. Your host receives the hook result and controls its own logs.
 
 [![PyPI](https://img.shields.io/pypi/v/agentlint)](https://pypi.org/project/agentlint/)
 [![CI](https://github.com/mauhpr/agentlint/actions/workflows/ci.yml/badge.svg)](https://github.com/mauhpr/agentlint/actions/workflows/ci.yml)
@@ -54,10 +54,15 @@ Requires Python 3.11+ and [pipx](https://pipx.pypa.io/stable/installation/) or [
 ```bash
 uv tool install agentlint
 cd your-project
-agentlint setup claude
+agentlint --version
+agentlint status --summary
+agentlint setup claude --dry-run
 ```
 
-Use your agent's name for the last command:
+Check the active policy and the preview before installing hooks. On 3.0.1,
+an existing `agentlint.yaml` or `.agentlint.yml` can be shadowed by a new
+`agentlint.yml`. See [policy precedence](https://mauhpr.github.io/agentlint/configuration/).
+Choose **one** native integration and run its setup command below.
 
 | Agent | Setup | Activate |
 |-------|-------|----------|
@@ -67,7 +72,7 @@ Use your agent's name for the last command:
 | [Gemini CLI](https://mauhpr.github.io/agentlint/agents/gemini/) | `agentlint setup gemini` | Start a new session |
 | [Continue](https://mauhpr.github.io/agentlint/agents/continue/) · [Kimi](https://mauhpr.github.io/agentlint/agents/kimi/) · [Grok](https://mauhpr.github.io/agentlint/agents/grok/) | `agentlint setup continue`, `kimi`, or `grok` | Follow the linked agent guide |
 
-Prefer pipx? Use `pipx install agentlint` instead. Setup adds hooks to your agent's settings and creates `agentlint.yml` if it does not exist, using packs detected from the project.
+Prefer pipx? Use `pipx install agentlint` instead. Project setup adds hooks to the host settings. In a fresh project it also saves the detected packs in `agentlint.yml`.
 
 Make one tool call in your agent, then run:
 
@@ -90,7 +95,7 @@ With standard severity and the relevant pre-tool hook:
 | **Block** | Detected secret writes, `.env` writes, plain `--force`/`-f` pushes to `main`/`master`, CI pipeline edits, package publishing | Core rules, subject to configuration and each rule's scope |
 | **Warn** | Many destructive commands, direct pushes to `main`, protected-branch `--force-with-lease`, test weakening, removed error handling | Core rules; some catastrophic destructive patterns block instead |
 | **Check your stack** | SQL interpolation, unsafe Python shell calls, frontend accessibility, React loading states | Detected language/framework packs |
-| **Opt in** | Shell file-write restrictions and network exfiltration checks | `security` pack |
+| **Security** | Shell file-write restrictions and network exfiltration checks | `security` pack, enabled explicitly or by AGENTS.md detection |
 | **Opt in, experimental** | Production targets, cloud deletions, infrastructure mutations | `autopilot` pack |
 
 Some rules run after a tool call or at session end and cannot prevent an action that has already happened. Severity settings, approvals, exemptions, and the circuit breaker affect decisions. The [rule reference](https://mauhpr.github.io/agentlint/rules/) documents the exact behavior.
@@ -107,7 +112,7 @@ AgentLint includes 77 built-in rules in 8 packs:
 | frontend | 8 | missing alt text and labels, focus styles, touch targets |
 | react | 3 | unhandled loading/error states, empty states |
 | seo | 4 | page metadata, Open Graph, semantic HTML |
-| security | 7 | shell file-write restrictions and network exfiltration patterns *(opt-in)* |
+| security | 7 | shell file-write restrictions and network exfiltration patterns |
 | autopilot | 18 | production targets, cloud deletions, IAM/firewall changes, infrastructure previews *(opt-in, experimental)* |
 
 The [rule catalogue](https://mauhpr.github.io/agentlint/rules/) lists each rule's event, severity, and configuration.
@@ -116,14 +121,16 @@ The [rule catalogue](https://mauhpr.github.io/agentlint/rules/) lists each rule'
 
 ## Make it fit your project
 
+Start with [a minimal example](https://github.com/mauhpr/agentlint/blob/main/agentlint.yml.example)
+for automatic stack detection. Here is a fixed policy for a Python project
+that also needs the security pack.
+
 ```yaml
 # agentlint.yml
 packs: [python, security]  # explicit selection; core packs are also loaded
 rules:
   max-file-size:
     limit: 400
-  no-todo-left:
-    enabled: false
 ```
 
 An explicit `packs` list replaces stack detection. The `universal` and `quality` packs are included unless deliberately excluded. Start with detected defaults and add stricter packs when you need them.
@@ -141,6 +148,11 @@ An explicit `packs` list replaces stack detection. The `universal` and `quality`
 
 ## Use the same checks beyond the agent
 
+[Verify a staged change](https://mauhpr.github.io/agentlint/guides/verify-a-change/)
+in a disposable Git repository. Run one local test and see exactly when its
+result stops covering the current files. In an existing project, choose the
+command that matches your task.
+
 ```bash
 agentlint check-patch change.patch       # preview a Codex patch without applying it
 agentlint ci --staged                   # check only what is staged for commit
@@ -149,7 +161,6 @@ agentlint impact                         # preview local changes and missing che
 agentlint evidence --explain             # see why a suite still needs proof
 agentlint report --summary --last        # review observed edits, tests and interventions
 agentlint ci --last                      # focus on changes since that session began
-agentlint uninstall claude              # remove Claude Code's native hooks
 ```
 
 CI shows errors first, then new advice. Use `--show-all` to expand unchanged findings and repeated size warnings or `--format json` for the full result. The report identifies the engine, its Python version, policy sources, and any incomplete analysis. Run AgentLint with the same Python version locally and in CI so both can parse your project.

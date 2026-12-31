@@ -12,12 +12,16 @@ Your runner owns enforcement: evaluate the proposed call first, refuse it when t
 
 ## Install
 
-There is no hook file to write. Install AgentLint where your agent runs and create a policy file:
+Install AgentLint in the environment used by your runner.
 
 ```bash
-pip install agentlint
-agentlint init          # writes agentlint.yml
+python -m pip install agentlint
+agentlint setup generic --dry-run
 ```
+
+This prints a sample invocation. There is no native hook file. A project
+[policy](../configuration.md) is optional. When you control the runner,
+use the [explicit decision format](#portable-pre-tool-decisions) below.
 
 ## Verify
 
@@ -142,15 +146,20 @@ Each call updates the local session state and any enabled recordings, exactly li
 
 ## Python embedding
 
-To evaluate in-process without a subprocess:
+For normalized input in a trusted project, call the engine directly.
+The following example prints a decision without executing the proposed
+command. In the default policy it prints `deny`. Custom Python rules
+and external commands can still start isolated subprocesses.
 
 ```python
+from pathlib import Path
+
 from agentlint.config import load_config
 from agentlint.engine import Engine
 from agentlint.models import HookEvent, RuleContext
 from agentlint.packs import load_checked_rules
 
-project_dir = "/path/to/project"
+project_dir = str(Path.cwd())
 config = load_config(project_dir, strict=True)
 rules, missing = load_checked_rules(config, project_dir)
 if missing:
@@ -166,17 +175,16 @@ context = RuleContext(
 )
 result = engine.evaluate(context)
 
-if result.decision != "allow":
-    raise RuntimeError(result.to_dict())
+print(result.decision)
 ```
 
-Supply an already normalized `RuleContext` and the relevant file snapshots. Direct engine calls omit the CLI's input validation, patch expansion and session bookkeeping. Prefer the CLI for untrusted envelopes. Import `EvaluationResult` and `Certainty` from `agentlint.core`. Reuse the engine only while policy and dependency versions remain unchanged.
+In a real runner, only dispatch if `result.decision == "allow"`. Supply an already normalized `RuleContext` and the relevant file snapshots. Direct engine calls omit the CLI's input validation, patch expansion and session bookkeeping. Prefer the CLI for untrusted envelopes. Import `EvaluationResult` and `Certainty` from `agentlint.core`. Reuse the engine only while policy and dependency versions remain unchanged.
 
 ## Configuration notes
 
 - Project directory: `--project-dir`, then `AGENTLINT_PROJECT_DIR`, then `CLAUDE_PROJECT_DIR`, then the current directory.
 - Session state key: `AGENTLINT_SESSION_ID`, otherwise the parent process ID. Set `AGENTLINT_SESSION_ID` to one value per agent session so session-scoped rules and suppressions work.
-- `agentlint setup generic` writes nothing; it prints the `agentlint check` call to use.
+- Use `agentlint setup generic --dry-run` to print an example, including on 3.0.1.
 - To ship a reusable integration for a new agent, see [Custom adapters](../custom-adapters.md).
 
 ## Uninstall

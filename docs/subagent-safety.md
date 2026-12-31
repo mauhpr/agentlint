@@ -18,7 +18,10 @@ Start with [Claude Code setup](agents/claude.md), then verify your subagent work
 
 ## The limitation
 
-Current Claude Code documentation says session-wide settings and plugin hooks also run for subagent tool calls. Frontmatter hooks add checks scoped to an individual agent. The older claim that parent hooks never run inside subagents does not describe the current documented behavior.
+[Claude Code](https://code.claude.com/docs/en/sub-agents) distinguishes
+session-wide hooks, hooks in a project or user subagent definition, and
+plugin subagents. Session-wide hooks can apply to child tool calls.
+Claude Code ignores `hooks` in plugin subagent frontmatter.
 
 Actual AgentLint coverage still depends on the host version, trusted hook configuration, tool matchers, and events received. Do not use a lifecycle event such as `SubagentStart` as evidence that every later Bash or file action was intercepted.
 
@@ -31,26 +34,16 @@ two are rules in the `autopilot` pack, which is opt-in and experimental; add
 
 ### 1. Safety briefing injection (SubagentStart)
 
-When a subagent spawns, the `subagent-safety-briefing` rule injects a safety notice into the subagent's context via `additionalContext`. This tells the subagent:
+When a supported `SubagentStart` event reaches the enabled rule, AgentLint records the spawn and returns this advisory message in `additionalContext`.
 
-- It is not monitored by real-time guardrails
-- It should avoid destructive infrastructure commands without explicit user confirmation
-- Its actions will be audited on completion
-
-The briefing is advisory. It does not deny actions; host permissions and matching tool hooks apply separately.
-
-The notice in AgentLint 2.10.1 retains conservative wording about missing real-time monitoring. It is a static rule message, not a runtime measurement of the host's hook coverage. Verify the installed hooks rather than treating that sentence as a coverage diagnosis.
-
-**What the subagent receives:**
-
-The following text is injected into the subagent's context via `additionalContext`:
-
+```text
+SAFETY NOTICE (AgentLint autopilot). Tool checks depend on the host's active
+hooks. A later audit requires a readable transcript and an enabled audit rule.
+Get explicit user confirmation before destructive infrastructure changes such as
+cloud resource deletion, terraform destroy, DROP DATABASE or iptables flush.
 ```
-SAFETY NOTICE (AgentLint autopilot): This subagent session is not monitored by real-time
-guardrails. Avoid destructive infrastructure commands (cloud resource deletion, terraform
-destroy, DROP DATABASE, iptables flush, etc.) without explicit user confirmation. Actions
-will be audited on completion.
-```
+
+The briefing cannot tell which hooks will run for a child or whether its transcript will be available at completion. Check the host configuration and observe a child tool event before relying on enforcement.
 
 ### 2. Post-hoc transcript audit (SubagentStop)
 
@@ -66,9 +59,15 @@ Findings appear as WARNING violations and are included in the session Stop repor
 
 The audit runs after execution and cannot prevent the recorded actions. Its WARNING severity reflects that timing.
 
-### 3. AgentLint's own agents are protected
+### 3. Verify a plugin agent
 
-The Claude Code plugin's agent definitions ([mauhpr/agentlint-plugin](https://github.com/mauhpr/agentlint-plugin): `agents/doctor.md`, `agents/fix.md`, `agents/security-audit.md`) include `PreToolUse` frontmatter hooks for their own tool calls. These are additional configured checks, alongside applicable session-wide hooks. They depend on the resolver working and the host accepting and running the hook definitions.
+The [plugin manifest](https://github.com/mauhpr/agentlint-plugin/blob/main/hooks/hooks.json)
+registers session-wide hooks. To check coverage, have a plugin agent
+perform a harmless matched tool call in a disposable project. Compare the
+tool, project, time and available child identifiers in the host and
+`agentlint status --history`. If the host supplies no matching child
+activity, report coverage as unknown. The presence of frontmatter in the
+agent definition cannot establish enforcement.
 
 ## Protecting your own subagents
 
@@ -83,22 +82,14 @@ hooks:
     - matcher: "Bash|Edit|Write"
       hooks:
         - type: command
-          command: "agentlint check --event PreToolUse --project-dir \"$CLAUDE_PROJECT_DIR\""
+          command: "agentlint check --adapter claude --event PreToolUse --project-dir \"$CLAUDE_PROJECT_DIR\""
           timeout: 5
 ---
 ```
 
-If using the AgentLint plugin, use the plugin's resolver instead:
-
-```yaml
-hooks:
-  PreToolUse:
-    - matcher: "Bash|Edit|Write"
-      hooks:
-        - type: command
-          command: "${CLAUDE_PLUGIN_ROOT}/bin/resolve-and-run.sh check --event PreToolUse --project-dir \"$CLAUDE_PROJECT_DIR\""
-          timeout: 5
-```
+The example applies to a trusted project or user definition. If the
+plugin's session-wide hooks already cover that call, a second registration
+can run the checks twice.
 
 ## Known limitations
 

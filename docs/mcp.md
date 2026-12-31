@@ -39,15 +39,20 @@ Check file content or a Bash command against the active rules.
 
 Returns an array of findings. `[]` means the evaluated checks returned no findings. For an ignored file, failed rule or unavailable policy, look for `certainty` equal to `unknown` and hold the action until the gap is resolved. An unknown `event` returns `[{"error": "..."}]`.
 
+For the [environment-file proposal](agents/mcp-hosts.md#verify), a default
+project at `/project` returns the following finding. Actual paths and policy
+sources depend on the server's project directory.
+
 ```json
 [
   {
-    "rule_id": "no-secrets",
-    "message": "Secret assignment detected: api_key=...",
+    "rule_id": "no-env-commit",
+    "message": "Writing to env file is blocked: /project/.env",
     "severity": "error",
-    "file_path": "config.py",
+    "certainty": "possible",
+    "file_path": "/project/.env",
     "line": null,
-    "suggestion": "Use environment variables instead of hard-coded secrets.",
+    "suggestion": "Use .env.example for templates; keep real .env out of version control.",
     "operation": "Write",
     "policy_source": "built-in universal pack; built-in defaults (no policy file)"
   }
@@ -77,11 +82,20 @@ Preview a Codex `apply_patch` payload with the same validator and rules as the C
 | `patch` | string | required | The full patch text (`*** Begin Patch` ... `*** End Patch`) |
 | `cwd` | string or null | `null` | Working directory for relative patch paths, relative to the project directory |
 
-Returns:
+Try adding a harmless file in an empty project. Pass this JSON as the tool arguments.
 
 ```json
-{"decision": "deny", "violations": [ ... ]}
+{"patch":"*** Begin Patch\n*** Add File: demo.py\n+value = 1\n*** End Patch"}
 ```
+
+With default policy, the server leaves `demo.py` absent and returns this result.
+
+```json
+{"decision": "allow", "violations": []}
+```
+
+Change the target to `.env` to see a `deny` decision with a `no-env-commit`
+finding. The preview still leaves the file untouched.
 
 Only `allow` means the preview completed without a blocking violation. `incomplete` indicates a policy or coverage gap. Check `error`, `analysis_diagnostics` and `failed_rule_ids` when present. A blocking violation takes priority and returns `deny`, including when another file could not be checked. An ambiguous or missing hunk produces a violation naming the file, hunk, repeated context and candidate line numbers. See [Codex](agents/codex.md#apply_patch-inspection) for the full rules.
 

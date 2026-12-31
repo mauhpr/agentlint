@@ -86,7 +86,7 @@ For example, `no-destructive-commands` warns on many risky commands but blocks c
 
 - `universal` and `quality` are core packs, unless deliberately excluded.
 - Language and framework packs are detected from project files when stack detection is enabled. An explicit `packs:` list replaces that detection.
-- `security` is opt-in and adds stricter shell and network checks.
+- `security` adds stricter shell and network checks. It can be selected explicitly or detected from `AGENTS.md`.
 - `autopilot` is opt-in and experimental, covering production and infrastructure patterns.
 - Feed-backed rules need a [local snapshot](offline.md). They cannot refresh stale or missing data.
 

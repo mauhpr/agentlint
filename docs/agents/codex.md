@@ -14,14 +14,21 @@ New to AgentLint? The [quickstart](../quickstart.md) shows a complete first chec
 
 ## Install
 
-```bash
-agentlint setup codex            # project: .codex/hooks.json
-agentlint setup codex --global   # user:    ~/.codex/hooks.json
-```
+Preview from the project root with `agentlint setup codex --dry-run`.
+Review the [policy filenames](../configuration.md#creating-a-policy) and
+the settings locally. Choose one scope to avoid duplicate calls.
 
-Setup merges AgentLint entries into `hooks.json`, keeps your other hooks, and uses the absolute path of the `agentlint` binary. If the project has no `agentlint.yml`, it creates one. `--dry-run` prints the result without writing.
+| Scope | Install | Settings |
+|-------|---------|----------|
+| Project | `agentlint setup codex` | `.codex/hooks.json` |
+| User | `agentlint setup codex --global` | `~/.codex/hooks.json` |
 
-Codex also needs hooks enabled in `~/.codex/config.toml`. Setup adds this under the existing `[features]` table (or creates it) and removes legacy `codex_hooks` keys:
+Setup merges AgentLint entries into `hooks.json`, keeps your other hooks, and uses the absolute path of the `agentlint` binary. On a fresh project, project setup also creates `agentlint.yml`.
+
+Codex also needs hooks enabled in `~/.codex/config.toml`. Setup adds this under the existing `[features]` table (or creates it) and removes obsolete `codex_hooks` entries from known locations.
+If the file is malformed or uses an inline `features` table the installer
+cannot edit safely, review the settings and enable hooks manually. On
+3.0.1, verify the TOML and back it up before setup.
 
 ```toml
 [features]
@@ -119,10 +126,9 @@ Codex hook reference: https://developers.openai.com/codex/hooks
 
 ## Uninstall
 
-```bash
-agentlint uninstall codex            # project scope
-agentlint uninstall codex --global   # user scope
-```
+Use `agentlint uninstall codex` for project hooks or
+`agentlint uninstall codex --global` for user hooks. Keep the policy if
+another integration still uses it.
 
 Only AgentLint entries are removed. `[features].hooks` in `~/.codex/config.toml` is left as is.
 

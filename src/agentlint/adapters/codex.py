@@ -8,17 +8,10 @@ Reference: https://developers.openai.com/codex/hooks
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 
-from agentlint.adapters._utils import (
-    is_agentlint_nested_entry,
-    read_json_config,
-    resolve_command,
-    settings_for_update,
-    write_json_config,
-)
+from agentlint.adapters._utils import hook_command, resolve_command, update_json_hooks
 from agentlint.adapters.base import AgentAdapter
 from agentlint.formats.codex_hooks import CodexHookFormatter
 from agentlint.models import AgentEvent, NormalizedTool
@@ -206,30 +199,9 @@ class CodexAdapter(AgentAdapter):
         cmd: str | None = None,
     ) -> None:
         """Install AgentLint hooks into Codex hooks.json."""
-        cmd = cmd or resolve_command()
         path = _hooks_path(scope, project_dir)
-        existing = read_json_config(path)
-
-        config = settings_for_update(path, existing)
-        hooks_template = _build_hooks(cmd)
-
-        hooks = dict(config.get("hooks", {}))
-        for event, our_entries in hooks_template["hooks"].items():
-            current = list(hooks.get(event, []))
-            current = [e for e in current if not is_agentlint_nested_entry(e)]
-            current.extend(our_entries)
-            hooks[event] = current
-
-        config["hooks"] = hooks
-
-        if dry_run:
-            import click
-
-            click.echo(f"\nDry run — would write to {path}:")
-            click.echo(json.dumps(config, indent=2))
-            return
-
-        write_json_config(path, config)
+        hooks = _build_hooks(hook_command(cmd or resolve_command()))["hooks"]
+        update_json_hooks(path, hooks, dry_run=dry_run)
 
     def uninstall_hooks(
         self,
@@ -237,26 +209,4 @@ class CodexAdapter(AgentAdapter):
         scope: str = "project",
     ) -> None:
         """Remove AgentLint hooks from Codex hooks.json."""
-        path = _hooks_path(scope, project_dir)
-        existing = read_json_config(path)
-        if existing is None:
-            return  # Corrupted file — don't touch it
-        config = dict(existing)
-        hooks = dict(config.get("hooks", {}))
-
-        for event in list(hooks):
-            filtered = [e for e in hooks[event] if not is_agentlint_nested_entry(e)]
-            if filtered:
-                hooks[event] = filtered
-            else:
-                del hooks[event]
-
-        if hooks:
-            config["hooks"] = hooks
-        else:
-            config.pop("hooks", None)
-
-        if config:
-            write_json_config(path, config)
-        elif path.exists():
-            path.unlink(missing_ok=True)
+        update_json_hooks(_hooks_path(scope, project_dir))

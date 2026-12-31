@@ -13,7 +13,7 @@ hide:
 
 # Catch risky actions.<br><em>Keep your agent moving.</em>
 
-<p class="agentlint-lede">Check proposed file changes and shell commands while your agent works. Block detected secret writes, flag risky operations, and send useful feedback straight back to the agent.</p>
+<p class="agentlint-lede">Check proposed file changes and shell commands while your agent works. Block detected secret writes, see which tests cover your edits and identify the next check to run.</p>
 
 <div class="agentlint-actions" markdown="1">
 
@@ -82,16 +82,33 @@ Install using [uv](https://docs.astral.sh/uv/getting-started/installation/) or [
 ```bash
 uv tool install agentlint
 cd your-project
-agentlint setup claude
+agentlint status --summary
+agentlint setup claude --dry-run
 ```
 
-Choose `codex`, `cursor`, `gemini`, `continue`, `kimi`, or `grok` for another native integration. Restart or reload your agent; Codex also requires reviewing and trusting the hooks in `/hooks`. Make one tool call, then check observation:
+Check [policy precedence](configuration.md#creating-a-policy) before setup,
+especially on 3.0.1 with an alternate filename. Review the preview locally.
+Run `agentlint setup claude` to install. For another native integration,
+substitute `codex`, `cursor`, `gemini`, `continue`, `kimi` or `grok`.
+Restart or reload your agent. Codex also requires trusting the reviewed
+hooks in `/hooks`. Make one harmless tool call and check observation.
 
 ```bash
 agentlint status
 ```
 
 Look for a recent **observed** hook call from this project. Follow the [quickstart](quickstart.md) for the smoke check, first correction, and expected results.
+
+## Check what still needs testing
+
+[Verify a staged change](guides/verify-a-change.md) without an agent. The
+walkthrough creates a temporary repository and runs a single local test.
+See why the same passing run counts for one snapshot and becomes stale
+after another edit.
+
+For your own project, use [`agentlint impact`](impact.md) to find affected
+components and missing verification. Use `agentlint evidence --explain`
+to see why an earlier run did or did not qualify.
 
 ## Choose the next guide
 
@@ -125,7 +142,7 @@ Use project policy without turning normal development into a series of exception
 | Core pre-tool rules | Block detected secret writes, plain protected-branch force-pushes, and unapproved CI edits or package publishing |
 | Advisory rules | Warn on many destructive commands, test weakening, and other risky patterns |
 | Language/framework packs | Add stack-specific checks when detected or explicitly enabled |
-| `security` pack | Opt-in restrictions for shell file writes and network exfiltration patterns |
+| `security` pack | Shell writes and potential exfiltration, enabled explicitly or via AGENTS.md |
 | `autopilot` pack | Opt-in, experimental infrastructure and production checks |
 
 AgentLint includes 77 built-in rules in 8 packs. Some checks happen after edits or at session end; they cannot undo work. Feed-backed rules require local snapshots. See the [rule reference](rules.md) for events, severities, examples, and options.

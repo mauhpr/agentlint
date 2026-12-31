@@ -284,39 +284,26 @@ class TestFormatter:
 
 class TestWriteConfig:
     def test_preserves_non_hooks_dict_section(self, tmp_path) -> None:
-        from agentlint.adapters.kimi import _write_config
-
-        config_file = tmp_path / "config.toml"
-        _write_config(
-            config_file,
-            {
-                "hooks": [],
-                "settings": {"theme": "dark"},
-            },
-        )
-        text = config_file.read_text()
-        assert "[settings]" in text
-        assert 'theme = "dark"' in text
+        path = tmp_path / ".kimi/config.toml"
+        path.parent.mkdir()
+        original = '# Appearance\n[settings]\ntheme = "dark"\n'
+        path.write_text(original)
+        adapter = KimiAdapter()
+        adapter.install_hooks(str(tmp_path))
+        assert path.read_text().startswith(original)
+        adapter.uninstall_hooks(str(tmp_path))
+        assert path.read_text() == original
 
     def test_preserves_non_hooks_str_int_float_bool(self, tmp_path) -> None:
-        from agentlint.adapters.kimi import _write_config
-
-        config_file = tmp_path / "config.toml"
-        _write_config(
-            config_file,
-            {
-                "hooks": [],
-                "name": "test",
-                "count": 42,
-                "rate": 3.14,
-                "enabled": True,
-            },
-        )
-        text = config_file.read_text()
-        assert 'name = "test"' in text
-        assert "count = 42" in text
-        assert "rate = 3.14" in text
-        assert "enabled = true" in text
+        path = tmp_path / ".kimi/config.toml"
+        path.parent.mkdir()
+        original = 'name = "test"\ncount = 42\nrate = 3.14\nenabled = true\n'
+        path.write_text(original)
+        adapter = KimiAdapter()
+        adapter.install_hooks(str(tmp_path))
+        assert path.read_text().startswith(original)
+        adapter.uninstall_hooks(str(tmp_path))
+        assert path.read_text() == original
 
 
 class TestAdapterFormatter:

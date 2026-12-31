@@ -31,6 +31,26 @@ and user checks can all change the result. An external check can take
 longer than an entire built-in evaluation. Keep slow verification in
 [CI](ci.md) or run it explicitly with [verify](impact.md).
 
+## AgentLint 3.0.1 measurements
+
+The [3.0.1 release review](https://github.com/mauhpr/agentlint/pull/111)
+compared 2.18.4 and 3.0.1 on the same reference Mac. Across 4,000 launches,
+all 20 final p95 comparisons passed. The table gives the range of medians
+and the largest tail values across the four fixture combinations for each
+action, in milliseconds. These are measured results for this run.
+
+| Operation | 2.18.4 median | 3.0.1 median | 2.18.4 slowest p95 | 3.0.1 slowest p95 | 3.0.1 slowest p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Codex read | 150.06–178.32 | 140.53–158.49 | 204.53 | 192.50 | 226.94 |
+| Claude write | 151.56–179.05 | 144.34–161.39 | 207.28 | 176.51 | 240.62 |
+| Claude denial | 149.65–177.85 | 141.56–158.48 | 211.56 | 176.62 | 183.30 |
+| Passive observation | 116.71–120.00 | 95.15–98.39 | 134.73 | 117.33 | 185.16 |
+| Observation via plugin | 222.82–229.02 | 106.61–109.96 | 273.56 | 124.52 | 162.52 |
+
+The plugin observation measurement includes its executable resolver. It
+uses a single observation call. The figures include process startup and
+show why a local hook still needs a realistic timeout.
+
 ## AgentLint 3.0.0 measurements
 
 We measured 4,000 process launches on the reference Mac. Each table row covers four combinations of fixture size and session state. The median columns show the range for each version. The p95 and p99 columns show the largest value among those combinations. Times are in milliseconds.

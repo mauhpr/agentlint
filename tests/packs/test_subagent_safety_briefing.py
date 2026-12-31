@@ -35,7 +35,11 @@ class TestSubagentSafetyBriefing:
         ctx = _ctx()
         violations = self.rule.evaluate(ctx)
         assert "SAFETY NOTICE" in violations[0].message
-        assert "not monitored" in violations[0].message
+        message = violations[0].message
+        assert "active hooks" in message
+        assert "readable transcript" in message and "enabled audit rule" in message
+        assert "explicit user confirmation" in message
+        assert "not monitored" not in message and "will be audited" not in message
 
     def test_message_mentions_destructive_ops(self):
         ctx = _ctx()

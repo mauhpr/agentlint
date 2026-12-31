@@ -1,5 +1,9 @@
 # Preview change impact
 
+For a first run, [verify a staged change](guides/verify-a-change.md) in a
+temporary project with one Python test. It takes you from missing evidence
+to a match and shows how a later edit invalidates the result.
+
 From the root of a Git worktree with a commit, choose the snapshot under review.
 
 ```bash

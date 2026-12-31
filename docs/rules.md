@@ -30,20 +30,20 @@ To turn a rule off or tune it, see [Configuration](configuration.md#rules). To e
 <!-- BEGIN GENERATED: overview (scripts/gen_docs.py) -->
 | Pack | Rules | Activation |
 |------|-------|------------|
-| [universal](#universal) | 24 | Always active |
-| [quality](#quality) | 7 | Always active |
+| [universal](#universal) | 24 | Default unless excluded |
+| [quality](#quality) | 7 | Default unless excluded |
 | [python](#python) | 6 | Auto: `pyproject.toml` or `setup.py` |
 | [frontend](#frontend) | 8 | Auto: `package.json` |
 | [react](#react) | 3 | Auto: `react` in `package.json` dependencies |
 | [seo](#seo) | 4 | Auto: an SSR/SSG framework in `package.json` (Next.js, Nuxt, Astro, ...) |
-| [security](#security) | 7 | Opt-in |
+| [security](#security) | 7 | Explicit or detected via AGENTS.md |
 | [autopilot](#autopilot) | 18 | Opt-in, experimental |
 | **Total** | **77** | |
 <!-- END GENERATED: overview -->
 
 ## Universal
 
-Core safety and hygiene rules for any stack. Always active.
+Core safety and hygiene rules for any stack. Enabled by default unless explicitly excluded.
 
 <!-- BEGIN GENERATED: pack-universal (scripts/gen_docs.py) -->
 | Rule | Severity | Events | What it does |
@@ -103,7 +103,7 @@ rules:
     severity: warning     # default for all commands
     diff_only: true       # default for all commands — filter to changed lines only
     max_output: 1000      # default for all commands
-    on: ["Write", "Edit"] # default for all commands
+    "on": ["Write", "Edit"] # default for all commands
     commands:
       - name: ruff
         glob: "**/*.py"
@@ -115,12 +115,7 @@ rules:
         command: "mypy {file.path}"
         # inherits timeout: 15, diff_only: true from global
 
-      - name: pip-audit
-        glob: "**/requirements*.txt"
-        command: "pip-audit -r {file.path}"
-        timeout: 30
-        severity: warning
-
+      # Filtered test feedback cannot prove a full suite passed.
       - name: pytest-related
         glob: "src/**/*.py"
         command: "pytest tests/ -k {file.stem} -x -q --tb=short"
@@ -141,9 +136,16 @@ For a check that needs the [exact Git file](ci.md#external-commands), use
 `{file.snapshot}` in place of `{file.path}`. Keep the placeholder unquoted.
 AgentLint quotes it for the shell. Scripts and configuration come from the checkout.
 
-**`diff_only` mode:** When `true`, CLI output is filtered to only violations on changed lines (using the diff between pre-edit and post-edit file content). Pre-existing violations are suppressed. Works with any CLI tool that reports `:LINE:` format (ruff, mypy, eslint, etc.).
+With `diff_only: true`, changed-line filtering needs both snapshots and
+located output such as Ruff's concise `path:line:column` format. For an
+unrecognized output format, set `diff_only: false`. Globs use Python
+`fnmatch`. Use a separate entry for each extension. Shell brace expansion
+such as `*.{js,ts}` does not work in this field.
 
-**`auto-fix` mode:** For deterministic fixers like `ruff format`, `prettier`, or `black`, set `mode: auto-fix` to run the fixer silently on every Write/Edit. No violation is created on success — only on actual failure (crash, timeout):
+**Formatting changes the checkout.** The following examples use
+`mode: auto-fix` and can run during CI scans as well as after a write.
+Use them only when that is intended. For a shared policy prefer
+[a read-only formatting check](guides/run-linters.md#optional-formatting).
 
 ```yaml
 rules:
@@ -152,10 +154,10 @@ rules:
       - name: ruff-format
         command: "ruff format {file.path}"
         glob: "**/*.py"
-        mode: auto-fix     # run silently, apply fix, no warning
+        mode: auto-fix     # rewrites the checkout on success
       - name: prettier
         command: "prettier --write {file.path}"
-        glob: "**/*.{ts,tsx,js,jsx}"
+        glob: "**/*.tsx"
         mode: auto-fix
 ```
 
@@ -518,7 +520,7 @@ Requires a [local snapshot](offline.md#local-snapshots). AgentLint never refresh
 
 ## Quality
 
-Code-review style checks. Always active.
+Code-review style checks. Enabled by default unless explicitly excluded.
 
 <!-- BEGIN GENERATED: pack-quality (scripts/gen_docs.py) -->
 | Rule | Severity | Events | What it does |
@@ -957,7 +959,9 @@ Suggests adding JSON-LD structured data (`<script type="application/ld+json">`) 
 
 ## Security
 
-Opt-in. Closes the common escape hatch of writing files or sending data through the shell instead of the agent's file tools. Add `security` to `packs:`.
+This pack inspects shell writes and possible network exfiltration. Select
+`security` in your pack list or check whether `AGENTS.md` hints activated
+it through [stack detection](configuration.md#packs).
 
 <!-- BEGIN GENERATED: pack-security (scripts/gen_docs.py) -->
 | Rule | Severity | Events | What it does |
@@ -1006,7 +1010,9 @@ even in a pipeline. A quoted Python heredoc such as `python3 -I - <<'PY'`
 uses the same Python analysis as `python3 -c`. A denial identifies an actual
 write, an operation that AgentLint could not classify, or a shell redirect.
 
-**Activation:** this ERROR rule belongs to the opt-in `security` pack. Add `security` to the packs you have chosen; for a project using only the core and security packs:
+This ERROR rule belongs to the `security` pack. Keep your other intended
+packs when adding it. A project using only the core and security packs
+can use this configuration.
 
 ```yaml
 packs: [security]

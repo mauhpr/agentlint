@@ -21,13 +21,13 @@ CLI_MD = ROOT / "docs" / "cli.md"
 
 PACK_ORDER = ["universal", "quality", "python", "frontend", "react", "seo", "security", "autopilot"]
 PACK_ACTIVATION = {
-    "universal": "Always active",
-    "quality": "Always active",
+    "universal": "Default unless excluded",
+    "quality": "Default unless excluded",
     "python": "Auto: `pyproject.toml` or `setup.py`",
     "frontend": "Auto: `package.json`",
     "react": "Auto: `react` in `package.json` dependencies",
     "seo": "Auto: an SSR/SSG framework in `package.json` (Next.js, Nuxt, Astro, ...)",
-    "security": "Opt-in",
+    "security": "Explicit or detected via AGENTS.md",
     "autopilot": "Opt-in, experimental",
 }
 _BEGIN = "<!-- BEGIN GENERATED: {name} (scripts/gen_docs.py) -->"

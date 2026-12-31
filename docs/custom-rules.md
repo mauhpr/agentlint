@@ -71,7 +71,7 @@ The first example below advises after a write. The [blocking example](#a-blockin
    custom_rules_dir: .agentlint/rules/
    ```
 
-   `universal` and `quality` are always active, so you do not need to list
+   `universal` and `quality` are enabled by default, so you do not need to list
    them. Remove one only with `exclude_packs`.
 
 4. Check that it loaded:
