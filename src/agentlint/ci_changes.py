@@ -14,6 +14,8 @@ from agentlint.core.analysis import AnalysisDiagnostic, FileAnalysis
 from agentlint.core.models import Rule, RuleContext, Violation
 from agentlint.utils.git import local_git
 
+UNFINISHED_CHECKS = ("error", "incomplete", "skipped", "timeout")
+
 
 def record_rule_coverage(report: dict, path: str, analysis: FileAnalysis) -> None:
     """Count supported file checks once per evaluated path, never just rule dispatches."""

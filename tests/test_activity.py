@@ -542,3 +542,20 @@ def test_stale_request_is_history_only(tmp_path, monkeypatch):
     assert refreshed["approval_status"] == "stale"
     summary = CliRunner().invoke(main, ["status", "--summary", "--project-dir", str(tmp_path)])
     assert "Observed host requests: 0" in summary.output
+
+
+@pytest.mark.parametrize(
+    ("response", "state"),
+    [
+        ({"exit_code": 0, "returncode": 2}, "tool_failed"),
+        ({"exit_code": 0, "success": False}, "tool_failed"),
+        ({"exit_code": 0, "return_code": "0"}, "unknown"),
+        ({"exit_code": 0, "status": "canceled"}, "cancelled"),
+        ({"exit_code": 0, "status": "skipped"}, "skipped"),
+    ],
+)
+def test_host_result_is_consistent_with_receipts(tmp_path, hook, response, state):
+    hook(tmp_path, "PermissionRequest")
+    hook(tmp_path, "PostToolUse", tool_response=response)
+    [action] = status(tmp_path)["actions"]
+    assert action["state"] == state and not action["needs_click"]

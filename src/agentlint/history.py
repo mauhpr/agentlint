@@ -7,6 +7,8 @@ import json
 from collections import Counter
 from datetime import datetime
 
+from agentlint.ci_changes import UNFINISHED_CHECKS
+
 _FAILURES = {"failure", "timed_out", "startup_failure", "action_required"}
 _CONCLUSIONS = _FAILURES | {"success", "cancelled", "skipped", "neutral", "stale"}
 
@@ -15,6 +17,107 @@ def _natural(value, minimum=0) -> int:
     if type(value) is not int or value < minimum:
         raise ValueError("Expected a nonnegative integer count or positive identifier.")
     return value
+
+
+_SIZE_RULES = {"lines": "max-file-size", "added": "no-large-diff", "removed": "no-large-diff"}
+_CHECK_RESULTS = ("passed", "failed", "filtered", *UNFINISHED_CHECKS)
+
+
+def _external(data: dict) -> tuple[dict, dict]:
+    """Keep external check counts separate from independently matched suite receipts."""
+    rows = data.get("external_checks", [])
+    if not isinstance(rows, list):
+        raise ValueError("Expected a list of external checks.")
+    counts, inputs = Counter(), Counter()
+    for row in rows:
+        if not isinstance(row, dict) or row.get("status") not in _CHECK_RESULTS:
+            raise ValueError("Invalid external check result.")
+        status = row["status"]
+        if "input_status" in row:
+            issue = row["input_status"]
+            if issue not in ("mismatch", "unknown"):
+                raise ValueError("Invalid external check input status.")
+            inputs[issue] += 1
+            if status == "passed":
+                status = "unverified"
+        counts[status] += 1
+    if data["status"] != "incomplete" and any(counts[k] for k in UNFINISHED_CHECKS):
+        raise ValueError("Unfinished checks require an incomplete scan.")
+    return dict(sorted(counts.items())), dict(sorted(inputs.items()))
+
+
+def _origins(reviewed: dict, scope: dict, items: list[dict]) -> list[dict]:
+    """Import only bounded references and measurements. Do not copy paths or messages."""
+    stack = reviewed.get("stack", {})
+    if "finding_origins" not in stack:
+        return []
+    rows = stack["finding_origins"]
+    ranges = scope.get("stack", {}).get("ranges", [])
+    if not ranges or not isinstance(rows, list) or len(rows) != len(items):
+        raise ValueError("Expected one origin per finding in this stack.")
+    result = []
+    for number, (row, item) in enumerate(zip(rows, items, strict=True), 1):
+        if not isinstance(row, dict) or _natural(row.get("number")) != number:
+            raise ValueError("Finding number does not match this scan.")
+        basis = row.get("basis")
+        index = row.get("range")
+        certainty = row.get("certainty")
+        if basis in ("unknown", "existing"):
+            valid = index is None and (
+                (basis == "unknown" and certainty == "unknown")
+                or (
+                    basis == "existing"
+                    and item["status"] == "existing"
+                    and certainty == "confirmed"
+                )
+            )
+        elif basis == "only_touch":
+            valid = (
+                item["status"] == "new"
+                and certainty == "possible"
+                and _natural(index, 1) <= len(ranges)
+            )
+        elif basis == "first_crossing":
+            valid = (
+                item["status"] != "existing"
+                and certainty == "confirmed"
+                and _natural(index, 1) <= len(ranges)
+            )
+        else:
+            valid = False
+        if not valid:
+            raise ValueError("Invalid finding origin for these stack boundaries.")
+        clean = dict(number=number, range=index, basis=basis, certainty=certainty)
+        if "size" in row or basis == "first_crossing":
+            size = row.get("size")
+            if not isinstance(size, dict) or not isinstance(size.get("metric"), str):
+                raise ValueError("Invalid size measurement.")
+            metric = size["metric"]
+            limit, total = _natural(size.get("limit")), _natural(size.get("total"))
+            if (
+                metric not in _SIZE_RULES
+                or item.get("rule_id") != _SIZE_RULES[metric]
+                or total <= limit
+                or basis == "only_touch"
+            ):
+                raise ValueError("Measurement does not match the size rule.")
+            clean["size"] = dict(metric=metric, limit=limit, total=total)
+            if basis == "first_crossing":
+                individual = _natural(row.get("individual"))
+                clean.update(
+                    individual=individual, cumulative=_natural(row.get("cumulative"), limit + 1)
+                )
+                if index == len(ranges) and clean["cumulative"] != total:
+                    raise ValueError("The final range must agree with the full comparison.")
+                if metric == "lines":
+                    if not 0 <= clean["cumulative"] - individual <= limit:
+                        raise ValueError("The parent file must start within the size limit.")
+                else:
+                    if index == 1 and clean["cumulative"] != individual:
+                        raise ValueError("The first range starts at the comparison base.")
+                    clean["largest"] = _natural(row.get("largest"), individual)
+        result.append(clean)
+    return result
 
 
 def check_summary(data: dict, scope: dict) -> dict:
@@ -67,6 +170,7 @@ def check_summary(data: dict, scope: dict) -> dict:
         or (status != "incomplete" and (status == "failed") != bool(counts["error"]))
     ):
         raise ValueError("CI result and finding counts disagree.")
+    checks, issues = _external(data)
     return dict(
         status=status,
         errors=counts["error"],
@@ -75,6 +179,12 @@ def check_summary(data: dict, scope: dict) -> dict:
         existing=counts["existing"],
         current=counts["current"],
         findings=findings,
+        finding_origins=_origins(reviewed, scope, items),
+        external_checks=checks,
+        external_input_issues=issues,
+        size_findings=[
+            i for i, item in enumerate(items, 1) if item.get("rule_id") in _SIZE_RULES.values()
+        ],
     )
 
 
@@ -84,7 +194,7 @@ def _time(value) -> datetime:
     return stamp
 
 
-def _executions(data: dict | list, revision: str) -> tuple[list[dict], int]:
+def _executions(data: dict | list, revision: str) -> list[dict]:
     """GitHub can copy successful jobs to the next attempt under fresh IDs."""
     pages = data if isinstance(data, list) else [data]
     rows = []
@@ -146,17 +256,23 @@ def _executions(data: dict | list, revision: str) -> tuple[list[dict], int]:
     seen = {}
     ids = set()
     names = set()
-    for row in sorted(attempts, key=lambda x: x["attempt"]):
+    attempts.sort(key=lambda x: (x["attempt"], x["id"]))
+    for row in attempts:
         pair = row["name"], row["attempt"]
         if row["id"] in ids or pair in names:
             raise ValueError("Duplicate job ID or ambiguous job name in an attempt.")
         ids.add(row["id"])
         names.add(pair)
+        if row["result"] == "skipped":
+            # No execution interval exists to identify a carried result.
+            row["carried_from"] = None
+            continue
         key = (row["name"], row["start"], row["end"])
         previous = seen.setdefault(key, row)
         if (row["result"], row["step"]) != (previous["result"], previous["step"]):
             raise ValueError("Conflicting results for one execution.")
-    return list(seen.values()), len(rows) - len(seen)
+        row["carried_from"] = previous["id"] if previous is not row else None
+    return attempts
 
 
 def job_history(
@@ -168,12 +284,18 @@ def job_history(
     diagnosed: tuple[int, ...] = (),
 ) -> dict:
     """Summarize actual work. A cancellation alone says nothing about a timeout."""
-    rows, carried = _executions(data, revision)
+    attempts = _executions(data, revision)
+    rows = [row for row in attempts if row["carried_from"] is None]
     if set(diagnosed) - {r["id"] for r in rows if r["result"] == "timed_out"}:
         raise ValueError("Only a timed-out execution in this history can be marked diagnosed.")
     classes = {job["name"]: job["runner"] for job in jobs or []}
     expected = {j["name"] for j in jobs or [] if not draft or j["draft"]}
     executed = [r for r in rows if r["result"] != "skipped"]
+    span = (
+        (max(r["end"] for r in executed) - min(r["start"] for r in executed)).total_seconds()
+        if executed
+        else None
+    )
     seconds = Counter()
     by_runner = Counter()
     cancelled_by_runner = Counter()
@@ -219,7 +341,20 @@ def job_history(
         missing=missing,
         unexpected=extra,
         executions=len(executed),
-        carried_forward=carried,
+        carried_forward=len(attempts) - len(rows),
+        elapsed_span_seconds=span,
+        attempts=[
+            dict(
+                id=r["id"],
+                attempt=r["attempt"],
+                job=r["name"] if r["name"] in classes else None,
+                runner=classes.get(r["name"], "unknown"),
+                result=r["result"],
+                carried_from=r["carried_from"],
+                runner_seconds=0 if r["carried_from"] else r["seconds"],
+            )
+            for r in attempts
+        ],
         skipped=len(rows) - len(executed),
         runner_executions=dict(by_runner),
         runner_cancellations=dict(cancelled_by_runner),

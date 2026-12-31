@@ -15,12 +15,12 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-from agentlint.adapters.normalize import exit_status
+from agentlint.adapters.normalize import host_response, outcome
 from agentlint.recorder import safe_command_summary
 from agentlint.session import _cache_dir, workspace_dir
 from agentlint.utils.cache_db import cache_writer
 
-_TERMINAL = {"completed", "tool_failed", "cancelled", "agentlint_blocked", "host_denied"}
+_TERMINAL = {"completed", "tool_failed", "cancelled", "skipped", "agentlint_blocked", "host_denied"}
 _EVENTS = {
     "PreToolUse",
     "PermissionRequest",
@@ -136,42 +136,34 @@ def observe(
             ]
         )
     )
-    response = raw.get("tool_response")
-    response = response if isinstance(response, dict) else {}
+    response = host_response(raw) or {}
     status = response.get("status")
-    code = exit_status(response)
+    result = outcome(failed_event=event == "PostToolUseFailure", tool_response=response)
     if agent_event:
         state = "completed" if event == "SubagentStop" else "unknown"
     elif event == "PreToolUse":
         state = "agentlint_blocked" if blocked_rules else "unknown"
     elif event == "PermissionRequest":
         state = "awaiting_approval"
-    elif raw.get("failure_type") == "permission_denied" or status == "declined":
+    elif status == "declined":
         state = "host_denied"
-    elif raw.get("is_interrupt") is True or status == "cancelled":
+    elif status in ("cancelled", "canceled"):
         state = "cancelled"
-    elif (
-        event == "PostToolUseFailure"
-        or code is not None
-        and code != 0
-        or status == "failed"
-        or response.get("error")
-        or response.get("isError") is True
-    ):
+    elif result == "failed":
         state = "tool_failed"
-    elif status in {"running", "awaiting_approval", "unknown"}:
-        state = status
+    elif result in ("unknown", "skipped", "awaiting_approval") or status == "running":
+        state = result
     elif (
         event == "PostToolUse"
         and raw.get("tool_name") in {"Bash", "exec_command"}
-        and code is None
+        and result == "running"
         and status != "completed"
         and response.get("session_id") is not None
     ):
         # A command can yield a process handle while the host call returns.
         state = "running"
     elif (
-        code == 0
+        result == "passed"
         or status == "completed"
         or platform in {"claude", "continue", "kimi", "grok"}
         and event == "PostToolUse"

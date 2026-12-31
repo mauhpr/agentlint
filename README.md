@@ -156,7 +156,7 @@ When several agents share a checkout, use `--session-id SESSION` in place of `--
 
 Use `{file.snapshot}` for the exact staged or committed file. Commands using `{file.path}` read the checkout. [CI setup](https://mauhpr.github.io/agentlint/ci/) · [CLI reference](https://mauhpr.github.io/agentlint/cli/)
 
-Before pushing, run `agentlint impact --diff origin/main...HEAD --worktrees`. Declare the checks your project needs, supply an optional CI forecast and see what remains unverified. The preview runs offline. [Pre-push evidence and private PR trials](https://mauhpr.github.io/agentlint/impact/)
+Before pushing, run `agentlint impact --diff origin/main...HEAD --worktrees`. Use `--session-id SESSION --agent-id AGENT` to identify changes observed for one agent. Check each suite’s revision, remaining risks and the next local command. Import an optional CI forecast or job history to distinguish new executions from reused results. The preview runs offline. [Pre-push evidence and private PR trials](https://mauhpr.github.io/agentlint/impact/)
 
 <a id="faq"></a>
 

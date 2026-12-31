@@ -11,11 +11,12 @@ from pathlib import Path
 from agentlint.ci_changes import _git, changes
 from agentlint.config import AgentLintConfig
 from agentlint.evidence import git_head
-from agentlint.forecast import attach_forecast
+from agentlint.forecast import attach_forecast, describe_estimate
 from agentlint.history import check_summary, job_history
 from agentlint.project_tests import triggers
-from agentlint.proof import Proof
+from agentlint.proof import Proof, describe_observation
 from agentlint.receipt_stores import describe_sources, evidence_sources
+from agentlint.review_origins import render_origins
 from agentlint.review_scope import ReviewScope
 from agentlint.session import drift_diagnostics
 from agentlint.verification import ProjectChanges
@@ -97,7 +98,9 @@ def _overlaps(proof: Proof, paths: list[str]) -> tuple[list[dict], list[str]]:
             continue
         owners = defaultdict(set)
         if proof.session and local:
-            for group in drift_diagnostics(str(tree), proof.session, None):
+            for group in drift_diagnostics(
+                str(tree), proof.session, proof.platform, allowed=proof.keys
+            ):
                 for path in group["edited_files"]:
                     name = os.path.relpath(path, tree)
                     if name in local:
@@ -131,10 +134,16 @@ def impact(
     staged: bool = False,
     parents: tuple[str, ...] = (),
     session: str | None = None,
+    adapter: str | None = None,
+    agent: str | None = None,
     worktrees: bool = False,
     forecast: dict | list | None = None,
 ) -> dict:
     """Use the same comparisons and per-project input fingerprints as CI and the hooks."""
+    if (agent is not None or adapter) and not session:
+        raise ValueError("Choose --session-id when selecting an agent or adapter.")
+    if session is not None and not session.strip() or agent is not None and not agent.strip():
+        raise ValueError("Expected a nonempty session or agent identifier.")
     if staged and diff:
         raise ValueError("Choose either --staged or --diff.")
     head = git_head(root)
@@ -170,7 +179,7 @@ def impact(
     if review:
         tested = ProjectChanges(root, settings)
         tested.checkout()
-    proof = Proof(tested, tip, session, committed=bool(review))
+    proof = Proof(tested, tip, session, committed=bool(review), platform=adapter)
     if head != proof.head:
         raise ValueError("HEAD changed during impact analysis. Retry on a stable checkout.")
     paths = sorted({p for entries in selected.files.values() for p in entries})
@@ -178,7 +187,9 @@ def impact(
     if staged:
         working = ProjectChanges(root, settings)
         working.checkout()
-        aligned = selected.files == working.files
+        aligned = selected.files == working.files and all(
+            None not in values.values() for values in working.files.values()
+        )
     scope = review.report(None) if review else {}
     _stack(scope, rules)
     suites = proof.suites()
@@ -193,13 +204,15 @@ def impact(
         for c in row["checks"]
         if "command" in c and c["status"] != "verified"
     }
+    required = needed.copy()
     for project in components:
         options = [s for s in suites if project in s["projects"]]
         status = "unmapped" if not options else "unverified"
         if any(s["status"] == "verified" for s in options):
             status = "verified"
         elif options:
-            needed.add(options[0]["command"])
+            if not any(option["command"] in needed for option in options):
+                needed.add(options[0]["command"])
         else:
             unmapped.extend(selected.files[project])
         projects.append(dict(project=project, status=status, options=options))
@@ -215,12 +228,26 @@ def impact(
         projects=projects,
         requirements=requirements,
         missing=missing,
-        next_command=next((s["command"] for s in suites if s["command"] in needed), None)
+        next_command=next(
+            (s["command"] for s in suites if s["command"] in (required or needed)), None
+        )
         if aligned
         else None,
         review_scope=scope,
         unverified_projects=[p["project"] for p in projects if p["status"] != "verified"],
     )
+    if session:
+        from agentlint.session_review import attribution
+
+        summary["session"] = attribution(
+            root,
+            session,
+            paths,
+            platform=adapter,
+            agent=agent,
+            aligned=aligned,
+            committed=bool(review),
+        )
     if forecast is not None:
         attach_forecast(summary, forecast)
     if worktrees:
@@ -228,6 +255,7 @@ def impact(
         summary["worktrees_available"] = proof.worktrees_available
     if head != git_head(root):
         raise ValueError("HEAD changed during impact analysis. Retry on a stable checkout.")
+    summary["readiness"] = _assessment(summary)
     return summary
 
 
@@ -253,6 +281,103 @@ def attach_reports(
         report["history"] = job_history(
             history, report["tip"], forecast.get("jobs"), draft=draft, diagnosed=diagnosed
         )
+    if ci is not None or history is not None:
+        report["readiness"] = _assessment(report)
+
+
+def _assessment(report: dict) -> dict:
+    """Count relevant suites once. A local match cannot decide whether to merge."""
+    required = {
+        c["command"]: c for r in report["requirements"] for c in r["checks"] if "command" in c
+    }
+    options = {s["command"]: s for p in report["projects"] for s in p["options"]}
+    options.update(required)
+    risks = []
+    if not report["checkout_matches"]:
+        risks.append("checkout_differs")
+    if report["unmapped_paths"]:
+        risks.append("unmapped_paths")
+    if report["missing"]:
+        risks.append("missing_requirements")
+    if report["unverified_projects"]:
+        risks.append("unverified_projects")
+    if report.get("session", {}).get("status") == "unavailable":
+        risks.append("session_unavailable")
+    if report.get("overlaps"):
+        risks.append("overlapping_edits")
+    if report.get("unavailable_worktrees") or not report.get("worktrees_available", True):
+        risks.append("worktrees_unavailable")
+    ci = report.get("ci", {})
+    if ci.get("status") != "passed":
+        risks.append("scan_" + ci.get("status", "unavailable"))
+    if ci.get("warnings"):
+        risks.append("review_warnings")
+    if ci.get("external_input_issues"):
+        risks.append("unverified_external_inputs")
+    if ci.get("external_checks", {}).get("failed"):
+        risks.append("failed_external_checks")
+    history = report.get("history")
+    if not history:
+        risks.append("job_history_unavailable")
+    else:
+        if history["outstanding"]:
+            risks.append("unsuccessful_jobs")
+        if history["missing"] or not history["executions"]:
+            risks.append("missing_jobs")
+        if history["undiagnosed_retries"]:
+            risks.append("undiagnosed_retries")
+    observations = [
+        dict(
+            command=s["command"],
+            required=s["command"] in required,
+            status=s["status"],
+            reason=s["reason"],
+            proof=s["proof"],
+            **s["observation"],
+        )
+        for s in options.values()
+        if s["observation"]
+    ]
+    matched = (
+        report["checkout_matches"] and not report["missing"] and not report["unverified_projects"]
+    )
+    return dict(
+        local_evidence=(
+            "no_changes" if not report["paths"] else "matched" if matched else "incomplete"
+        ),
+        risks=risks,
+        required_suites=len(required),
+        verified_suites=sum(s["status"] == "verified" for s in options.values()),
+        observed_suites=len(observations),
+        relevant_suites=len(options),
+        missing_critical=[
+            r["name"] for r in report["requirements"] if r["critical"] and not r["verified"]
+        ],
+        observations=observations,
+    )
+
+
+def _verification_lines(report: dict) -> list[str]:
+    summary = report["readiness"]
+    lines = [
+        f"Local evidence · {summary['local_evidence']} · {summary['verified_suites']}/{summary['relevant_suites']} relevant suites verified · {summary['required_suites']} explicitly required",
+    ]
+    if summary["missing_critical"]:
+        lines.append("  Critical evidence outstanding · " + ", ".join(summary["missing_critical"]))
+    if session := report.get("session"):
+        paths = session["paths"]
+        target = "selected agent" if session["agent_selected"] else "session"
+        lines.append(f"  Observed writes · {target} · {session['status']} · session-wide proof")
+        for kind, names in paths.items():
+            if names:
+                lines.append(f"    {kind} · {len(names)} paths · {names[:3]!r}")
+        if session.get("truncated"):
+            lines.append("    Write history truncated. Some paths cannot be attributed.")
+    for row in summary["observations"]:
+        note = f" · {row['reason']}" if row["reason"] else ""
+        lines.append(f"  {row['command']} · {row['status']}{note}")
+        lines.append("    " + describe_observation(row, row["proof"]))
+    return lines
 
 
 def _readiness(report: dict) -> list[str]:
@@ -261,8 +386,20 @@ def _readiness(report: dict) -> list[str]:
         lines.append(
             f"Scan · {ci['status']} · {ci['errors']} errors · {ci['warnings']} warnings · {ci['new']} new, {ci['existing']} existing, {ci['current']} unclassified findings"
         )
-        for row in [f for f in ci["findings"] if f["severity"] != "info"][:3]:
-            lines.append(f"  #{row['number']} · {row['severity']} · {row['id']}")
+        sizes = set(ci["size_findings"])
+        if sizes:
+            lines.append(f"  {len(sizes)} size findings across the full comparison")
+        lines.extend(render_origins(ci["finding_origins"]))
+        for row in ci["findings"]:
+            if row["severity"] == "error" or row["number"] not in sizes:
+                lines.append(f"  #{row['number']} · {row['severity']} · {row['id']}")
+        if checks := ci["external_checks"]:
+            lines.append("  External checks · " + ", ".join(f"{n} {k}" for k, n in checks.items()))
+        if issues := ci.get("external_input_issues"):
+            detail = ", ".join(f"{n} {k}" for k, n in issues.items())
+            lines.append(
+                f"  Unverified external inputs · {detail} · rerun on the selected snapshot"
+            )
     else:
         lines.append(
             "Scan unavailable. Attach an AgentLint --review-scope report with --ci-report."
@@ -271,6 +408,19 @@ def _readiness(report: dict) -> list[str]:
         lines.append(
             f"CI history · {history['prediction']} preview · {history['executions']} jobs · {history['retries']} retries · {history['runner_total']:g}s runner time including {history['cancelled_seconds']:g}s canceled"
         )
+        span = history["elapsed_span_seconds"]
+        if span is not None:
+            lines.append(f"  {span:g}s first start to last finish including gaps · billing unknown")
+        for item in history["attempts"]:
+            source = item["carried_from"]
+            work = (
+                f"carried from job {source} · 0s additional"
+                if source
+                else f"{item['runner_seconds']:g}s"
+            )
+            lines.append(
+                f"  Attempt {item['attempt']} · job {item['id']} · {item['job'] or 'unknown'} · {item['result']} · {work}"
+            )
         if history["missing"] or history["unexpected"]:
             lines.append(
                 f"  Missing jobs {history['missing']!r} · unexpected job IDs {history['unexpected']!r}"
@@ -298,6 +448,7 @@ def render(report: dict) -> str:
         f"Impact · {report['snapshot']} · {report['base'][:9]}...{report['tip'][:9]} · {len(report['paths'])} paths",
         describe_sources(report["evidence_sources"]),
     ]
+    lines.extend(_verification_lines(report))
     if not report["paths"]:
         lines.append("No changes in this snapshot. For a committed PR use --diff BASE...TIP.")
     for row in report["projects"]:
@@ -326,10 +477,15 @@ def render(report: dict) -> str:
         lines.append("Expected CI")
         for stage in ("draft", "ready"):
             counts = ", ".join(f"{name} {count}" for name, count in plan[stage].items())
-            lines.append(f"  {stage} · {counts or 'no jobs'}")
+            estimate = describe_estimate(plan.get("estimates", {}).get(stage, {}))
+            lines.append(
+                f"  {stage} · {counts or 'no jobs'}" + (f" · {estimate}" if counts else "")
+            )
         for job in plan.get("jobs", []):
             example = f" · {job['paths'][0]!r}" if job["paths"] else ""
             lines.append(f"    {job['name']} ({job['runner']}) · {job['reason']}{example}")
+            if job.get("estimate"):
+                lines.append("      " + describe_estimate(job["estimate"]))
         if plan.get("fallback"):
             lines.append(f"  Full suite fallback · {plan['fallback'][0]!r}")
     else:

@@ -71,24 +71,34 @@ def exit_status(tool_response: object) -> int | None:
     """Extract an exit status from a hook payload's tool response, if present."""
     if not isinstance(tool_response, dict):
         return None
-    for key in ("exit_code", "exitCode", "returncode", "return_code", "exit_status"):
-        value = tool_response.get(key)
-        if isinstance(value, int) and not isinstance(value, bool):
-            return value
-    return None
+    return _exit_result(tool_response)[0]
+
+
+def _exit_result(response: dict) -> tuple[int | None, str | None]:
+    """Only consistent integers can prove success. Never invent a code on conflict."""
+    keys = ("exit_code", "exitCode", "returncode", "return_code", "exit_status")
+    values = [response[k] for k in keys if k in response]
+    if not values or all(v is None for v in values):
+        return None, None
+    codes = {v for v in values if type(v) is int}
+    if len(codes) != 1 or any(type(v) is not int for v in values):
+        return None, "failed" if any(codes) else "unknown"
+    code = codes.pop()
+    return code, "failed" if code else "passed"
 
 
 def outcome(*, failed_event: bool, tool_response: object) -> str:
     """Report observed completion or an explicit pending/unknown host state."""
     if failed_event:
         return "failed"
-    status = exit_status(tool_response)
-    if status is not None and status != 0:
-        return "failed"
+    result = None
     if isinstance(tool_response, dict):
+        _, result = _exit_result(tool_response)
         host_status = tool_response.get("status")
         if (
-            host_status in ("failed", "cancelled", "declined", "interrupted", "timed_out")
+            result == "failed"
+            or host_status
+            in ("failed", "cancelled", "canceled", "declined", "interrupted", "timed_out")
             or tool_response.get("error")
             or tool_response.get("isError") is True
             or tool_response.get("is_error") is True
@@ -97,13 +107,11 @@ def outcome(*, failed_event: bool, tool_response: object) -> str:
             or tool_response.get("timed_out") is True
         ):
             return "failed"
-        if host_status in ("awaiting_approval", "running", "unknown"):
+        if host_status in ("awaiting_approval", "running", "unknown", "skipped"):
             return host_status
-    if status is None:
-        if isinstance(tool_response, dict) and tool_response.get("session_id") is not None:
+        if result is None and tool_response.get("session_id") is not None:
             return "running"
-        return "completed"
-    return "passed"
+    return result or "completed"
 
 
 def activity_payload(
@@ -186,6 +194,21 @@ def tool_directory(payload: dict, project_dir: str, platform: str) -> str | None
     )
 
 
+def host_response(payload: dict) -> dict | None:
+    """Share host decisions across activity, drift and verification, even on exit zero."""
+    response = payload.get("tool_response")
+    if isinstance(response, str) and payload.get("tool_name") == "Bash":
+        # A text summary can explain a reminder. It cannot certify a run.
+        response = {"output": response, "text_only": True}
+    if not isinstance(response, dict):
+        response = None
+    if payload.get("failure_type") == "permission_denied":
+        return {**(response or {}), "status": "declined"}
+    if payload.get("is_interrupt") is True and (response or {}).get("status") != "declined":
+        return {**(response or {}), "status": "cancelled"}
+    return response
+
+
 def hook_context(platform, event, payload, project_dir, session_state, working_directory):
     """All evaluation paths use the same normalized hook metadata."""
     project_dir = os.path.abspath(project_dir)
@@ -199,10 +222,6 @@ def hook_context(platform, event, payload, project_dir, session_state, working_d
             inputs = {**inputs, "file_path": os.path.join(base, name)}
         if event == HookEvent.PRE_TOOL_USE and payload["tool_name"] != "Read":
             content = inputs.get("content")
-    response = payload.get("tool_response")
-    if isinstance(response, str) and payload["tool_name"] == "Bash":
-        # A text summary can explain a reminder. It cannot certify a run.
-        response = {"output": response, "text_only": True}
     return RuleContext(
         event=event,
         tool_name=payload["tool_name"],
@@ -220,5 +239,5 @@ def hook_context(platform, event, payload, project_dir, session_state, working_d
         agent_platform=platform,
         tool_use_id=payload.get("tool_use_id"),
         working_directory=working_directory,
-        tool_response=response if isinstance(response, dict) else None,
+        tool_response=host_response(payload),
     )

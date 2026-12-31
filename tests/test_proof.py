@@ -454,3 +454,293 @@ def test_requirement_bindings_also_protect_commit_reminders(repo, monkeypatch):
 
     monkeypatch.setattr(ProjectChanges, "checkout", unavailable)
     assert uncovered_edits(root, settings, state, receipts) == ["api/input"]
+
+
+def test_observation_details_remain_scoped_and_show_stale_success(repo):
+    hook(repo, UNIT, event="PreToolUse")
+    hook(repo, UNIT)
+    row = explain(repo, UNIT, "--session-id", "active")
+    observed = row["observation"]
+    assert row["status"] == "verified"
+    assert observed["runner"] == "pytest"
+    assert observed["worktree"] == str(repo.resolve())
+    assert observed["revision"] == find_receipts(str(repo))[0]["git_sha"]
+    assert observed["fresh"] and observed["observed_at"].endswith("+00:00")
+    assert observed["exit_code"] == 0 and observed["result"] == "passed"
+    assert observed["capture"] == "start-and-completion"
+    assert observed["selection"] == "declared" and observed["filter"] is None
+    hidden = explain(repo, UNIT, "--session-id", "different")
+    assert hidden["observation"] is None and hidden["receipt_source"] is None
+    (repo / "api/test.py").write_text("pass")
+    GitRepo().git(repo, "commit", "-qam", "second")
+    changed = explain(repo, UNIT)
+    assert changed["reason"] == "stale_commit" and changed["observation"] == observed
+    output = invoke(repo, "evidence", "--explain")
+    assert "pytest · observed passed · exit 0" in output and observed["revision"][:12] in output
+
+
+@pytest.mark.parametrize("status", ["cancelled", "timed_out"])
+def test_stopped_reruns_invalidate_pass_with_specific_reason(repo, status):
+    for report in ({"exit_code": 0}, {"status": status, "stderr": "internal text"}):
+        hook(repo, UNIT, event="PreToolUse")
+        hook(repo, UNIT, report=report)
+    stopped = explain(repo, UNIT)
+    assert stopped["reason"] == status
+    assert stopped["observation"]["result"] == status
+    assert stopped["observation"]["exit_code"] is None
+    assert stopped["observation"]["capture"] == "start-only"
+    assert not find_receipts(str(repo))
+    assert "internal text" not in json.dumps(stopped)
+
+
+@pytest.mark.parametrize("selector", ["-k", "-m"])
+def test_only_disclose_known_selector_without_filter_value(repo, selector):
+    hook(repo, UNIT + " " + selector + " private_scenario")
+    result = explain(repo, UNIT)
+    assert result["observation"]["filter"] == selector
+    assert result["observation"]["selection"] == "filtered"
+    assert result["reason"] == "filtered"
+    assert "private_scenario" not in json.dumps(result)
+
+
+def test_external_data_never_manufactures_valid_provenance(repo):
+    verify(repo)
+    [path] = receipts_dir().glob("*.json")
+    original = json.loads(path.read_text())
+    for invalid in [
+        "0001-01-01T00:00:00+01:00",
+        datetime.now(UTC).replace(tzinfo=None).isoformat(),
+    ]:
+        path.write_text(json.dumps(dict(original, created_at=invalid)))
+        assert explain(repo)["reason"] == "unobserved"
+    path.write_text(
+        json.dumps(
+            dict(
+                original,
+                result=["receipt-only-result"],
+                git_sha="receipt-only-revision",
+                exit_code=False,
+                capture="receipt-only-capture",
+            )
+        )
+    )
+    row = explain(repo)
+    assert row["observation"]["result"] == "unknown"
+    assert row["observation"]["revision"] is None and row["observation"]["exit_code"] is None
+    assert row["status"] == "unverified"
+    assert "receipt-only-" not in json.dumps(row)
+    path.write_text(json.dumps(original))
+    (receipts_dir() / "failure.json").write_text(json.dumps(dict(original, result="failed")))
+    assert explain(repo)["reason"] == "failed"
+
+
+@pytest.mark.parametrize(
+    "command, detail",
+    [
+        (UNIT + " || true", "failure"),
+        (UNIT + " | tail -n 5", "pipeline"),
+        (UNIT + " &", "background"),
+        (UNIT + "; echo private", "multiple commands"),
+        (
+            "(set -e; (pytest api -q)) > private.log 2>&1; rc=$?; tail -8 private.log; exit $rc",
+            "shell group",
+        ),
+        ('pytest "$private"', "shell expression"),
+    ],
+)
+def test_command_scope_explains_wrappers_even_when_suite_previously_passed(repo, command, detail):
+    hook(repo, UNIT, event="PreToolUse")
+    hook(repo, UNIT, report={"exit_code": 0, "stdout": "1 passed"})
+    assert explain(repo, UNIT)["status"] == "verified"
+    args = ["evidence", "--explain", "--command", command]
+    report = json.loads(invoke(repo, *args, "--json"))
+    scope = report["command_scope"]
+    assert scope["status"] == "unverified" and scope["reason"] == "unknown"
+    assert detail in scope["explanation"].lower()
+    assert "agentlint verify" in scope["explanation"] and "private" not in json.dumps(scope)
+    assert scope["explanation"] in invoke(repo, *args)
+    assert explain(repo, UNIT)["status"] == "verified"
+
+
+@pytest.mark.parametrize(
+    ("response", "reason", "code"),
+    [
+        ({"exit_code": 0, "exitCode": 1}, "failed", None),
+        ({"returncode": 4, "return_code": 0}, "failed", None),
+        ({"exit_code": 0, "returncode": False}, "unknown", None),
+        ({"exit_code": 0, "status": "canceled"}, "cancelled", 0),
+        ({"exit_code": 0, "status": "skipped"}, "skipped", 0),
+    ],
+)
+def test_inconsistent_or_unrun_completion_cannot_confirm_suite(repo, response, reason, code):
+    for report in ({"exit_code": 0}, response):
+        hook(repo, UNIT, event="PreToolUse")
+        hook(repo, UNIT, report=dict(report, stdout="1 passed"))
+    row = explain(repo, UNIT)
+    assert row["status"] == "unverified" and row["reason"] == reason
+    assert row["observation"]["exit_code"] == code
+
+
+def test_equal_exit_aliases_can_confirm_suite(repo):
+    hook(repo, UNIT, event="PreToolUse")
+    hook(repo, UNIT, report={"exit_code": 0, "exit_status": 0, "stdout": "1 passed"})
+    assert explain(repo, UNIT)["status"] == "verified"
+
+
+def test_stopped_command_uses_starting_commit(repo):
+    hook(repo, UNIT, event="PreToolUse", call="one")
+    git = GitRepo().git
+    git(repo, "branch", "original")
+    git(repo, "commit", "--allow-empty", "-qm", "second")
+    hook(repo, UNIT, report={"status": "cancelled"}, call="one")
+    record = explain(repo, UNIT)
+    assert record["reason"] == "stale_commit"
+    assert record["observation"]["result"] == "cancelled"
+    assert record["observation"]["capture"] == "start-only"
+    git(repo, "switch", "-q", "original")
+    assert explain(repo, UNIT)["reason"] == "cancelled"
+
+
+def test_scope_proof_distinguishes_latest_observed_failure(repo):
+    hook(repo, UNIT, event="PreToolUse")
+    hook(repo, UNIT)
+    git = GitRepo().git
+    git(repo, "branch", "original")
+    git(repo, "commit", "--allow-empty", "-qm", "different")
+    hook(repo, UNIT, event="PreToolUse")
+    hook(repo, UNIT, result=1)
+    failure = explain(repo, UNIT)["observation"]
+    git(repo, "switch", "-q", "original")
+    row = explain(repo, UNIT)
+    assert row["status"] == "verified"
+    assert row["observation"]["revision"] == failure["revision"]
+    assert row["observation"]["result"] == "failed"
+    assert row["observation"]["scope_reason"] == "stale_commit"
+    assert row["proof"]["result"] == "passed"
+    assert row["proof"]["revision"] != failure["revision"]
+    text = invoke(repo, "evidence", "--explain")
+    assert "observed failed" in text and "Matching proof" in text
+    assert "observed passed" in text and "tested commit differs" in text
+
+
+def test_filtered_followup_displays_both_observation_and_earlier_exact_pass(repo):
+    hook(repo, UNIT, event="PreToolUse")
+    hook(repo, UNIT)
+    hook(repo, UNIT + " -k private-case", report={"exit_code": 0})
+    row = explain(repo, UNIT)
+    assert row["status"] == "verified"
+    assert row["observation"]["filter"] == "-k"
+    assert row["observation"]["scope_reason"] == "filtered"
+    assert row["proof"]["result"] == "passed" and row["proof"]["filter"] is None
+    assert "private-case" not in json.dumps(row)
+
+
+@pytest.mark.parametrize("via_hook", [True, False])
+def test_observed_pass_with_changed_inputs_never_becomes_proof(repo, via_hook):
+    src = "from pathlib import Path\nPath('shared/x').write_text('changed')\nprint('1 passed')\n"
+    (repo / "api/test.py").write_text(src)
+    if via_hook:
+        hook(repo, CHECK, event="PreToolUse")
+        (repo / "shared/x").write_text("changed")
+        hook(repo, CHECK, report={"exit_code": 0, "stdout": "1 passed"})
+    else:
+        verify(repo, CHECK, code=1)
+    row = explain(repo)
+    assert row["reason"] == "changed_inputs" and row["status"] == "unverified"
+    assert row["proof"] is None
+    assert row["observation"]["result"] == "passed"
+    assert row["observation"]["exit_code"] == 0
+
+
+@pytest.mark.parametrize("event", ["PostToolUse", "PostToolUseFailure"])
+@pytest.mark.parametrize(
+    ("flags", "reason", "activity"),
+    [
+        ({"is_interrupt": True}, "cancelled", "cancelled"),
+        ({"failure_type": "permission_denied"}, "declined", "host_denied"),
+    ],
+)
+def test_host_stop_cannot_certify_runner(repo, event, flags, reason, activity):
+    from agentlint.activity import snapshot
+
+    hook(repo, UNIT, event="PreToolUse", call="one")
+    invoke(
+        repo,
+        "check",
+        "--adapter",
+        "claude",
+        "--event",
+        event,
+        payload=dict(
+            tool_name="Bash",
+            tool_input={"command": UNIT},
+            session_id="active",
+            agent_id="worker",
+            tool_use_id="one",
+            cwd=str(repo),
+            tool_response={"exit_code": 0, "stdout": "1 passed"},
+            **flags,
+        ),
+    )
+    [action] = snapshot(str(repo))["actions"]
+    assert action["state"] == activity
+    row = explain(repo, UNIT)
+    assert row["status"] == "unverified" and row["reason"] == reason
+    assert row["observation"]["result"] == reason and row["proof"] is None
+
+
+def test_selected_session_filters_before_invalidation(repo):
+    for session, code in (("first", 0), ("second", 1)):
+        hook(repo, UNIT, event="PreToolUse", session=session)
+        hook(repo, UNIT, result=code, session=session)
+    first = json.loads(invoke(repo, "evidence", "--explain", "--json", "--session-id", "first"))
+    assert first["suites"][1]["status"] == "verified"
+    assert len(first["receipts"]) == 1
+    assert first["session_last_tests"][0]["result"] == "passed"
+    combined = json.loads(invoke(repo, "evidence", "--explain", "--json"))
+    assert combined["suites"][1]["reason"] == "failed"
+    assert not combined["receipts"]
+
+
+def test_drift_cannot_change_the_host_selected_by_available_receipts(repo, monkeypatch):
+    from agentlint import review_store
+    from agentlint.session import native_key
+
+    hook(repo, UNIT, event="PreToolUse")
+    hook(repo, UNIT)
+    args = ("evidence", "--explain", "--json", "--session-id", "active")
+    assert json.loads(invoke(repo, *args))["session_last_tests"]
+    [path] = receipts_dir().glob("*.json")
+    row = json.loads(path.read_text())
+    path.write_text(json.dumps(dict(row, session_id=native_key("codex", "active"))))
+    monkeypatch.setattr(review_store, "_path", lambda: repo.parent / "absent")
+    selected = json.loads(invoke(repo, *args))
+    assert selected["suites"][1]["status"] == "verified"
+    assert not selected["session_last_tests"]
+
+
+def test_completion_after_head_change_keeps_the_starting_revision(repo):
+    from agentlint.evidence import git_head
+
+    original = git_head(str(repo))
+    hook(repo, UNIT, event="PreToolUse", call="first")
+    git = GitRepo().git
+    git(repo, "branch", "original")
+    git(repo, "commit", "--allow-empty", "-qm", "second")
+    hook(repo, UNIT, call="first")
+    record = explain(repo, UNIT)
+    assert record["reason"] == "stale_commit"
+    assert record["observation"]["result"] == "passed"
+    assert record["observation"]["revision"] == original
+    git(repo, "switch", "-q", "original")
+    assert explain(repo, UNIT)["reason"] == "changed_inputs"
+
+
+def test_overlapping_stops_do_not_claim_a_commit(repo):
+    for _ in range(2):
+        hook(repo, UNIT, event="PreToolUse")
+    for _ in range(2):
+        hook(repo, UNIT, report={"status": "cancelled"})
+        observation = explain(repo, UNIT)["observation"]
+        assert observation["result"] == "cancelled"
+        assert observation["revision"] is None

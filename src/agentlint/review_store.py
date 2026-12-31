@@ -64,10 +64,7 @@ def _select(db, root: str, *, last: bool, session_id: str | None, platform: str 
     query = "SELECT session,initial,data FROM reviews WHERE workspace=? AND updated>?"
     args = [digest(root), time.time() - _RETENTION]
     if not last:
-        keys = session_keys(session_id, platform)
-        if session_id and not platform:
-            # Explicit integration keys are looked up by digest, never as a path.
-            keys.add(session_id)
+        keys = session_keys(session_id, platform, stored=True)
         query += " AND session IN (" + ",".join("?" for _ in keys) + ")"
         args.extend(digest(k) for k in keys)
     rows = db.execute(query + " ORDER BY updated DESC LIMIT 2", args).fetchall()
@@ -76,16 +73,40 @@ def _select(db, root: str, *, last: bool, session_id: str | None, platform: str 
     return rows[0] if rows else None
 
 
+def _read_row(root, *, last=False, session_id=None, platform=None):
+    path = _path()
+    if not path.exists() or path.is_symlink():
+        return None
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        return _select(db, root, last=last, session_id=session_id, platform=platform)
+
+
+def evidence_keys(
+    root: str, session_id: str, platform: str | None, history: list[dict]
+) -> set[str]:
+    """A missing review database cannot establish that a host ID is unambiguous."""
+    keys = session_keys(session_id, platform, stored=True)
+    if platform:
+        return keys
+    matches = {
+        r["session_id"]
+        for r in history
+        if r["repo"] == root and isinstance(r.get("session_id"), str) and r["session_id"] in keys
+    }
+    review = _read_row(root, session_id=session_id)
+    if review:
+        matches.update(k for k in keys if digest(k) == review[0])
+    if len(matches) > 1:
+        raise ValueError("Ambiguous session ID. Select an adapter.")
+    return matches or keys
+
+
 def read(
     project_dir: str, *, last=False, session_id=None, platform=None
 ) -> tuple[Scope, dict] | None:
     """Read without initializing a database or inspecting another worktree."""
-    path = _path()
-    if not path.exists() or path.is_symlink():
-        return None
     root = workspace_dir(project_dir)
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
-        row = _select(db, root, last=last, session_id=session_id, platform=platform)
+    row = _read_row(root, last=last, session_id=session_id, platform=platform)
     if not row:
         return None
     data = json.loads(row[2])

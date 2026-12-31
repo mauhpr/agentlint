@@ -106,6 +106,7 @@ def main() -> None:
                 "tests/test_saved_status.py",
                 "tests/test_review_context.py",
                 "tests/test_review_scope.py",
+                "tests/test_review_origins.py",
                 "tests/test_module_rules.py",
                 "tests/test_suffix_coverage.py",
                 "tests/test_stack_sizes.py",

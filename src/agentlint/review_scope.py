@@ -18,6 +18,7 @@ from agentlint.review_components import (
     component_paths,
     component_reviews,
 )
+from agentlint.review_origins import finding_origins, previous_name
 
 _GENERIC = {
     "app",
@@ -123,11 +124,18 @@ def _stack_ranges(
     return list(pairwise([start, *tips]))
 
 
-def _stack_report(root: str, ranges: list[tuple[str, str]], findings: list[Violation]) -> dict:
+def _stack_report(
+    root: str,
+    ranges: list[tuple[str, str]],
+    findings: list[Violation],
+    target: str,
+    originals: dict,
+) -> dict:
     """Read each supplied range once. Never rerun rules or commands on a slice."""
     large = [v for v in findings if v.rule_id == "no-large-diff" and v.file_path]
     # Work backwards so each Git rename maps to the path in the final report.
-    paths = {v.file_path: v.file_path for v in large}
+    paths = {v.file_path: v.file_path for v in findings if v.file_path}
+    traces = defaultdict(list)
     sizes = {path: {} for path in paths}
     unavailable = set()
     rows = []
@@ -150,9 +158,14 @@ def _stack_report(root: str, ranges: list[tuple[str, str]], findings: list[Viola
             removed=sum(c.removed for c in delta.values()),
             renames={names[c.path]: c.previous_path for c in delta.values() if c.previous_path},
         )
-        for final, path in paths.items():
+        moved_from = {os.path.join(root, name) for name in row["renames"].values()}
+        for final, path in list(paths.items()):
             if not (change := delta.get(path)):
+                if path in moved_from:
+                    # A later file reused the source of this rename. Its history ends here.
+                    del paths[final]
                 continue
+            traces[final].append((len(ranges) + 1 - len(rows), change))
             if change.skipped in {"binary", "unreadable"}:
                 unavailable.add(final)
                 continue
@@ -183,7 +196,12 @@ def _stack_report(root: str, ranges: list[tuple[str, str]], findings: list[Viola
         finding.suggestion = f"{finding.suggestion} {detail}"
     rows.reverse()
     result = dict(
-        parents=[tip for _, tip in ranges[:-1]], files=dict(sorted(report.items())), ranges=rows
+        parents=[tip for _, tip in ranges[:-1]],
+        files=dict(sorted(report.items())),
+        ranges=rows,
+        finding_origins=finding_origins(
+            root, target, ranges, findings, traces, originals, unavailable
+        ),
     )
     if any(row["status"] == "unavailable" for row in rows):
         return {**result, "status": "incomplete"}
@@ -215,6 +233,7 @@ class ReviewScope:
         self.sources: dict[str, _Area] = {}
         self.paths: dict[str, tuple[str, ...]] = {}
         self.totals: dict[str, dict[str, int]] = {}
+        self.originals: dict[str, str | None] = {}
         self.tests: dict[str, set[str]] = defaultdict(set)
 
     def add(self, change: Change) -> None:
@@ -228,6 +247,8 @@ class ReviewScope:
         relative = path.as_posix()
         self.paths[relative] = _words(path.stem)
         self.totals[relative] = dict(added=change.added, removed=change.removed)
+        if self.ranges:
+            self.originals[change.path] = previous_name(self.root, change)
         if category == "tests":
             for word in self.paths[relative]:
                 self.tests[word].add(component)
@@ -405,7 +426,9 @@ class ReviewScope:
             advisory=advisory,
         )
         if self.ranges:
-            result["stack"] = _stack_report(self.root, self.ranges, findings or [])
+            result["stack"] = _stack_report(
+                self.root, self.ranges, findings or [], self.base_sha, self.originals
+            )
             for row in result["stack"]["ranges"]:
                 if row["status"] == "complete":
                     row["components"] = component_paths(row["files"], self.projects)

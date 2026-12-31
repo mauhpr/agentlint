@@ -14,6 +14,7 @@ import os
 
 from agentlint.config import get_rule_setting
 from agentlint.core.analysis import AnalysisDiagnostic, Certainty, VerifiedFact
+from agentlint.core.models import SizeMeasurement
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.file_patterns import CODE_EXTENSIONS, exempt_test_file
 from agentlint.utils.git import snapshot_counts
@@ -152,6 +153,7 @@ class NoLargeDiff(Rule):
                 Violation(
                     rule_id=self.id,
                     message=f"{added} lines added {scope} ({limit_label} {max_added})",
+                    size=SizeMeasurement("added", added, max_added),
                     severity=self.severity,
                     file_path=context.file_path,
                     suggestion=(
@@ -175,6 +177,7 @@ class NoLargeDiff(Rule):
                     severity=self.severity,
                     file_path=context.file_path,
                     operation="delete" if deleting else "update",
+                    size=SizeMeasurement("removed", removed, max_removed),
                     suggestion=(
                         "Verify the file is no longer needed and recovery is available."
                         if deleting

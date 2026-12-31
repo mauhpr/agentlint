@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import subprocess
 import time
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 
 from agentlint.ci_changes import _git
@@ -19,8 +21,8 @@ from agentlint.evidence import (
     records,
     scope_id,
 )
-from agentlint.runners import identify_runner, runner_operations, selection_limit
-from agentlint.session import session_keys
+from agentlint.review_store import evidence_keys
+from agentlint.runners import identify_runner, runner_operations, selection_detail, selection_limit
 from agentlint.verification import ProjectChanges
 
 REASONS = {
@@ -37,6 +39,9 @@ REASONS = {
     "skipped": "Some or all tests were skipped.",
     "filtered": "A filtered or partial run cannot verify this suite.",
     "failed": "The last run failed.",
+    "declined": "The host denied permission to run this command.",
+    "cancelled": "The last run was cancelled.",
+    "timed_out": "The last run timed out.",
     "unsupported_runner": "AgentLint could not identify this runner.",
     "not_executed": "This command lists tests or requests a dry run.",
     "unknown_inputs": "Cannot verify all inputs for this snapshot.",
@@ -74,7 +79,23 @@ def explain_command(command: str, settings: dict, suites: list[dict]) -> dict:
     """Classify a request without executing or storing the supplied text."""
     operations = runner_operations(command, settings.get("suites", []))
     if not operations or len(operations) != 1 or operations[0].separator in {"&", "|", "||", "&&"}:
-        return _row("unknown")
+        separators = {op.separator for op in operations or ()}
+        if "||" in separators:
+            detail = "An alternative after || can hide a test failure."
+        elif "&" in separators:
+            detail = "A background job can outlive the reported command."
+        elif "|" in separators:
+            detail = "A pipeline does not identify a single suite by itself."
+        elif operations:
+            detail = "Multiple commands cannot be matched to one exact suite here."
+        else:
+            kind = "shell group" if command.lstrip().startswith(("(", "{")) else "shell expression"
+            detail = f"Cannot isolate an exact suite in this {kind}."
+        return {
+            **_row("unknown"),
+            "explanation": detail
+            + " Check the configured command with agentlint verify -- COMMAND.",
+        }
     op = operations[0]
     words = list(op.words)
     if op.kind == "display":
@@ -91,6 +112,83 @@ def explain_command(command: str, settings: dict, suites: list[dict]) -> dict:
     return _row("unscoped" if suites else "unobserved")
 
 
+def _observation(row: dict, command: str, reason: str | None, oldest: float) -> dict:
+    """Expose bounded provenance, never output, filter values or external receipt text."""
+    result = row.get("result")
+    code = row.get("exit_code")
+    revision = row.get("git_sha")
+    if type(code) is not int:
+        code = None
+    if not isinstance(revision, str) or not re.fullmatch(
+        r"[0-9a-f]{40}(?:[0-9a-f]{24})?", revision
+    ):
+        revision = None
+    capture = row.get("capture")
+    words = shlex.split(command)
+    limit, option = selection_detail(words)
+    if reason == "filtered":
+        observed = row.get("command")
+        if isinstance(observed, str) and _extended(command, observed):
+            limit, option = selection_detail(shlex.split(observed))
+        limit = limit or "filtered"
+    if row["kind"] == "test-run" and _passed(row):
+        result = "passed"
+    elif (
+        row["kind"] == "test-observation"
+        and row.get("observed_result") == "passed"
+        and code == 0
+        and result in ("changed_inputs", "unknown")
+    ):
+        # A successful runner cannot certify different inputs.
+        result = "passed"
+    elif result not in (
+        "skipped",
+        "filtered",
+        "failed",
+        "changed_inputs",
+        "declined",
+        "cancelled",
+        "timed_out",
+    ):
+        result = "failed" if code else "unknown"
+    return dict(
+        runner=identify_runner(words, (command,)) or "unknown",
+        worktree=row["repo"],
+        revision=revision,
+        receipt_source=row["_source"],
+        observed_at=datetime.fromtimestamp(row["_created_ts"], UTC).isoformat(),
+        fresh=row["_created_ts"] >= oldest,
+        selection=limit or ("declared" if row["kind"] == "test-run" else "unknown"),
+        filter=option,
+        capture=capture
+        if capture in ("start-and-completion", "start-only", "completion")
+        else "unknown",
+        result=result,
+        exit_code=code,
+    )
+
+
+def describe_observation(row: dict, proof: dict | None = None) -> str:
+    """Describe the latest run separately from any earlier qualifying proof."""
+    text = _describe_run(row)
+    if reason := row.get("scope_reason"):
+        text += " · " + REASONS[reason]
+        if proof:
+            text += "\n    Matching proof · " + _describe_run(proof)
+    return text
+
+
+def _describe_run(row: dict) -> str:
+    code = row["exit_code"]
+    selector = row["filter"] or ("unknown filter" if row["selection"] == "filtered" else "")
+    return (
+        f"{row['runner']} · observed {row['result']} · exit {code if code is not None else 'unknown'}"
+        f" · {row['selection']}{' ' + selector if selector else ''} · {row['capture']} · {row['worktree']!r}"
+        f" @ {(row['revision'] or 'unknown')[:12]} · {row['observed_at']}"
+        f" · {'within age limit' if row['fresh'] else 'expired'}"
+    )
+
+
 @dataclass
 class Proof:
     """One bounded, read-only view of the observations available at report time."""
@@ -99,6 +197,7 @@ class Proof:
     revision: str | None
     session: str | None = None
     committed: bool = False
+    platform: str | None = None
     history: list[dict] = field(init=False)
     linked: list[Path] = field(init=False)
     worktrees_available: bool = field(init=False, default=True)
@@ -109,7 +208,6 @@ class Proof:
         self.root = self.changes.root
         self.settings = self.changes.settings
         self.head = git_head(self.root)
-        self.keys = session_keys(self.session)
         now = time.time()
         self.oldest = now - _parse_age(self.settings.get("max_age"))
         try:
@@ -126,8 +224,18 @@ class Proof:
                 and r["repo"] in allowed
                 and r["_created_ts"] <= now
             ),
-            key=lambda r: r["_created_ts"],
+            key=lambda r: (r["_created_ts"], r["kind"] == "test-observation" or not _passed(r)),
             reverse=True,
+        )
+        self.keys = (
+            evidence_keys(self.root, self.session, self.platform, self.history)
+            if self.session
+            else set()
+        )
+
+    def matches_session(self, row: dict) -> bool:
+        return not self.session or (
+            isinstance(row.get("session_id"), str) and row["session_id"] in self.keys
         )
 
     def rejection(self, row: dict) -> str | None:
@@ -138,23 +246,45 @@ class Proof:
             return "stale_commit" if row.get("git_sha") else "unknown_inputs"
         if row["_created_ts"] < self.oldest:
             return "expired"
-        if self.session and (
-            not isinstance(row.get("session_id"), str) or row["session_id"] not in self.keys
-        ):
+        if not self.matches_session(row):
             return "other_session"
         return None
 
     def _suite(self, command: str, projects: list[str]) -> dict:
-        def result(reason: str | None, source: str | None = None) -> dict:
-            return _row(reason, command=command, projects=projects, receipt_source=source)
+        fallback = None
+
+        def visible(row):
+            return row["repo"] == self.root and self.matches_session(row)
+
+        def remember(reason, row):
+            # History is newest first. Prefer an observation we may show.
+            nonlocal fallback
+            if not fallback or (not visible(fallback[1]) and visible(row)):
+                fallback = reason, row
+
+        def result(reason: str | None, receipt: dict | None = None) -> dict:
+            detail = None
+            if receipt and visible(receipt):
+                detail = _observation(receipt, command, reason, self.oldest)
+            observed = detail
+            if fallback and fallback[1] is not receipt and visible(fallback[1]):
+                cause, latest = fallback
+                observed = _observation(latest, command, cause, self.oldest)
+                observed["scope_reason"] = cause
+            return _row(
+                reason,
+                command=command,
+                projects=projects,
+                receipt_source=detail["receipt_source"] if detail else None,
+                observation=observed,
+                proof=detail if reason is None else None,
+            )
 
         if not self.revision:
             return result("unknown_inputs")
-        if self.revision != self.head:
-            return result("other_revision")
+        other_revision = self.revision != self.head
         digest = command_id(command)
         scoped = scope_id(digest, projects)
-        fallback = None
         for row in self.history:
             if row["kind"] not in {"test-observation", "test-run"}:
                 continue
@@ -167,25 +297,36 @@ class Proof:
                 continue
             if not gap and receipt_command_id(row) != digest:
                 if (
-                    not fallback
-                    and isinstance(observed, str)
+                    isinstance(observed, str)
                     and not self.rejection(row)
                     and _extended(command, observed)
                 ):
-                    fallback = result("filtered", row["_source"])
+                    remember("filtered", row)
+                continue
+            if other_revision:
+                if visible(row):
+                    return result("other_revision", row)
                 continue
             if rejected := self.rejection(row):
-                fallback = fallback or result(rejected, row["_source"])
+                remember(rejected, row)
                 continue
-            source = row["_source"]
             if gap or not _passed(row):
                 outcome = row.get("result")
                 return result(
                     outcome
                     if outcome
-                    in ("skipped", "filtered", "failed", "unsupported_runner", "changed_inputs")
+                    in (
+                        "skipped",
+                        "filtered",
+                        "failed",
+                        "declined",
+                        "cancelled",
+                        "timed_out",
+                        "unsupported_runner",
+                        "changed_inputs",
+                    )
                     else "unknown",
-                    source,
+                    row,
                 )
             stamps = row.get("project_snapshots")
             if (
@@ -193,20 +334,20 @@ class Proof:
                 or not isinstance(row.get("projects"), list)
                 or sorted(projects) != sorted(str(p) for p in row["projects"])
             ):
-                return result("unscoped", source)
+                return result("unscoped", row)
             if row.get("capture") != "start-and-completion":
-                return result("completion_only", source)
+                return result("completion_only", row)
             for project in projects:
                 expected = self.changes.fingerprint(project, self.head)
                 if not expected:
-                    return result("unknown_inputs", source)
+                    return result("unknown_inputs", row)
                 if stamps.get(project) != expected or (
                     self.committed and self.changes.files.get(project)
                 ):
-                    return result("changed_inputs", source)
+                    return result("changed_inputs", row)
             required = self.changes.requirement_stamp(command, self.head)
             if required is None:
-                return result("unknown_inputs", source)
+                return result("unknown_inputs", row)
             if required and (
                 row.get("requirement_stamp") != required
                 or (
@@ -217,9 +358,11 @@ class Proof:
                     != required
                 )
             ):
-                return result("changed_inputs", source)
-            return result(None, source)
-        return fallback or result("unobserved")
+                return result("changed_inputs", row)
+            return result(None, row)
+        if other_revision:
+            return result("other_revision")
+        return result(*fallback) if fallback else result("unobserved")
 
     def suites(self) -> list[dict]:
         """Each command is independent, including commands for the same project."""

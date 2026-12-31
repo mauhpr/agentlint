@@ -158,16 +158,22 @@ def _positionals(args: list[str], value_options: set[str]):
 
 def selection_limit(words: list[str]) -> str | None:
     """Identify options that list or narrow tests, independently of a suite's exit code."""
-    if any(w.split("=", 1)[0] in _NON_EXECUTION for w in words):
-        return "not_executed"
+    return selection_detail(words)[0]
+
+
+def selection_detail(words: list[str]) -> tuple[str | None, str | None]:
+    """Return only a known selector name. Its argument may contain sensitive data."""
+    for word in words:
+        option = word.split("=", 1)[0]
+        if option in _NON_EXECUTION:
+            return "not_executed", option
     args = _strip_wrappers(words)
     if not args:
-        return None
+        return None, None
     binary = args[0].rsplit("/", 1)[-1]
     if binary == "swift" and args[1:3] == ["test", "list"]:
-        return "not_executed"
-    flags = {arg.split("=", 1)[0].split(":", 1)[0] for arg in args[1:]}
-    if flags & {
+        return "not_executed", "list"
+    selectors = {
         "--tests",
         "--test-name-pattern",
         "--test-skip-pattern",
@@ -182,16 +188,19 @@ def selection_limit(words: list[str]) -> str | None:
         "--testNamePattern",
         "--shard",
         "--only-changed",
-    }:
-        return "filtered"
-    if binary in {"swift", "vitest", "cargo"} and flags & {"--filter", "--skip"}:
-        return "filtered"
+    }
+    if binary in {"swift", "vitest", "cargo"}:
+        selectors.update(("--filter", "--skip"))
+    for arg in args[1:]:
+        flag = arg.split("=", 1)[0].split(":", 1)[0]
+        if flag in selectors:
+            return "filtered", flag
     module = args[1:3] == ["-m", "pytest"]
-    if (binary in {"pytest", "py.test"} or module) and any(
-        w.startswith(("-k", "-m")) for w in args[3 if module else 1 :]
-    ):
-        return "filtered"
-    return None
+    if binary in {"pytest", "py.test"} or module:
+        for word in args[3 if module else 1 :]:
+            if word.startswith(("-k", "-m")):
+                return "filtered", word[:2]
+    return None, None
 
 
 def identify_runner(words: list[str], commands: tuple[str, ...] = ()) -> str | None:
