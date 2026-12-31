@@ -116,6 +116,31 @@ First inspect the rule ID, operation, and policy source. A legitimate action may
 
 An ERROR can prevent a pre-tool action. Warnings advise, and checks after execution cannot undo work. Start with [coverage and limitations](coverage.md) if a result differs from what you expected.
 
+## Check a change before you push
+
+From a Git checkout with a commit, preview the staged files and inspect
+the test results that apply to them.
+
+```sh
+agentlint impact --staged
+agentlint evidence --explain
+```
+
+The preview reads local history. It runs no tests and starts no CI jobs.
+For a committed pull request, use `agentlint impact --diff origin/main...HEAD`
+after making the base available locally. A successful preview means AgentLint
+could build the report. Check the missing evidence and the first suggested
+command before deciding to push.
+
+A repository defines its own [required checks and optional CI forecast](impact.md).
+If a test result is stale, compare the worktree, commit and changed inputs.
+Review any suggested command and its test code before running it. In a trusted
+checkout, `agentlint verify -- COMMAND` records the result of an exact
+configured suite under the [offline restrictions](agentchute.md).
+
+Upgrading an existing integration? Read the [AgentLint 3 migration guide](migration-v3.md)
+before changing a hook or consuming versioned reports.
+
 ## Next
 
 - [Protect main](guides/protect-main.md) — choose warning or blocking behavior for Git work

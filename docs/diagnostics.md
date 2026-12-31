@@ -242,15 +242,20 @@ default. `--fix` only repairs local configuration.
 
 Codex `apply_patch` denials name the file, hunk number, the first context line
 (credential-like values masked) and, for ambiguous hunks, every matching line
-number. Preview a patch with the identical validator and rules, without writing
-files or touching session, heartbeat, recording or queue state:
+number. The preview uses the same validator and rules. It leaves the patch
+unapplied and the session, heartbeat, recording and queue state untouched.
+Using a matching human approval writes a local audit entry. Trusted project
+checks may have side effects.
 
 ```sh
 agentlint check-patch change.patch --project-dir . [--cwd subdir] [--json]
 ```
 
-It exits 1 when the patch would be denied. The MCP server exposes the same
-check as `check_patch`.
+The CLI's `--cwd` and MCP's `cwd` resolve from the selected project root.
+Supply an existing directory inside the project. A denial exits 1 and
+takes precedence over gaps. Incomplete analysis or invalid input exits 2.
+See the [decision contract](agents/generic.md#portable-pre-tool-decisions)
+before using the result to authorize a tool.
 
 ## Diagnostic bundles
 

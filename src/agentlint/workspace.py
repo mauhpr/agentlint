@@ -9,8 +9,9 @@ from pathlib import Path
 
 import yaml
 
-from agentlint.config import CONFIG_FILENAMES, AgentLintConfig
+from agentlint.config import CONFIG_FILENAMES, AgentLintConfig, find_config_path
 from agentlint.packs import PACK_MODULES, load_rules
+from agentlint.utils.paths import read_local_text
 
 
 def _merge(base: dict, local: dict) -> dict:
@@ -41,10 +42,10 @@ def load_workspace_config(project_dir: str, loader: Callable) -> AgentLintConfig
     if path.name not in CONFIG_FILENAMES or not path.is_file():
         raise ValueError("Workspace config must be an existing AgentLint YAML file")
     # Avoid ambiguity if two recognized filenames coexist.
-    chosen = next((root / name for name in CONFIG_FILENAMES if (root / name).is_file()), None)
+    chosen = find_config_path(root)
     if chosen != path:
         raise ValueError("Workspace config is shadowed by another AgentLint filename")
-    raw = yaml.safe_load(path.read_text())
+    raw = yaml.safe_load(read_local_text(path))
     if not isinstance(raw, dict) or not isinstance(raw.get("workspace"), dict):
         raise ValueError("Workspace config requires a workspace mapping")
     required = raw["workspace"].get("required_rules", [])
@@ -55,17 +56,15 @@ def load_workspace_config(project_dir: str, loader: Callable) -> AgentLintConfig
         raise ValueError("workspace.required_rules contains an unknown built-in rule")
     base = loader(str(root), strict=True)
     local_dir = project
+    local = base
+    local_raw = {}
     while local_dir != root:
-        if any((local_dir / name).is_file() for name in CONFIG_FILENAMES):
+        local_path = find_config_path(local_dir)
+        if local_path is not None:
+            local = loader(str(local_dir), strict=True)
+            local_raw = yaml.safe_load(read_local_text(local_path)) or {}
             break
         local_dir = local_dir.parent
-    local = loader(str(local_dir), strict=True) if local_dir != root else base
-    local_raw = {}
-    if local_dir != root:
-        local_path = next(
-            local_dir / name for name in CONFIG_FILENAMES if (local_dir / name).is_file()
-        )
-        local_raw = yaml.safe_load(local_path.read_text()) or {}
     packs = list(dict.fromkeys([*base.packs, *local.packs, *(known[r] for r in required)]))
     rules = _merge(base.rules, local.rules)
     for rule_id in required:

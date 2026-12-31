@@ -239,3 +239,55 @@ class TestToolInputGuardrail:
         assert "from agents.decorators import tool" in text
         assert "tool_input_guardrail(" in text
         assert "openai.agents" not in text and "as_guardrail" not in text
+
+
+def test_sdk_refuses_an_unchecked_proposal(fake_sdk, tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTLINT_AGENTCHUTE_POLICY_DIR", str(tmp_path))
+    (tmp_path / "agentlint.yml").write_text("rules:\n  ignore_paths: [omitted.py]\n")
+    adapter = OpenAIAgentsAdapter()
+    guard = adapter.tool_input_guardrail("Write", project_dir=str(tmp_path))
+    inputs = {"file_path": "omitted.py", "content": "x = 1"}
+    row = adapter.evaluate_tool_call("Write", inputs, str(tmp_path))
+    assert row["decision"] == "incomplete" and row["tripwire_triggered"]
+    out = _call(guard, inputs)
+    assert out.kind == "reject" and "No applicable policy checks" in out.message
+    checked = {**inputs, "file_path": "checked.py"}
+    assert _call(guard, checked).kind == "allow"
+    (tmp_path / "policy.json").write_text('{"required_packs": ["private-marker"]}')
+    masked = _call(guard, checked)
+    assert masked.kind == "reject" and "private-marker" not in masked.message
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        '["private-marker"]',
+        '{"command": "private-marker", "command": "ls"}',
+        '{"command": "private-marker", "operation": "ls"}',
+        '{"command": "private-marker"',
+    ],
+)
+def test_sdk_guardrail_rejects_ambiguous_input_before_evaluation(fake_sdk, tmp_path, arguments):
+    import types
+
+    guard = OpenAIAgentsAdapter().tool_input_guardrail(
+        "Bash", arguments={"command": "operation"}, project_dir=str(tmp_path)
+    )
+    data = types.SimpleNamespace(context=types.SimpleNamespace(tool_arguments=arguments))
+    response = guard(data)
+    assert response.kind == "reject" and "private-marker" not in response.message
+    assert _call(guard, {"operation": "ls", "description": "show files"}).kind == "allow"
+    assert _call(guard, {"operation": "git push --force origin main"}).kind == "reject"
+
+
+def test_unknown_sdk_operation_and_missing_root_cannot_verify(tmp_path):
+    adapter = OpenAIAgentsAdapter()
+    for name, root in (("not_a_tool", tmp_path), ("shell", tmp_path / "missing")):
+        result = adapter.evaluate_tool_call(name, {"command": "pwd"}, str(root))
+        assert result["decision"] == "incomplete" and result["tripwire_triggered"]
+
+
+def test_invalid_sdk_input_object_is_incomplete(tmp_path):
+    result = OpenAIAgentsAdapter().evaluate_tool_call("Bash", ["private-marker"], str(tmp_path))
+    assert result["decision"] == "incomplete"
+    assert "private-marker" not in str(result)

@@ -111,12 +111,13 @@ class NoUnnecessaryAsync(Rule):
     severity = Severity.INFO
     events = [HookEvent.POST_TOOL_USE]
     pack = "python"
+    tool_names = ("Write", "Edit")
     compare_snapshots = True
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
         file_path = context.file_path
         if (
-            context.tool_name not in {"Write", "Edit"}
+            context.tool_name not in self.tool_names
             or not file_path
             or not file_path.endswith(".py")
         ):

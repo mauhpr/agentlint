@@ -6,8 +6,6 @@ import re
 
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 
-_BASH_TOOLS = {"Bash"}
-
 # Two-stage detection: first confirm the command involves SSH, then check for
 # destructive subcommands.  Each tuple: (compiled_regex, label, severity).
 # ERROR = can brick/destroy a machine; WARNING = disruptive but recoverable.
@@ -47,9 +45,10 @@ class SshDestructiveCommandGuard(Rule):
     severity = Severity.WARNING
     events = [HookEvent.PRE_TOOL_USE]
     pack = "autopilot"
+    tool_names = ("Bash",)
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _BASH_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
 
         command: str = context.command or ""

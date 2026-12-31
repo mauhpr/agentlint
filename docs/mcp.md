@@ -37,7 +37,7 @@ Check file content or a Bash command against the active rules.
 | `tool_name` | string | `"Write"` | `Write`, `Edit` or `Bash` |
 | `event` | string | `"PreToolUse"` | `PreToolUse` / `PostToolUse`, or the normalized `pre_tool_use` / `post_tool_use` |
 
-Returns an array of violations; `[]` means clean. An unknown `event` returns `[{"error": "..."}]`.
+Returns an array of findings. `[]` means the evaluated checks returned no findings. For an ignored file, failed rule or unavailable policy, look for `certainty` equal to `unknown` and hold the action until the gap is resolved. An unknown `event` returns `[{"error": "..."}]`.
 
 ```json
 [
@@ -61,6 +61,7 @@ Returns an array of violations; `[]` means clean. An unknown `event` returns `[{
 | `severity` | string | `error` (would block), `warning` or `info` |
 | `file_path` | string or null | File, if applicable |
 | `line` | int or null | Line, if known |
+| `certainty` | string | Strength of the evidence. `unknown` marks incomplete verification. |
 | `suggestion` | string or null | How to fix it |
 | `operation` | string | Present only when known |
 | `policy_source` | string | Which config layer or pack produced the finding; present only when known |
@@ -69,7 +70,7 @@ With `projects:` in `agentlint.yml`, packs are resolved from `file_path`, so pas
 
 ### `check_patch`
 
-Preview a Codex `apply_patch` payload with the same validator and rules as the Codex hook. Read-only: nothing is written and the session is not touched. Equivalent to `agentlint check-patch`.
+Preview a Codex `apply_patch` payload with the same validator and rules as the Codex hook. Like `agentlint check-patch`, this tool leaves the patch unapplied and the session untouched. Using a matching human approval writes a local audit entry. Trusted project checks may have side effects.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
@@ -82,7 +83,7 @@ Returns:
 {"decision": "deny", "violations": [ ... ]}
 ```
 
-`decision` is `allow` or `deny`. An ambiguous or missing hunk produces a violation naming the file, hunk, repeated context and candidate line numbers. See [Codex](agents/codex.md#apply_patch-inspection) for the full rules.
+Only `allow` means the preview completed without a blocking violation. `incomplete` indicates a policy or coverage gap. Check `error`, `analysis_diagnostics` and `failed_rule_ids` when present. A blocking violation takes priority and returns `deny`, including when another file could not be checked. An ambiguous or missing hunk produces a violation naming the file, hunk, repeated context and candidate line numbers. See [Codex](agents/codex.md#apply_patch-inspection) for the full rules.
 
 ### `check_event`
 
@@ -90,12 +91,12 @@ Check any event in AgentLint's normalized form, for frameworks whose tool input 
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `event` | string | required | Normalized event name: `pre_tool_use`, `post_tool_use`, `user_prompt`, `stop`, and so on (see [Generic integration](agents/generic.md#input)). Hook names such as `PreToolUse` are rejected. |
+| `event` | string | required | Normalized event name: `pre_tool_use`, `post_tool_use`, `user_prompt`, `stop`, and so on (see [Generic integration](agents/generic.md#input)). Hook names such as `PreToolUse` are also accepted. |
 | `tool_name` | string | required | Use `Bash`, `Write` or `Edit` for built-in rules to match |
 | `tool_input` | object | required | For example `{"command": "..."}` or `{"file_path": "...", "content": "..."}` |
 | `file_content` | string or null | `null` | Current file content, for rules that need it |
 
-Returns an array of violations, same shape as `check_content`. It does not resolve per-project packs.
+Returns the same array as `check_content`. Both tools resolve project packs using the target path.
 
 ### `list_rules`
 
@@ -171,7 +172,7 @@ ERROR-severity findings are never suppressed: the id is stored, but the engine i
 
 **Pre-check a command.** `check_content(content="docker rm -f $(docker ps -aq)", file_path="", tool_name="Bash")`.
 
-**Preview a Codex patch.** `check_patch(patch=patch_text)`; on `deny`, fix the named hunk and retry.
+**Preview a Codex patch.** Call `check_patch(patch=patch_text)`. Resolve any denial or incomplete check before proceeding.
 
 **Quiet a noisy warning.** `suppress_rule(rule_id="drift-detector")` after acknowledging it.
 

@@ -94,14 +94,14 @@ roots such as `/private/tmp` do not expand that project boundary. Keep the patch
 inside the selected project or have the human align the hook's `--project-dir`
 with the intended workspace; OS permissions still apply independently.
 
-Preview a patch with the same validator and rules, without writing anything:
+Preview a patch with the same validator and rules. The preview leaves the patch unapplied and the session unchanged. Using a matching human approval writes a local audit record. Trusted project checks may have side effects.
 
 ```bash
 agentlint check-patch change.patch --project-dir .
 agentlint check-patch change.patch --json      # {decision, rules_evaluated, violations}
 ```
 
-It exits 1 when the patch would be denied. MCP clients can use the `check_patch` tool instead (see [MCP](../mcp.md)).
+It exits 1 for denial or 2 for incomplete analysis or invalid input. MCP clients can use the `check_patch` tool instead (see [MCP](../mcp.md)).
 
 ## Configuration notes
 

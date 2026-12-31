@@ -176,6 +176,11 @@ def test_project_boundary_reaches_public_shell_helpers(tmp_path, monkeypatch, ad
 
     assert not blocked(repo)
     assert blocked(tmp_path)
+    if adapter == "openai":
+        result = get_adapter(adapter).evaluate_tool_call(
+            tool, {"command": command, "workdir": str(tmp_path)}, str(repo)
+        )
+        assert result["decision"] == "deny" and result["tripwire_triggered"]
 
 
 @pytest.mark.parametrize("bad", ["\0", "\ud800"])

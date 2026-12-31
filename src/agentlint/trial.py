@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from agentlint.ci_changes import _git
 from agentlint.forecast import forecast
 from agentlint.history import job_history
+from agentlint.reports import check_version
 from agentlint.session import _cache_dir
 from agentlint.utils.cache_db import cache_writer
 
@@ -68,7 +69,8 @@ def _revision(sha) -> str:
 
 def _selection(root: str, report: dict) -> list[dict]:
     """Check that a saved note belongs to an actual comparison in this repository."""
-    if not isinstance(report, dict) or report.get("snapshot") != "commit":
+    check_version(report, "impact")
+    if report.get("snapshot") != "commit":
         raise ValueError("Save an impact --diff BASE...TIP --json report for one PR.")
     base = _revision(report.get("base"))
     tip = _revision(report.get("tip"))

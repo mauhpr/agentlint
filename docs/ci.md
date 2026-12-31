@@ -4,6 +4,11 @@ Use AgentLint in pull requests to check the resulting files even when a
 contributor does not have agent hooks installed. `agentlint ci` uses the
 repository's `agentlint.yml` and the same applicable pre- and post-file rules.
 
+Version 3 identifies machine-readable scans with `report_type` set to `ci`
+and integer `schema_version` 1. Inspect `status` and the exit code before
+using counts. A failed scan can produce zero findings. See the [versioned
+report guide](migration-v3.md#report-compatibility).
+
 ## Check locally first
 
 From the repository root:

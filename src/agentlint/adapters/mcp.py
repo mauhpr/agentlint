@@ -13,14 +13,12 @@ from typing import Any
 
 from agentlint.adapters.base import AgentAdapter
 from agentlint.config import load_config
-from agentlint.engine import Engine
 from agentlint.models import (
     AgentEvent,
     HookEvent,
     NormalizedTool,
     to_agent_event,
 )
-from agentlint.packs import load_project_rules
 
 # Mapping from MCP tool event names to generic AgentEvent
 _MCP_EVENT_MAP: dict[str, AgentEvent] = {
@@ -76,7 +74,9 @@ class MCPAdapter(AgentAdapter):
             native_tool = native_tool[4:]
         mapping = {
             "write": NormalizedTool.FILE_WRITE,
+            "file_write": NormalizedTool.FILE_WRITE,
             "edit": NormalizedTool.FILE_EDIT,
+            "file_edit": NormalizedTool.FILE_EDIT,
             "bash": NormalizedTool.SHELL,
             "shell": NormalizedTool.SHELL,
             "read": NormalizedTool.FILE_READ,
@@ -147,18 +147,11 @@ class MCPAdapter(AgentAdapter):
             except ValueError as exc:
                 return [{"error": str(exc)}]
 
-        project_dir = os.path.abspath(self.resolve_project_dir())
-        config = load_config(project_dir)
-        rules = load_project_rules(config, project_dir)
-        context = self.build_rule_context(
-            agent_event,
-            {"tool_name": tool_name, "tool_input": tool_input},
-            project_dir,
-            {},
+        from agentlint.proposals import evaluate_embedded
+
+        result = evaluate_embedded(
+            self, agent_event, tool_name, tool_input, self.resolve_project_dir(), file_content
         )
-        if file_content is not None:
-            context.file_content = file_content
-        result = Engine(config=config, rules=rules).evaluate(context)
         return [v.to_dict() for v in result.violations]
 
     def list_rules(self, pack: str | None = None) -> list[dict[str, Any]]:

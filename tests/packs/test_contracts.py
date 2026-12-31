@@ -413,3 +413,16 @@ def test_pack_contract(rule_id, case, tmp_path, monkeypatch):
         assert result.rule_ids_evaluated == ([] if unselected else [rule_id])
         assert result.violations == []
         assert not result.is_blocking
+
+
+@pytest.mark.parametrize("rule_id", sorted(k for k, r in RULES.items() if r.tool_names))
+def test_tool_selection_skips_irrelevant_rules_before_dispatch(rule_id, tmp_path, monkeypatch):
+    rule = RULES[rule_id]
+    ctx = _example(rule_id, tmp_path, True)
+    assert ctx.tool_name in rule.tool_names
+    ctx.tool_name = "UnrelatedTool"
+    assert rule.evaluate(ctx) == []
+    monkeypatch.setattr(type(rule), "evaluate", lambda *_: pytest.fail("Called an unrelated rule"))
+    result = Engine(AgentLintConfig(packs=[rule.pack]), [rule]).evaluate(ctx)
+    assert not result.rule_ids_evaluated and not result.rules_evaluated
+    assert result.decision == "incomplete"

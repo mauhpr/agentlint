@@ -324,11 +324,12 @@ class ReactEmptyState(Rule):
     severity = Severity.INFO
     events = [HookEvent.PRE_TOOL_USE]
     pack = "react"
+    tool_names = ("Write", "Edit")
     compare_snapshots = True
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
         path = context.file_path or ""
-        if context.tool_name not in {"Write", "Edit"} or not path.endswith((".tsx", ".jsx")):
+        if context.tool_name not in self.tool_names or not path.endswith((".tsx", ".jsx")):
             return []
         content = context.proposed_content
         if not content or "map" not in content:

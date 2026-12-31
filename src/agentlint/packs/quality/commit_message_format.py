@@ -6,8 +6,6 @@ import re
 
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 
-_BASH_TOOLS = {"Bash"}
-
 # Extract message from: git commit -m "message" or git commit -m 'message'
 _COMMIT_MSG_RE = re.compile(
     r"""\bgit\s+commit\b.*?-m\s+(?:"([^"]+)"|'([^']+)')""",
@@ -33,9 +31,10 @@ class CommitMessageFormat(Rule):
     severity = Severity.WARNING
     events = [HookEvent.PRE_TOOL_USE]
     pack = "quality"
+    tool_names = ("Bash",)
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _BASH_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
 
         command: str = context.command or ""

@@ -14,6 +14,7 @@ import yaml
 from agentlint.detector import detect_stack
 from agentlint.models import Rule, Severity
 from agentlint.packs import PACK_MODULES
+from agentlint.utils.paths import read_local_text
 
 logger = logging.getLogger("agentlint")
 
@@ -54,6 +55,7 @@ class AgentLintConfig:
     # and, per rule, the layer file that last configured it.
     layers: list[dict] = field(default_factory=list)
     rule_origins: dict[str, str] = field(default_factory=dict)
+    cached_policy_status: dict | None = field(default=None, init=False, repr=False, compare=False)
     # True when `packs:` was written explicitly (stack detection was skipped).
     packs_explicit: bool = False
     # Packs intentionally omitted despite repository evidence (silences drift).
@@ -198,26 +200,34 @@ def _validate_structure(raw: dict) -> None:
             raise ValueError(f"{key} must be a list of pack names")
 
 
+def find_config_path(root: Path) -> Path | None:
+    """Return the highest priority entry, including broken or unreadable links."""
+    for name in CONFIG_FILENAMES:
+        path = root / name
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        return path
+    return None
+
+
 def _load_local_config(project_dir: str, *, strict: bool = False) -> AgentLintConfig:
     """Load config from agentlint.yml or auto-detect defaults."""
     root = Path(project_dir)
 
     raw = {}
-    selected_path: Path | None = None
-    for filename in CONFIG_FILENAMES:
-        config_path = root / filename
-        if config_path.exists():
-            selected_path = config_path
-            try:
-                raw = yaml.safe_load(config_path.read_text())
-                if raw is None:
-                    raw = {}
-            except yaml.YAMLError:
-                if strict:
-                    raise ValueError(f"Invalid workspace/project YAML: {config_path}") from None
-                logger.warning("Invalid YAML in %s, using defaults", config_path)
+    selected_path = find_config_path(root)
+    if selected_path is not None:
+        try:
+            raw = yaml.safe_load(read_local_text(selected_path))
+            if raw is None:
                 raw = {}
-            break
+        except (yaml.YAMLError, RecursionError):
+            if strict:
+                raise ValueError(f"Invalid workspace/project YAML: {selected_path}") from None
+            logger.warning("Invalid YAML in %s, using defaults", selected_path)
+            raw = {}
 
     if not isinstance(raw, dict):
         raise ValueError("AgentLint configuration must be a mapping")

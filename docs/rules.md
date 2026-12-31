@@ -576,8 +576,11 @@ scope, computed binding or re-export.
 
 ### `no-error-handling-removal`
 
-Compares Python `None` checks, exception handlers and `finally` blocks in the
-original and proposed file. Each retained check counts once in its enclosing
+Compares Python `None` checks, `if` branches with a direct `raise`, exception
+handlers and `finally` blocks in the original and proposed file. A raise in
+a nested function belongs to that function. Ordinary conditions without a
+direct raise or a `None` check stay outside this analysis.
+Each retained check counts once in its enclosing
 class or function. For example, deleting a guard in `first()` still warns when
 `second()` has an identical guard. A direct extraction can be verified when
 the same change includes the imported helper, matching arguments and guard.

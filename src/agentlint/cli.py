@@ -47,12 +47,21 @@ from agentlint.models import AgentEvent, HookEvent, RuleContext, Severity, Viola
 from agentlint.offline import OfflineUnavailable
 from agentlint.packs import (
     PACK_MODULES,
+    load_checked_rules,
     load_custom_rules,
     load_installed_rules,
     load_project_rules,
     load_rules,
 )
+from agentlint.proposals import (
+    ProposalError,
+    load_proposal_config,
+    load_proposal_rules,
+    preview_patch,
+    resolve_file_target,
+)
 from agentlint.reporter import Reporter
+from agentlint.reports import DECISION_EXIT, header
 from agentlint.session import (
     cleanup_session,
     load_session,
@@ -62,6 +71,7 @@ from agentlint.session import (
 )
 from agentlint.session_review import OUTCOMES as FEEDBACK_OUTCOMES
 from agentlint.session_review import summarize as session_summary
+from agentlint.template import is_path_within_project
 from agentlint.tool_calls import evaluate_tool_call as _evaluate_tool_call
 from agentlint.utils.git import get_changed_files
 
@@ -425,6 +435,31 @@ def _record_test_evidence(context):
         logger.debug("Failed to record test evidence", exc_info=True)
 
 
+def _format_native_hook(adapter_obj, output_format, event, agent_event, result, decision_id):
+    """Use the same native decision protocol even when input cannot be parsed."""
+    formatter = adapter_obj.formatter
+    if output_format == "claude_hooks":
+        formatter = ClaudeHookFormatter()
+    elif output_format == "cursor_hooks":
+        formatter = CursorHookFormatter()
+
+    reporter = Reporter(
+        violations=result.violations,
+        rules_evaluated=result.rules_evaluated,
+        formatter=formatter,
+    )
+    if event == "SubagentStart" or event == "subagentStart":
+        output = reporter.format_subagent_start_output()
+    else:
+        output = reporter.format_hook_output(event=agent_event)
+    exit_code = reporter.exit_code(event=event)
+    if result.is_blocking and output:
+        from agentlint.diagnostics import label_denial
+
+        output = label_denial(output, adapter_obj.platform_name, __version__, decision_id)
+    return formatter, output, exit_code
+
+
 @main.command()
 @click.option(
     "--event",
@@ -442,7 +477,8 @@ def _record_test_evidence(context):
     "--format",
     "output_format",
     default=None,
-    help="Output format override (claude_hooks, cursor_hooks)",
+    type=click.Choice(["claude_hooks", "cursor_hooks", "decision"]),
+    help="Native hook override or versioned JSON for a pre-tool decision.",
 )
 @click.option(
     "--diagnostic-bundle",
@@ -469,23 +505,58 @@ def check(
         raise click.UsageError("--replay-sample requires --diagnostic-bundle PATH")
     adapter_obj = _resolve_adapter(adapter)
     explicit_project_dir = project_dir
-    project_dir = _resolve_project_dir(project_dir)
 
     # Translate event via adapter (supports both native and generic event names)
     try:
         agent_event = adapter_obj.translate_event(event)
     except ValueError:
-        # Fall back to direct HookEvent parsing for backward compatibility
-        agent_event = AgentEvent.from_string(event)
+        try:
+            agent_event = AgentEvent.from_string(event)
+        except ValueError:
+            raise click.UsageError("Unknown event for the selected adapter.") from None
     hook_event = to_hook_event(agent_event)
 
-    # Read tool input from stdin
+    decision = output_format == "decision"
+    if decision and hook_event != HookEvent.PRE_TOOL_USE:
+        raise click.UsageError("Use --format decision only for pre-tool events.")
+
+    from agentlint.adapters.normalize import unique_fields
+
     try:
-        raw = json.load(sys.stdin)
-    except (json.JSONDecodeError, EOFError):
+        validate = hook_event == HookEvent.PRE_TOOL_USE
+        raw = json.load(sys.stdin, object_pairs_hook=unique_fields if validate else None)
+    except (ValueError, EOFError, RecursionError):
+        if decision:
+            raise click.UsageError("Expected a JSON tool proposal with unique fields.") from None
+        if hook_event == HookEvent.PRE_TOOL_USE:
+            from uuid import uuid4
+
+            issue = Violation(
+                rule_id="hook-input",
+                severity=Severity.ERROR,
+                certainty=Certainty.UNKNOWN,
+                message="Cannot read a unique JSON tool proposal. No approval issued.",
+                suggestion="Check the hook payload and retry with one complete JSON object.",
+            )
+            _, output, exit_code = _format_native_hook(
+                adapter_obj,
+                output_format,
+                event,
+                agent_event,
+                EvaluationResult(violations=[issue]),
+                uuid4().hex[:12],
+            )
+            if output:
+                click.echo(output)
+            sys.exit(exit_code)
         raw = {}
 
-    from agentlint.adapters.normalize import activity_payload, hook_context, tool_directory
+    from agentlint.adapters.normalize import (
+        activity_payload,
+        hook_context,
+        resolve_directory,
+        tool_directory,
+    )
 
     platform = adapter_obj.platform_name
     if not isinstance(raw, dict) or not isinstance(raw.get("tool_input", {}), dict):
@@ -497,12 +568,22 @@ def check(
         click.echo(f"AgentLint: malformed {platform} tool call", err=True)
         sys.exit(2)
     try:
-        working_directory = tool_directory(native, project_dir, platform)
+        if decision:
+            from agentlint.adapters.normalize import validate_proposal
+
+            validate_proposal(raw, native, platform, event)
+        project_dir = resolve_directory(
+            _resolve_project_dir(project_dir), require_existing=decision
+        )
+        working_directory = tool_directory(native, project_dir, platform, require_existing=decision)
+        if decision and not is_path_within_project(working_directory or project_dir, project_dir):
+            raise ValueError("Supply a working directory within the selected project.")
     except ValueError as exc:
         click.echo(f"AgentLint: {exc}", err=True)
         sys.exit(2)
     if (
         platform == "codex"
+        and not decision
         and not explicit_project_dir
         and not os.environ.get("AGENTLINT_PROJECT_DIR")
     ):
@@ -529,23 +610,25 @@ def check(
             logger.debug("Failed to record hook heartbeat", exc_info=True)
 
     try:
-        config = load_config(project_dir)
-    except (ValueError, yaml.YAMLError) as exc:
+        config = load_proposal_config(project_dir) if decision else load_config(project_dir)
+    except ProposalError as exc:
+        raise click.UsageError(str(exc)) from None
+    except (OSError, ValueError, yaml.YAMLError) as exc:
         click.echo(f"AgentLint configuration error: {exc}", err=True)
         sys.exit(2)
     rules = []
-    try:
-        from agentlint.agentchute.policy import missing_required_packs
+    if not decision:
+        try:
+            from agentlint.agentchute.policy import missing_required_packs
 
-        missing_packs = missing_required_packs()
-        for name in missing_packs:
-            click.echo(
-                f"AgentChute policy requires missing custom pack '{name}'. "
-                "Install it to enable all org rules.",
-                err=True,
-            )
-    except Exception:
-        logger.debug("Failed to inspect AgentChute required packs", exc_info=True)
+            for name in missing_required_packs():
+                click.echo(
+                    f"AgentChute policy requires missing custom pack '{name}'. "
+                    "Install it to enable all org rules.",
+                    err=True,
+                )
+        except Exception:
+            logger.debug("Failed to inspect AgentChute required packs", exc_info=True)
 
     rules_config = config.hook_rules
 
@@ -564,6 +647,11 @@ def check(
     context = hook_context(
         platform, hook_event, native, project_dir, session_state, working_directory
     )
+    if decision:
+        try:
+            resolve_file_target(context)
+        except ProposalError as exc:
+            raise click.UsageError(str(exc)) from None
     context.config = rules_config
     context.drift_state = drift_state
 
@@ -573,8 +661,13 @@ def check(
         if read_error:
             raise read_error
         # Leave time to send the host a denial within a five-second pre-tool hook.
-        host_window = 8.0 if hook_event == HookEvent.POST_TOOL_USE else 3.0
-        rules = load_project_rules(config, project_dir, extension_deadline=started + host_window)
+        if decision:
+            rules = load_proposal_rules(config, project_dir, deadline=started + 3.0)
+        else:
+            host_window = 8.0 if hook_event == HookEvent.POST_TOOL_USE else 3.0
+            rules = load_project_rules(
+                config, project_dir, extension_deadline=started + host_window
+            )
         if tool_name == "Bash" and (config.projects or config.evidence.get("suites")):
             from agentlint.verification import observe_run
 
@@ -590,6 +683,8 @@ def check(
             raise RuntimeError("Missing hook decision")
         result, elapsed_ms = evaluation
         evaluated = True
+    except ProposalError as exc:
+        raise click.UsageError(str(exc)) from None
     except (OSError, sqlite3.Error, RuntimeError) as exc:
         # A missing decision must use the adapter's denial protocol. Never
         # replace the last good state with a partial or failed evaluation.
@@ -685,7 +780,7 @@ def check(
                 "agent_type": raw.get("agent_type"),
                 "agent_platform": adapter_obj.platform_name,
                 "agentlint_version": __version__,
-                "policy": _agentchute_policy_metadata(),
+                "policy": config.cached_policy_status or _agentchute_policy_metadata(),
             }
             append_event(recording_event, key=_session_key())
     except Exception as exc:
@@ -740,45 +835,38 @@ def check(
             )
         )
 
-    # Determine formatter: adapter default or explicit --format override
-    formatter = adapter_obj.formatter
-    if output_format == "claude_hooks":
-        formatter = ClaudeHookFormatter()
-    elif output_format == "cursor_hooks":
-        formatter = CursorHookFormatter()
-
-    reporter = Reporter(
-        violations=result.violations,
-        rules_evaluated=result.rules_evaluated,
-        formatter=formatter,
-    )
-    if event == "SubagentStart" or event == "subagentStart":
-        output = reporter.format_subagent_start_output()
-    else:
-        output = reporter.format_hook_output(event=agent_event)
-    exit_code = reporter.exit_code(event=event)
-    if hook_event in {
-        HookEvent.SESSION_START,
-        HookEvent.USER_PROMPT_SUBMIT,
-        HookEvent.POST_TOOL_USE,
-        HookEvent.POST_TOOL_USE_FAILURE,
-    } and not (
-        adapter_obj.platform_name == "cursor" and hook_event == HookEvent.USER_PROMPT_SUBMIT
-    ):
-        from agentlint.activity import pending_context
-
-        pending = pending_context(
-            project_dir,
-            native.get("session_id"),
-            platform=adapter_obj.platform_name,
+    if decision:
+        data = result.to_dict()
+        output = json.dumps(
+            {
+                **_provenance(config, "decision"),
+                "adapter": platform,
+                "event": hook_event.value,
+                **data,
+            }
         )
-        if pending:
-            output = formatter.add_activity_context(output, agent_event, pending)
+        exit_code = DECISION_EXIT[data["decision"]]
+    else:
+        formatter, output, exit_code = _format_native_hook(
+            adapter_obj, output_format, event, agent_event, result, decision_id
+        )
+        if hook_event in {
+            HookEvent.SESSION_START,
+            HookEvent.USER_PROMPT_SUBMIT,
+            HookEvent.POST_TOOL_USE,
+            HookEvent.POST_TOOL_USE_FAILURE,
+        } and not (
+            adapter_obj.platform_name == "cursor" and hook_event == HookEvent.USER_PROMPT_SUBMIT
+        ):
+            from agentlint.activity import pending_context
 
-    if result.is_blocking and output:
-        from agentlint.diagnostics import label_denial
-
-        output = label_denial(output, adapter_obj.platform_name, __version__, decision_id)
+            pending = pending_context(
+                project_dir,
+                native.get("session_id"),
+                platform=adapter_obj.platform_name,
+            )
+            if pending:
+                output = formatter.add_activity_context(output, agent_event, pending)
     if adapter_obj.platform_name == "codex" and output_format is None:
         from agentlint.diagnostics import validate_codex_output
 
@@ -826,55 +914,27 @@ def check(
 @click.option(
     "--project-dir", default=None, help="Project directory (patch paths must stay inside)"
 )
-@click.option("--cwd", "cwd", default=None, help="Working directory patch paths are relative to")
+@click.option("--cwd", "cwd", default=None, help="Patch directory, relative to the project root")
 @click.option("--json", "as_json", is_flag=True, help="Emit machine-readable JSON")
 def check_patch(patch_file, project_dir: str | None, cwd: str | None, as_json: bool):
     """Preview an apply_patch payload against the same validator and rules as the hook.
 
-    Read-only: no files are written and no session, recording, heartbeat or
-    AgentChute queue state is touched. Exits 1 when the patch would be denied.
+    Never applies the patch or updates the session. Using a matching human
+    approval writes a local audit record. Trusted project checks may have side
+    effects. Exit 1 for denial or 2 for incomplete analysis.
     """
-    project_dir = _resolve_project_dir(project_dir)
     try:
-        config = load_config(project_dir)
-    except (ValueError, yaml.YAMLError) as exc:
-        click.echo(f"AgentLint configuration error: {exc}", err=True)
-        sys.exit(2)
-    rules_config = config.hook_rules
-    context = RuleContext(
-        event=HookEvent.PRE_TOOL_USE,
-        tool_name="apply_patch",
-        tool_input={"command": patch_file.read()},
-        project_dir=project_dir,
-        config=rules_config,
-        session_state={},
-        agent_platform="codex",
-        working_directory=os.path.abspath(cwd) if cwd else None,
-    )
-    try:
-        rules = load_project_rules(config, project_dir)
-        result, _ = _evaluate_tool_call(context, config, rules, patch=True)
-    except OfflineUnavailable as exc:
-        result = EvaluationResult(
-            violations=[
-                Violation(
-                    "hook-evaluation",
-                    f"Patch verification incomplete. {exc}",
-                    Severity.ERROR,
-                    certainty=Certainty.UNKNOWN,
-                )
-            ]
-        )
-    blocked = result.is_blocking
+        config, result = preview_patch(patch_file.read(), _resolve_project_dir(project_dir), cwd)
+    except ProposalError as exc:
+        raise click.UsageError(str(exc)) from None
     if as_json:
+        data = result.to_dict()
+        decision = data["decision"]
         click.echo(
             json.dumps(
                 {
-                    "decision": "deny" if blocked else "allow",
-                    "python_version": python_version(),
-                    "analysis_diagnostics": [asdict(d) for d in result.analysis_diagnostics],
-                    "rules_evaluated": result.rules_evaluated,
-                    "violations": [v.to_dict() for v in result.violations],
+                    **_provenance(config, "patch"),
+                    **data,
                 },
                 indent=2,
             )
@@ -882,13 +942,23 @@ def check_patch(patch_file, project_dir: str | None, cwd: str | None, as_json: b
     else:
         from agentlint.formats.plain_json import PlainJsonFormatter
 
-        if not result.violations:
+        decision = result.decision
+        if decision == "allow" and not result.violations:
             click.echo(f"Patch allowed ({result.rules_evaluated} rule checks, no findings).")
         else:
-            click.echo("Patch would be DENIED." if blocked else "Patch allowed with findings.")
+            click.echo(
+                {
+                    "deny": "Patch would be DENIED.",
+                    "incomplete": "Patch review incomplete. Check the proposed files before proceeding.",
+                    "allow": "Patch allowed with findings.",
+                }[decision]
+            )
             for line in PlainJsonFormatter()._format_violation_lines(result.violations):
                 click.echo(f"  {line}")
-    sys.exit(1 if blocked else 0)
+            for issue in result.analysis_diagnostics:
+                if issue.rule_id == "file-coverage":
+                    click.echo(f"  {issue.describe()}")
+    sys.exit(DECISION_EXIT[decision])
 
 
 def _print_last_test(group: dict):
@@ -943,15 +1013,14 @@ def _print_project_verification(metadata: dict) -> None:
         )
 
 
-def _provenance(config) -> dict:
+def _provenance(config, kind: str) -> dict:
     """Identify the loaded engine and ordered sources, without policy contents."""
     sources = list(config.layers) or [{"kind": "built-in"}]
-    policy = _agentchute_policy_metadata()
+    policy = config.cached_policy_status or _agentchute_policy_metadata()
     if policy["cached"]:
         sources.append({"kind": "AgentChute cache", "version": policy["version"]})
     return {
-        "engine_version": __version__,
-        "python_version": python_version(),
+        **header(kind),
         "policy_sources": sources,
     }
 
@@ -1049,9 +1118,9 @@ def impact_command(
     except (ValueError, OSError, sqlite3.Error, RecursionError, yaml.YAMLError) as exc:
         raise click.ClickException(str(exc)) from exc
     if as_json:
-        click.echo(json.dumps({**_provenance(config), **report}, indent=2))
+        click.echo(json.dumps({**_provenance(config, "impact"), **report}, indent=2))
     else:
-        _print_provenance(_provenance(config))
+        _print_provenance(_provenance(config, "impact"))
         click.echo(render(report))
 
 
@@ -1112,7 +1181,7 @@ def evidence(
     groups = drift_diagnostics(
         project_dir, session_id, adapter, allowed=proof.keys if session_id else None
     )
-    metadata = _provenance(config)
+    metadata = _provenance(config, "evidence")
     metadata["session_last_tests"] = [
         dict(group["last_test"], worktree=group["worktree"], agent_id=group["agent_id"])
         for group in groups
@@ -1461,7 +1530,7 @@ def ci(
     output_format: str,
 ):
     """Scan changed files and report violations for CI pipelines."""
-    project_dir = os.path.abspath(_resolve_project_dir(project_dir))
+    project_dir = os.path.realpath(_resolve_project_dir(project_dir))
 
     if staged and diff:
         raise click.UsageError("--staged and --diff are mutually exclusive")
@@ -1488,24 +1557,19 @@ def ci(
         lines_added=0,
         lines_removed=0,
     )
-    from agentlint.packs.universal.cli_integration import CliIntegration, validate_commands
+    from agentlint.packs.universal.cli_integration import CliIntegration
 
     scan = CIScan(project_dir, diff, staged, require_complete=require_complete)
     try:
         config = load_config(project_dir, strict=True)
-        validate_commands(config.rules.get("cli-integration", {}))
-        rules = load_project_rules(config, project_dir)
-        missing = set(config.configured_packs) - {rule.pack for rule in rules}
-        if missing:
-            raise ValueError("Unknown or unavailable pack(s): " + ", ".join(sorted(missing)))
+        rules, missing_packs = load_checked_rules(config, project_dir)
     except (ValueError, OSError, yaml.YAMLError) as exc:
         reason = "Invalid configuration YAML" if isinstance(exc, yaml.YAMLError) else str(exc)
         if output_format == "json":
             click.echo(
                 json.dumps(
                     {
-                        "engine_version": __version__,
-                        "python_version": python_version(),
+                        **header("ci"),
                         "snapshot": scan.snapshot,
                         "diff": diff,
                         "status": "incomplete",
@@ -1527,7 +1591,7 @@ def ci(
         sys.exit(2)
     diagnostics = []
     metadata = {
-        **_provenance(config),
+        **_provenance(config, "ci"),
         "snapshot": scan.snapshot,
         "diff": diff,
         "external_checks": scan.external_checks,
@@ -1536,12 +1600,6 @@ def ci(
     if output_format == "text":
         _print_provenance(metadata)
         click.echo(f"Scan input {scan.snapshot}" + (f" ({diff})" if diff else ""))
-    try:
-        from agentlint.agentchute.policy import missing_required_packs
-
-        missing_packs = missing_required_packs()
-    except Exception:
-        missing_packs = []
     if missing_packs:
         message = {
             **metadata,
@@ -1553,6 +1611,7 @@ def ci(
                 {
                     "rule_id": "agentchute-required-pack",
                     "status": "current",
+                    "certainty": "unknown",
                     "message": f"Missing required AgentChute custom pack: {name}",
                     "severity": "error",
                     "file_path": None,

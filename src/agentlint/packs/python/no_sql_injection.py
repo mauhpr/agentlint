@@ -10,8 +10,6 @@ from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.file_patterns import exempt_test_file
 
-_WRITE_TOOLS = {"Write", "Edit"}
-
 _SQL_KEYWORDS = {"SELECT", "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE"}
 _SQL_ALTERNATION = "|".join(_SQL_KEYWORDS)
 
@@ -195,10 +193,11 @@ class NoSqlInjection(Rule):
     severity = Severity.ERROR
     events = [HookEvent.PRE_TOOL_USE]
     pack = "python"
+    tool_names = ("Write", "Edit")
     compare_snapshots = True
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _WRITE_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
 
         file_path = context.file_path

@@ -4,7 +4,7 @@ description: Follow a coding-agent tool call through AgentLint's adapters, confi
 
 # AgentLint Architecture
 
-AgentLint is a local-first guardrail engine for AI coding agents. The core package is agent-agnostic: adapters translate each tool's hook or guardrail payload into one normalized event shape, then the same rule engine evaluates it.
+AgentLint evaluates proposed actions on the local machine. Each adapter translates its host events and tool calls into a shared context. All adapters use the same rule engine.
 
 Read this page when extending the package or tracing how a tool call becomes a finding. To install AgentLint, start with the [quickstart](quickstart.md). To understand which actions can be blocked, read [Coverage and limits](coverage.md).
 
@@ -108,6 +108,22 @@ for the evaluation. They never require an inference service.
 See [what a result establishes](ci.md#what-a-result-establishes) for the
 distinction between certainty, policy severity and change history.
 
+## Decision contract
+
+`agentlint.core` exports `RuleContext`, `EvaluationResult`, `Certainty`,
+`AnalysisDiagnostic` and `VerifiedFact`. Native integrations keep the
+original tool spelling for display. The engine uses canonical names when
+selecting rules. A rule can declare a tuple of `tool_names` to skip unrelated
+calls before dispatch. The default empty tuple leaves selection to the rule.
+
+`EvaluationResult.decision` has three outcomes. An error produces `deny`.
+An unfinished preview, unknown finding, parser gap, failed rule or zero
+dispatches produces `incomplete` when there is no denial. Otherwise the
+decision is `allow`. Verified facts are scoped to a rule, file and snapshot.
+The [portable CLI](agents/generic.md#portable-pre-tool-decisions) validates
+a proposal before evaluation, reports the policy and supplies a versioned
+response. Native formatters keep each host's separate exit conventions.
+
 ## Rule Evaluation
 
 ```mermaid
@@ -184,5 +200,6 @@ For a release, test these surfaces separately:
 - Package metadata and install behavior (build and install the wheel).
 - Claude Code plugin metadata and binary resolver (`agentlint-plugin` CI).
 - Offline checks on the supported platforms, including extension loading and passive hooks.
+- [Behavior and wall-clock checks](performance.md) against synthetic fixtures and installed wheels.
 
 The full maintainer checklist is in [RELEASE.md](https://github.com/mauhpr/agentlint/blob/main/RELEASE.md).

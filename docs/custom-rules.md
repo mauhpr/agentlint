@@ -110,7 +110,12 @@ Every rule needs these class attributes:
 | `events` | `list[HookEvent]` | Events this rule runs on. |
 | `pack` | `str` | Pack name, any string. It must be listed in `packs:` to activate. |
 
-And one method:
+Optionally declare `tool_names = ("Write", "Edit")` to run only on those
+canonical tools. The engine checks this selection before calling the rule in
+its offline worker. Omit it or use the default empty tuple for lifecycle
+events and rules that select their own tools.
+
+Implement the evaluation method.
 
 ```python
 def evaluate(self, context: RuleContext) -> list[Violation]:
@@ -174,8 +179,8 @@ that do not apply to the current event are `None`.
 | Field | Type | Description |
 |-------|------|-------------|
 | `event` | `HookEvent` | Current lifecycle event. |
-| `tool_name` | `str` | The agent's own tool name, e.g. `Bash`, `Write`, `Edit` for Claude Code. Use `normalized_tool` to match across agents. |
-| `tool_input` | `dict` | Tool arguments as sent by the agent. |
+| `tool_name` | `str` | The canonical name for recognized operations such as `Bash`, `Write` and `Edit`. Other tools keep their native names. |
+| `tool_input` | `dict` | Tool arguments including the canonical keys added by the adapter. Relative file paths resolve from the effective working directory. |
 | `project_dir` | `str` | Absolute project root. |
 | `file_content` | `str \| None` | New content for `PreToolUse` writes (from `tool_input["content"]`), or the file on disk after `PostToolUse`. |
 | `file_content_before` | `str \| None` | File content before the edit, cached at `PreToolUse` for `Write`/`Edit` and available on `PostToolUse`. |
@@ -201,7 +206,7 @@ Properties:
 | `command` | `str \| None` | `tool_input["command"]`. |
 | `normalized_tool` | `NormalizedTool` | Tool category (`SHELL`, `FILE_WRITE`, `FILE_EDIT`, `FILE_READ`, `SEARCH`, `WEB_FETCH`, `WEB_SEARCH`, `SUB_AGENT`, `NOTEBOOK`, `UNKNOWN`) mapped from `tool_name` for the current `agent_platform`. |
 
-### Custom rules see the original input
+### Custom rules see the original shell command
 
 For built-in operation guards, AgentLint splits shell commands into parsed
 operations and drops display and read-only ones, so `grep "rm -rf" log` is not

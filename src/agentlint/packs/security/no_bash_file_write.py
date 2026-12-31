@@ -21,8 +21,6 @@ from agentlint.utils.shell import (
 from agentlint.utils.shell_input import StdinProgram, python_inline, stdin_heredoc
 from agentlint.utils.shell_writes import output_redirects, write_operands
 
-_BASH_TOOLS = {"Bash"}
-
 # Parse only literal, simple Python invocations. Shell expansion/compound commands
 # retain the conservative text check; this never executes Python or imports modules.
 
@@ -579,9 +577,10 @@ class NoBashFileWrite(Rule):
     severity = Severity.ERROR
     events = [HookEvent.PRE_TOOL_USE]
     pack = "security"
+    tool_names = ("Bash",)
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _BASH_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
 
         command: str = context.command or ""

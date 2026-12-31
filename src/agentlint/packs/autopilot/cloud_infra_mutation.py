@@ -7,8 +7,6 @@ import re
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.utils.shell import executable_operations, executable_words
 
-_BASH_TOOLS = {"Bash"}
-
 # Each tuple: (compiled_regex, label).
 _CLOUD_MUTATION_OPS: list[tuple[re.Pattern[str], str]] = [
     # GCP network/infra mutations
@@ -77,9 +75,10 @@ class CloudInfraMutation(Rule):
     severity = Severity.ERROR
     events = [HookEvent.PRE_TOOL_USE]
     pack = "autopilot"
+    tool_names = ("Bash",)
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _BASH_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
 
         command: str = context.command or ""

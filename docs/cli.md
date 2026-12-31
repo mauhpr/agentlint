@@ -161,16 +161,19 @@ Usage: agentlint check [OPTIONS]
   Evaluate rules against a tool call from stdin.
 
 Options:
-  --event TEXT              Hook event type (e.g. PreToolUse, PostToolUse,
-                            UserPromptSubmit)  [required]
-  --project-dir TEXT        Project directory
-  --adapter TEXT            Agent adapter (claude, codex, cursor, gemini, continue,
-                            kimi, grok, generic, ...). Auto-detected if not set.
-  --format TEXT             Output format override (claude_hooks, cursor_hooks)
-  --diagnostic-bundle PATH  Write a sanitized hook diagnostic JSON file
-  --replay-sample           Include a synthetic shell example in --diagnostic-bundle
-                            when supported
-  --help                    Show this message and exit.
+  --event TEXT                    Hook event type (e.g. PreToolUse, PostToolUse,
+                                  UserPromptSubmit)  [required]
+  --project-dir TEXT              Project directory
+  --adapter TEXT                  Agent adapter (claude, codex, cursor, gemini,
+                                  continue, kimi, grok, generic, ...). Auto-detected if
+                                  not set.
+  --format [claude_hooks|cursor_hooks|decision]
+                                  Native hook override or versioned JSON for a pre-tool
+                                  decision.
+  --diagnostic-bundle PATH        Write a sanitized hook diagnostic JSON file
+  --replay-sample                 Include a synthetic shell example in --diagnostic-
+                                  bundle when supported
+  --help                          Show this message and exit.
 ```
 
 ## agentlint check-patch
@@ -180,12 +183,13 @@ Usage: agentlint check-patch [OPTIONS] [PATCH_FILE]
 
   Preview an apply_patch payload against the same validator and rules as the hook.
 
-  Read-only: no files are written and no session, recording, heartbeat or AgentChute
-  queue state is touched. Exits 1 when the patch would be denied.
+  Never applies the patch or updates the session. Using a matching human approval writes
+  a local audit record. Trusted project checks may have side effects. Exit 1 for denial
+  or 2 for incomplete analysis.
 
 Options:
   --project-dir TEXT  Project directory (patch paths must stay inside)
-  --cwd TEXT          Working directory patch paths are relative to
+  --cwd TEXT          Patch directory, relative to the project root
   --json              Emit machine-readable JSON
   --help              Show this message and exit.
 ```

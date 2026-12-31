@@ -357,6 +357,10 @@ def _assessment(report: dict) -> dict:
     )
 
 
+def _count(n: int, noun: str, plural: str | None = None) -> str:
+    return f"{n} {noun if n == 1 else plural or noun + 's'}"
+
+
 def _verification_lines(report: dict) -> list[str]:
     summary = report["readiness"]
     lines = [
@@ -370,7 +374,7 @@ def _verification_lines(report: dict) -> list[str]:
         lines.append(f"  Observed writes · {target} · {session['status']} · session-wide proof")
         for kind, names in paths.items():
             if names:
-                lines.append(f"    {kind} · {len(names)} paths · {names[:3]!r}")
+                lines.append(f"    {kind} · {_count(len(names), 'path')} · {names[:3]!r}")
         if session.get("truncated"):
             lines.append("    Write history truncated. Some paths cannot be attributed.")
     for row in summary["observations"]:
@@ -384,11 +388,11 @@ def _readiness(report: dict) -> list[str]:
     lines = []
     if ci := report.get("ci"):
         lines.append(
-            f"Scan · {ci['status']} · {ci['errors']} errors · {ci['warnings']} warnings · {ci['new']} new, {ci['existing']} existing, {ci['current']} unclassified findings"
+            f"Scan · {ci['status']} · {_count(ci['errors'], 'error')} · {_count(ci['warnings'], 'warning')} · {ci['new']} new, {ci['existing']} existing, {_count(ci['current'], 'unclassified finding')}"
         )
         sizes = set(ci["size_findings"])
         if sizes:
-            lines.append(f"  {len(sizes)} size findings across the full comparison")
+            lines.append(f"  {_count(len(sizes), 'size finding')} across the full comparison")
         lines.extend(render_origins(ci["finding_origins"]))
         for row in ci["findings"]:
             if row["severity"] == "error" or row["number"] not in sizes:
@@ -406,7 +410,7 @@ def _readiness(report: dict) -> list[str]:
         )
     if history := report.get("history"):
         lines.append(
-            f"CI history · {history['prediction']} preview · {history['executions']} jobs · {history['retries']} retries · {history['runner_total']:g}s runner time including {history['cancelled_seconds']:g}s canceled"
+            f"CI history · {history['prediction']} preview · {_count(history['executions'], 'job')} · {_count(history['retries'], 'retry', 'retries')} · {history['runner_total']:g}s runner time including {history['cancelled_seconds']:g}s canceled"
         )
         span = history["elapsed_span_seconds"]
         if span is not None:
@@ -431,11 +435,11 @@ def _readiness(report: dict) -> list[str]:
             )
         if history["outstanding"]:
             lines.append(
-                f"  Review {len(history['outstanding'])} unsuccessful jobs before retrying."
+                f"  Review {_count(len(history['outstanding']), 'unsuccessful job')} before retrying."
             )
         if history["undiagnosed_retries"]:
             lines.append(
-                f"  {history['undiagnosed_retries']} retries after an undiagnosed timeout on this revision. Diagnose before rerunning."
+                f"  {_count(history['undiagnosed_retries'], 'retry', 'retries')} after an undiagnosed timeout on this revision. Diagnose before rerunning."
             )
         if any(row["result"] == "timed_out" for row in history["outstanding"]):
             lines.append("  Check the timeout on this revision before another run.")
@@ -445,7 +449,7 @@ def _readiness(report: dict) -> list[str]:
 def render(report: dict) -> str:
     """Render an advisory review note. Never infer readiness from missing checks."""
     lines = [
-        f"Impact · {report['snapshot']} · {report['base'][:9]}...{report['tip'][:9]} · {len(report['paths'])} paths",
+        f"Impact · {report['snapshot']} · {report['base'][:9]}...{report['tip'][:9]} · {_count(len(report['paths']), 'path')}",
         describe_sources(report["evidence_sources"]),
     ]
     lines.extend(_verification_lines(report))
@@ -457,7 +461,7 @@ def render(report: dict) -> str:
             lines.append("    " + row["options"][0]["explanation"])
     if paths := report["unmapped_paths"]:
         lines.append(
-            f"No configured suite for {len(paths)} changed paths · {', '.join(map(repr, paths[:3]))}"
+            f"No configured suite for {_count(len(paths), 'changed path')} · {', '.join(map(repr, paths[:3]))}"
         )
         lines.append(
             "  Map the directories in projects and declare exact commands in evidence.suites."
@@ -495,24 +499,26 @@ def render(report: dict) -> str:
         lines.append("Component reviews · confirm build and deployment boundaries")
         for row in rows:
             note = " · includes source and tests" if row["includes_source_and_tests"] else ""
-            lines.append(f"  {row['component']!r} · {row['file_count']} paths{note}")
+            lines.append(f"  {row['component']!r} · {_count(row['file_count'], 'path')}{note}")
     if (parent := scope.get("immediate_parent")) and parent["status"] == "complete":
         lines.append(
-            f"Tip vs first parent · {parent['file_count']} paths (+{parent['added']} -{parent['removed']})"
+            f"Tip vs first parent · {_count(parent['file_count'], 'path')} (+{parent['added']} -{parent['removed']})"
         )
     if stack := scope.get("stack"):
-        lines.append(f"{len(stack['ranges'])} reviews · {len(stack['shared_files'])} shared paths")
+        lines.append(
+            f"{_count(len(stack['ranges']), 'review')} · {_count(len(stack['shared_files']), 'shared path')}"
+        )
         lines.append(scope["recommendation"])
         for i, row in enumerate(stack["ranges"], 1):
             lines.append(
-                f"  {i}. {row['base_sha'][:8]}...{row['tip_sha'][:8]} · {row['file_count']} paths · prior touches {row['depends_on']}"
+                f"  {i}. {row['base_sha'][:8]}...{row['tip_sha'][:8]} · {_count(row['file_count'], 'path')} · prior touches {row['depends_on']}"
             )
     elif scope.get("advisory"):
         lines.append(scope["advisory"]["message"])
     lines.extend(_readiness(report))
     for item in report.get("overlaps", []):
         lines.append(
-            f"Overlap · agent {item['agent_id'] or 'unknown'!r} · {item['worktree']!r} · {len(item['paths'])} paths · {item['paths'][:3]!r}"
+            f"Overlap · agent {item['agent_id'] or 'unknown'!r} · {item['worktree']!r} · {_count(len(item['paths']), 'path')} · {item['paths'][:3]!r}"
         )
     if report.get("unavailable_worktrees") or not report.get("worktrees_available", True):
         lines.append("Some worktrees were unavailable. See --json.")

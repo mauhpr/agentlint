@@ -170,3 +170,24 @@ class TestDetectStack:
         (tmp_path / "package.json").write_text(json.dumps(pkg))
         result = detect_stack(str(tmp_path))
         assert result == ["universal", "quality", "python", "frontend", "react", "seo"]
+
+
+def test_detection_reads_a_linked_manifest_once_and_handles_partial_shapes(tmp_path, monkeypatch):
+    from agentlint import detector
+
+    manifest = tmp_path / "package.json"
+    manifest.symlink_to("data.json")
+    data = tmp_path / "data.json"
+    read = detector.read_local_text
+    seen = []
+
+    def count(path):
+        seen.append(path)
+        return read(path)
+
+    monkeypatch.setattr(detector, "read_local_text", count)
+    data.write_text('{"dependencies":{"react":"*","next":"*"}, "devDependencies":false}')
+    assert {"frontend", "react", "seo"} <= set(detect_stack(str(tmp_path)))
+    assert seen == [manifest]
+    data.write_text("[]")
+    assert detect_stack(str(tmp_path)) == ["universal", "quality", "frontend"]

@@ -7,8 +7,6 @@ import re
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.utils.bash import strip_string_args
 
-_BASH_TOOLS = {"Bash"}
-
 # Match `npm install <pkg>`, `npm i <pkg>`, `yarn add <pkg>`, `pnpm add <pkg>`,
 # `pip install <pkg>`, `pip3 install <pkg>`, `gem install <pkg>`, `cargo add <pkg>`,
 # capturing the FIRST package name. Skip flags (-r, -e, -u, etc.).
@@ -50,9 +48,10 @@ class NoCompromisedDependency(Rule):
     severity = Severity.ERROR
     events = [HookEvent.PRE_TOOL_USE]
     pack = "universal"
+    tool_names = ("Bash",)
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _BASH_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
 
         command = context.command or ""

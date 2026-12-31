@@ -131,3 +131,34 @@ def test_inline_promise_callback_changed_to_an_empty_body(ext, callback):
     assert not changes(name, original, "request().catch(retry)")
     assert not changes(name, original, "request().catch(err => { retry(err) })")
     assert not changes(name, "request().catch(retry)", empty)
+
+
+@pytest.mark.parametrize("condition", ["not item", "item.size < 1", "invalid(item)"])
+def test_removing_an_explicit_conditional_raise_is_visible(condition):
+    head = "def read(item):\n"
+    end = "    return item.id\n"
+    body = f"    if {condition}:\n        raise ValueError()\n"
+    before = head + body + end
+    [removed] = changes("work.py", before, head + end)
+    assert removed.line == 2 and "guard" in removed.message
+    [empty] = changes("work.py", before, before.replace("raise ValueError()", "pass"))
+    assert "empty" in empty.message
+    assert [(s["snapshot"], s["line"]) for s in empty.review_sites] == [
+        ("before", 3),
+        ("after", 2),
+    ]
+    assert not changes("work.py", before, before.replace("ValueError()", "TypeError()"))
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "return []",
+        "log('raise ValueError()')",
+        "pass  # raise ValueError()",
+        "def helper():\n            raise ValueError()",
+    ],
+)
+def test_unrelated_branches_are_not_implicit_exception_guards(body):
+    source = f"def read(item):\n    if enabled:\n        {body}\n    return item.id\n"
+    assert not changes("work.py", source, "def read(item):\n    return item.id\n")

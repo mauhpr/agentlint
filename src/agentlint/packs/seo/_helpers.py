@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 _SEO_EXTENSIONS = {".tsx", ".jsx", ".vue", ".svelte", ".html"}
-_WRITE_TOOLS = {"Write", "Edit"}
 
 _DEFAULT_PAGE_PATTERNS = {"pages/", "app/", "routes/"}
 

@@ -9,7 +9,6 @@ from typing import Any
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.utils.bash import strip_string_args
 
-_BASH_TOOLS = {"Bash"}
 _INSTALL_PATTERNS: list[re.Pattern[str]] = [
     re.compile(
         r"\b(?:npm|yarn|pnpm)\s+(?:install|i|add)\s+(?!-)"
@@ -159,9 +158,10 @@ class NoNvdCriticalCveInstall(Rule):
     severity = Severity.ERROR
     events = [HookEvent.PRE_TOOL_USE]
     pack = "universal"
+    tool_names = ("Bash",)
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _BASH_TOOLS or not context.command:
+        if context.tool_name not in self.tool_names or not context.command:
             return []
         artifacts = _extract_versioned_artifacts(strip_string_args(context.command))
         if not artifacts:

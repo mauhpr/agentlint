@@ -75,6 +75,36 @@ def load_project_rules(
     return rules
 
 
+def load_checked_rules(
+    config: AgentLintConfig, project_dir: str, *, extension_deadline: float | None = None
+) -> tuple[list[Rule], list[str]]:
+    """Validate decision and CI policy against one local snapshot of org requirements."""
+    from agentlint.agentchute.policy import (
+        build_policy_rules,
+        cache_status,
+        load_cached_policy,
+        missing_required_packs,
+    )
+    from agentlint.packs.universal.cli_integration import validate_commands
+
+    validate_commands(config.rules.get("cli-integration", {}))
+    try:
+        cached = load_cached_policy(strict=True)
+        config.cached_policy_status = cache_status(cached)
+        policy = cached or {}
+        policy_rules = build_policy_rules(policy, strict=True)
+        missing_packs = missing_required_packs(policy)
+    except Exception:
+        raise ValueError("Cannot check cached policy or required packs.") from None
+    rules = load_project_rules(
+        config, project_dir, include_policy=False, extension_deadline=extension_deadline
+    )
+    missing = set(config.configured_packs) - {rule.pack for rule in rules}
+    if missing:
+        raise ValueError("Unknown or unavailable pack(s): " + ", ".join(sorted(missing)))
+    return [*rules, *policy_rules], missing_packs
+
+
 def _entry_point_ids(entries) -> list[list[str]]:
     """Describe the same installed distributions without running any of their code."""
     return sorted(

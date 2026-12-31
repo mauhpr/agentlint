@@ -55,9 +55,11 @@ result = Runner.run_sync(agent, "List the files in the repo")
 `tool_input_guardrail(tool_name, arguments=None, project_dir=None)` takes what
 the tool does in AgentLint terms (`Bash`, `Write` or `Edit`) and, if your tool's
 argument names differ, a mapping from AgentLint's keys (`command`, `file_path`,
-`content`, `old_string`, `new_string`) to yours. On an ERROR the SDK skips the
-call and returns the AgentLint reasons to the model
-(`ToolGuardrailFunctionOutput.reject_content`); otherwise the call proceeds.
+`content`, `old_string`, `new_string`) to yours. The SDK skips the call if the
+check denies it or cannot complete. It returns the reasons to the model
+with `ToolGuardrailFunctionOutput.reject_content`. Map each operation to a
+supported tool and supply one unambiguous input object. Missing arguments
+and conflicting aliases prevent approval.
 
 To write the guardrail yourself, call `agentlint.evaluate_tool_call(...)` inside
 your own `@tool_input_guardrail` function. Guardrail APIs belong to the SDK; see
@@ -89,14 +91,19 @@ This confirms the adapter's evaluation, not your SDK wiring. Also exercise a cal
 
 ```python
 {
-    "tripwire_triggered": bool,  # True if any finding is an ERROR
+    "decision": str,  # allow, deny or incomplete
+    "tripwire_triggered": bool,  # True for deny and incomplete
     "violations": [...],  # rule_id, message, severity, file_path, line, suggestion, ...
     "blocked_count": int,
     "warning_count": int,
 }
 ```
 
-Map each tool to the Claude-style name and argument shape that AgentLint rules expect:
+An ignored target, unavailable policy or failed rule can leave a check
+incomplete even with a zero `blocked_count`. The guardrail holds the action.
+Inspect the findings with `certainty` equal to `unknown` before retrying.
+
+Map each tool to the Claude-style name and argument shape that AgentLint rules expect.
 
 | Your tool does | `tool_name` | `tool_input` |
 |----------------|-------------|--------------|

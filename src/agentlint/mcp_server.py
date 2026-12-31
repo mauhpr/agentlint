@@ -34,6 +34,7 @@ def check_content(
     Use this to pre-validate code before writing it, avoiding the
     block-then-retry loop from PreToolUse hooks. Set tool_name="Bash"
     and pass the command as content to pre-check Bash commands.
+    An unknown certainty marks an incomplete check.
     """
     violations = _adapter.check_content(content, file_path, tool_name, event)
     return json.dumps(violations)
@@ -43,35 +44,25 @@ def check_content(
 def check_patch(patch: str, cwd: str | None = None) -> str:
     """Preview a Codex apply_patch payload with the same validator and rules as the hook.
 
-    Returns JSON {decision, violations}. Read-only: nothing is written and the
-    session is not touched. Ambiguous or missing hunks name the file, hunk,
-    repeated context and candidate line numbers.
+    Only allow means the preview completed. The patch is never applied and the
+    session is untouched. Using a matching human approval writes a local audit
+    record. Trusted project checks may have side effects. Ambiguous or missing
+    hunks identify the file, hunk, context and candidate lines.
     """
-    import os
+    from agentlint.proposals import ProposalError, preview_patch
 
-    from agentlint.config import load_config
-    from agentlint.models import HookEvent, RuleContext
-    from agentlint.packs import load_project_rules
-    from agentlint.tool_calls import evaluate_tool_call
+    try:
+        _, result = preview_patch(patch, _adapter.resolve_project_dir(), cwd)
+    except ProposalError as exc:
+        return json.dumps({"decision": "incomplete", "error": str(exc), "violations": []})
 
-    project_dir = _adapter.resolve_project_dir()
-    config = load_config(project_dir)
-    rules = load_project_rules(config, project_dir)
-    context = RuleContext(
-        event=HookEvent.PRE_TOOL_USE,
-        tool_name="apply_patch",
-        tool_input={"command": patch},
-        project_dir=project_dir,
-        config=config.hook_rules,
-        session_state={},
-        agent_platform="codex",
-        working_directory=os.path.abspath(os.path.join(project_dir, cwd)) if cwd else None,
-    )
-    result, _ = evaluate_tool_call(context, config, rules, patch=True)
+    data = result.to_dict()
+    # Retain the compact MCP response, including gaps even when a denial takes priority.
     return json.dumps(
         {
-            "decision": "deny" if result.is_blocking else "allow",
-            "violations": [v.to_dict() for v in result.violations],
+            "decision": data["decision"],
+            "violations": data["violations"],
+            **{k: data[k] for k in ("analysis_diagnostics", "failed_rule_ids") if data[k]},
         }
     )
 
@@ -86,7 +77,7 @@ def check_event(
     """Check a generic event against agentlint rules. Returns JSON list of violations.
 
     Supports normalized event names (pre_tool_use, post_tool_use, etc.)
-    and any agent framework's tool input shape.
+    and native aliases. An unknown certainty marks an incomplete check.
     """
     return json.dumps(_adapter.check_event(event, tool_name, tool_input, file_content))
 

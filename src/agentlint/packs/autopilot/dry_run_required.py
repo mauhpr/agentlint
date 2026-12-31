@@ -7,8 +7,6 @@ import re
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.utils.shell import executable_operations, executable_words
 
-_BASH_TOOLS = {"Bash"}
-
 # Each entry: (apply_pattern, safe_pattern, label)
 # NOTE: safe patterns for -- flags must NOT use \b because '-' is a non-word character
 # and \b never matches at the boundary between two non-word characters (space + dash).
@@ -49,9 +47,10 @@ class DryRunRequired(Rule):
     severity = Severity.ERROR
     events = [HookEvent.PRE_TOOL_USE]
     pack = "autopilot"
+    tool_names = ("Bash",)
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _BASH_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
 
         command: str = context.command or ""

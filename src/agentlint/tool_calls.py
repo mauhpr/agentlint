@@ -10,12 +10,12 @@ from dataclasses import replace
 from pathlib import Path
 from platform import python_version
 
-from agentlint.core.analysis import Certainty
+from agentlint.core.analysis import AnalysisDiagnostic, Certainty
 from agentlint.engine import Engine, EvaluationResult
 from agentlint.models import HookEvent, Severity, Violation
 from agentlint.packs.file_patterns import JS_TS_EXTENSIONS, NATIVE_HANDLERS
 from agentlint.template import is_path_within_project
-from agentlint.utils.paths import read_snapshot
+from agentlint.utils.paths import MAX_FILE_BYTES, read_snapshot
 
 logger = logging.getLogger("agentlint")
 
@@ -28,9 +28,20 @@ def _edit_preview(tool_input: dict, before: str | None) -> str | None:
     pos = before.find(old)
     if pos < 0:
         return None
-    if tool_input.get("replace_all") is True or before.find(old, pos + 1) < 0:
-        return before.replace(old, new)
-    return None
+    if tool_input.get("replace_all") is not True:
+        return before.replace(old, new, 1) if before.find(old, pos + 1) < 0 else None
+
+    # Count exactly the non-overlapping replacements str.replace would make.
+    # A short proposal can otherwise expand into gigabytes before any rule runs.
+    if len(new) > MAX_FILE_BYTES:
+        return None
+    delta = len(new.encode("utf-8", "surrogatepass")) - len(old.encode("utf-8", "surrogatepass"))
+    if delta > 0 and (
+        len(before) > MAX_FILE_BYTES
+        or len(before.encode("utf-8")) + before.count(old) * delta > MAX_FILE_BYTES
+    ):
+        return None
+    return before.replace(old, new)
 
 
 def _pair_size_advice(context, result, required):
@@ -73,6 +84,7 @@ def _evaluate_tool_context(context, config, rules, *, file_checks=None, expanded
         and tool_input.get("content") is None
     )
     preview_pending = False
+    snapshot_unavailable = False
     # Track files touched during the session for the Stop report
     if context.file_path:
         touched = session_state.setdefault("files_touched", [])
@@ -96,12 +108,12 @@ def _evaluate_tool_context(context, config, rules, *, file_checks=None, expanded
             key = edit_key(context, file_path)
             file_cache.pop(key, None)
             try:
-                file_content_before = read_snapshot(original, errors="replace")
+                file_content_before = read_snapshot(original)
             except FileNotFoundError:
                 if context.tool_name == "Write":
                     remember_edit(file_cache, key, None)
-            except OSError:
-                pass
+            except (OSError, UnicodeError):
+                snapshot_unavailable = True
             else:
                 remember_edit(file_cache, key, file_content_before)
 
@@ -127,14 +139,13 @@ def _evaluate_tool_context(context, config, rules, *, file_checks=None, expanded
         and context.file_content is None
     ):
         file_path = context.file_path
-        # Validate path is relative to project dir
+        target = os.path.realpath(file_path)
         try:
-            resolved = os.path.realpath(file_path)
-            if not is_path_within_project(resolved, project_dir):
+            if not is_path_within_project(target, project_dir):
                 logger.warning("Path traversal blocked: %s", file_path)
                 file_content = None
             else:
-                file_content = read_snapshot(resolved, errors="replace")
+                file_content = read_snapshot(target, errors="replace")
         except OSError:
             file_content = None
 
@@ -172,34 +183,50 @@ def _evaluate_tool_context(context, config, rules, *, file_checks=None, expanded
         completed.difference_update(context.analysis.skipped_rules)
         completed.difference_update(session_state.get("suppressed_rules", []))
         file_checks.append((context, completed, {v.rule_id for v in result.violations}))
-    if preview_pending or (
+
+    # Apply inline ignore directives (# agentlint:ignore-file, etc.).
+    # Pass file_path + session_state so reasons surface in the summary.
+    from agentlint.filters import filter_inline_ignores
+
+    protected = engine.protected_rule_ids
+    result.violations = filter_inline_ignores(
+        result.violations,
+        context.file_content,
+        file_path=context.file_path,
+        session_state=session_state,
+        required_rules=list(protected),
+    )
+    if snapshot_unavailable:
+        result.violations.append(
+            Violation(
+                rule_id="file-snapshot",
+                severity=Severity.INFO,
+                certainty=Certainty.UNKNOWN,
+                file_path=context.file_path,
+                message="Cannot read the original as a regular UTF-8 file. Comparison checks are incomplete.",
+            )
+        )
+    elif preview_pending or (
         native_edit and hook_event == HookEvent.POST_TOOL_USE and context.file_content is None
     ):
         result.violations.append(
             Violation(
                 rule_id="edit-preview",
+                certainty=Certainty.UNKNOWN,
                 severity=Severity.INFO,
                 file_path=context.file_path,
                 message=(
-                    "Cannot determine the exact edit. File checks are pending the completed tool result."
+                    "Cannot preview the replacement. Check the match and split large edits "
+                    f"to keep replace-all previews within {MAX_FILE_BYTES:,} UTF-8 bytes."
+                    if preview_pending and tool_input.get("replace_all") is True
+                    else "Cannot determine the exact edit. File checks are pending the completed tool result."
                     if preview_pending
                     else "Cannot read the completed edit. File checks are incomplete."
                 ),
             )
         )
 
-    # Apply inline ignore directives (# agentlint:ignore-file, etc.).
-    # Pass file_path + session_state so reasons surface in the summary.
-    from agentlint.filters import filter_inline_ignores
-
-    result.violations = filter_inline_ignores(
-        result.violations,
-        context.file_content,
-        file_path=context.file_path,
-        session_state=session_state,
-        required_rules=config.required_rules,
-    )
-    _pair_size_advice(context, result, config.required_rules)
+    _pair_size_advice(context, result, protected)
     if result.analysis_diagnostics:
         from agentlint.python_guidance import python_guidance
 
@@ -291,8 +318,20 @@ def evaluate_tool_call(context, config, rules, *, patch: bool, file_checks=None)
         evaluated, elapsed = _evaluate_tool_context(
             file_context, config, rules, file_checks=file_checks, expanded_patch=expanded_patch
         )
+        if not evaluated.rules_evaluated and file_context.file_path:
+            result.analysis_diagnostics.append(
+                AnalysisDiagnostic(
+                    "file-coverage",
+                    file_context.file_path,
+                    "after",
+                    "skipped",
+                    "No applicable policy checks ran for this file.",
+                )
+            )
         result.violations.extend(evaluated.violations)
         result.analysis_diagnostics.extend(evaluated.analysis_diagnostics)
+        result.verified_facts.extend(evaluated.verified_facts)
+        result.failed_rule_ids.extend(evaluated.failed_rule_ids)
         result.rules_evaluated += evaluated.rules_evaluated
         result.rule_ids_evaluated.extend(evaluated.rule_ids_evaluated)
         elapsed_ms += elapsed

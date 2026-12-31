@@ -6,8 +6,6 @@ import re
 
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 
-_BASH_TOOLS = {"Bash"}
-
 _NO_VERIFY_RE = re.compile(r"\bgit\s+commit\b.*--no-verify\b", re.IGNORECASE)
 _NO_GPG_SIGN_RE = re.compile(r"\bgit\s+commit\b.*--no-gpg-sign\b", re.IGNORECASE)
 
@@ -20,9 +18,10 @@ class NoSkipHooks(Rule):
     severity = Severity.WARNING
     events = [HookEvent.PRE_TOOL_USE]
     pack = "universal"
+    tool_names = ("Bash",)
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _BASH_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
 
         command: str = context.command or ""

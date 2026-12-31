@@ -22,7 +22,7 @@ Do not publish from a local machine.
    uv sync --extra dev --frozen
    uv run ruff format --check .
    uv run ruff check .
-   uv run pytest -q
+   uv run pytest -q --cov=agentlint --cov-report=term-missing
    uv build
    uv run --frozen python scripts/verify_wheel.py dist/*.whl
    uv venv --seed .release-wheel-venv
@@ -35,6 +35,21 @@ Do not publish from a local machine.
    locked test dependencies into a temporary Python 3.14 environment and runs
    pack, policy and adapter tests with the checkout removed from the import path.
 
+   Run the [regression and timing gates](docs/performance.md) before tagging.
+   Include the coverage result, browser and adapter controls, measured p95
+   and reference version in the release evidence. Check these locally on
+   the release source and repeat them if the implementation changes.
+
+   - Keep coverage at or above the configured floor. Verify the installed wheel
+     handles valid, denied and incomplete proposals. Run the full suite on
+     Linux and macOS for changes to process or network isolation.
+   - Re-render the synthetic browser fixtures with
+     `node tests/rendering/oracle.cjs --check`. Review unexpected differences
+     using safe and dangerous controls before accepting a recording update.
+   - Run `scripts/benchmark_hooks.py --check` with both engines and resolvers
+     on the reference host. Investigate any over-budget row. Report all failed
+     measurements when repeating a run under corrected conditions.
+
 4. Open the PR and wait for required GitHub checks.
    - Python matrix must pass.
    - Codecov patch must pass.
@@ -45,7 +60,7 @@ Do not publish from a local machine.
 6. Create the GitHub Release from the final `main` commit.
 
    ```bash
-   git fetch origin main --tags
+   git fetch --no-tags origin main
    TARGET_SHA="$(git rev-parse origin/main)"
    gh release create vX.Y.Z \
      --target "$TARGET_SHA" \
@@ -68,8 +83,9 @@ Do not publish from a local machine.
 8. Verify the package after the publish workflow succeeds.
 
    ```bash
-   uv tool install --upgrade --reinstall agentlint
-   agentlint --version
+   uv venv .release-published-venv
+   uv pip install --refresh-package agentlint --python .release-published-venv/bin/python 'agentlint==X.Y.Z'
+   .release-published-venv/bin/agentlint --version
    ```
 
    Expected output:

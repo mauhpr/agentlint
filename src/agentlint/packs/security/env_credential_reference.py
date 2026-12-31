@@ -8,8 +8,6 @@ import re
 from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 
-_ALL_TOOLS = {"Write", "Edit", "MultiEdit", "Bash"}
-
 # Patterns detecting credential-adjacent file paths in env var assignments.
 _CRED_FILE_ENV_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # e.g. EZ_PROXIES_LIST_FILE=config/proxies/file.txt in --set-env-vars.
@@ -70,9 +68,10 @@ class EnvCredentialReference(Rule):
     severity = Severity.WARNING
     events = [HookEvent.PRE_TOOL_USE]
     pack = "security"
+    tool_names = ("Write", "Edit", "MultiEdit", "Bash")
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _ALL_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
 
         # Check command for Bash, or file content for file tools.

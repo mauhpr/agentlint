@@ -30,8 +30,6 @@ from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 
 logger = logging.getLogger("agentlint.security.no_blocked_domain_fetch")
 
-_BASH_TOOLS = {"Bash"}
-
 _URL_RE = re.compile(r"https?://[^\s\"'`)>]+")
 _FETCH_VERBS = re.compile(
     r"\b(?:curl|wget|fetch|http|httpie|axel|aria2c)\b",
@@ -75,9 +73,10 @@ class NoBlockedDomainFetch(Rule):
     severity = Severity.WARNING
     events = [HookEvent.PRE_TOOL_USE]
     pack = "security"
+    tool_names = ("Bash",)
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _BASH_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
         command = context.command or ""
         if not command:

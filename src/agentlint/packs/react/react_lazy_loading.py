@@ -7,7 +7,6 @@ import re
 from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 
-_WRITE_TOOLS = {"Write", "Edit"}
 _REACT_EXTENSIONS = {".tsx", ".jsx"}
 
 _DEFAULT_HEAVY_COMPONENTS = {
@@ -45,10 +44,11 @@ class ReactLazyLoading(Rule):
     severity = Severity.INFO
     events = [HookEvent.PRE_TOOL_USE]
     pack = "react"
+    tool_names = ("Write", "Edit")
     compare_snapshots = True
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _WRITE_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
         if not _is_react_file(context.file_path):
             return []

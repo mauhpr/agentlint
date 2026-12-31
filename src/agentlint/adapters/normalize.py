@@ -35,6 +35,14 @@ _TOOL_FIELDS = {
 }
 
 
+def unique_fields(entries):
+    """Do not let the JSON decoder choose between multiple tool proposals."""
+    fields = dict(entries)
+    if len(fields) != len(entries):
+        raise ValueError("Duplicate fields make the proposal ambiguous.")
+    return fields
+
+
 def native_tool_name(raw: dict) -> str:
     return raw.get("tool_name") or raw.get("function_name") or raw.get("name") or ""
 
@@ -65,6 +73,100 @@ def canonical_tool_call(adapter, tool_name: str, tool_input: dict) -> tuple[str,
                 translated[key] = value
                 break
     return canonical, translated
+
+
+def _validate_envelope(raw: dict, platform: str, event: str) -> None:
+    """A custom runner must dispatch exactly the operation that was checked."""
+    names = {"tool_name", "function_name", "name"}.intersection(raw)
+    inputs = {"tool_input", "arguments"}.intersection(raw)
+    flat = {"command", *_INPUT_ALIASES["command"]}.intersection(raw)
+    if flat:
+        if platform != "cursor" or flat != {"command"} or inputs or names:
+            raise ValueError("Supply one tool proposal, either flat or nested.")
+    elif len(inputs) != 1 or len(names) != 1:
+        raise ValueError("Supply a single tool name and one input object.")
+    identity = (
+        ("agent_id", "subagent_id"),
+        ("tool_use_id", "tool_call_id", "call_id"),
+        ("session_id", "conversation_id") if platform == "cursor" else ("session_id",),
+    )
+    accepted = names | inputs | flat | {"cwd", "hook_event_name"}
+    for group in identity:
+        keys = raw.keys() & group
+        if len(keys) > 1:
+            raise ValueError("Supply a single identifier per session, agent and tool call.")
+        accepted.update(keys)
+    if raw.keys() - accepted or raw.get("hook_event_name", event) != event:
+        raise ValueError("Unexpected or conflicting fields in the pre-tool proposal.")
+    for key in sorted(raw.keys() - inputs):
+        _require_text(raw[key])
+
+
+def _require_text(value: object) -> None:
+    if not isinstance(value, str) or not value or "\0" in value:
+        raise ValueError("Expected nonempty text for proposal metadata.")
+    try:
+        value.encode("utf-8")
+    except UnicodeError:
+        raise ValueError("Supply UTF-8 text for proposal metadata.") from None
+
+
+def validate_proposal(raw: dict, payload: dict, platform: str, event: str) -> None:
+    """Reject ambiguity in the explicit, agent-independent pre-tool decision format."""
+    _validate_envelope(raw, platform, event)
+    validate_operation(payload["tool_name"], payload["tool_input"], platform)
+
+
+def validate_operation(tool: str, args: dict, platform: str, *, embedded: bool = False) -> None:
+    """Validate normalized inputs before working-directory resolution changes their paths."""
+    if not isinstance(args, dict):
+        raise ValueError("Expected an input object.")
+    for key in ("cwd", "workdir"):
+        if key in args:
+            _require_text(args[key])
+    if "workdir" in args and "cwd" in args and args["workdir"] != args["cwd"]:
+        raise ValueError("Conflicting working directories.")
+    if tool == "apply_patch" and platform == "codex":
+        if args.keys() - {"command", "cwd", "workdir"} or not isinstance(args.get("command"), str):
+            raise ValueError("Supply a single Codex patch as command text.")
+        return
+    if tool not in _TOOL_FIELDS:
+        raise ValueError("Expected a shell, file write, file edit or Codex patch proposal.")
+    fields = _TOOL_FIELDS[tool]
+    allowed = {"cwd", "workdir", *fields}
+    if tool == "Edit":
+        allowed.add("replace_all")
+        if "replace_all" in args and not isinstance(args["replace_all"], bool):
+            raise ValueError("replace_all must be a boolean.")
+    for key in fields:
+        allowed.update(_INPUT_ALIASES[key])
+        if any(alias in args and args[alias] != args.get(key) for alias in _INPUT_ALIASES[key]):
+            raise ValueError(f"Conflicting fields for {key}. Supply a single proposal.")
+        if key in args and not isinstance(args[key], str):
+            raise ValueError(f"Expected text for {key}.")
+    try:
+        for value in args.values():
+            if isinstance(value, str):
+                value.encode("utf-8")
+    except UnicodeError:
+        raise ValueError("Supply UTF-8 text for all tool arguments.") from None
+    # Embedded callers can carry tool-specific metadata and mapped source keys.
+    if not embedded and args.keys() - allowed:
+        raise ValueError("Unexpected tool inputs. Supply just the proposed operation.")
+    if tool == "Bash":
+        if not args.get("command", "").strip() or "\0" in args["command"]:
+            raise ValueError("A shell proposal needs a command.")
+        return
+    if not args.get("file_path") or "\0" in args["file_path"]:
+        raise ValueError("A file proposal needs a path.")
+    replacement = "old_string" in args or "new_string" in args
+    if "replace_all" in args and not replacement:
+        raise ValueError("Use replace_all only with a complete edit pair.")
+    if tool == "Edit" and replacement:
+        if "old_string" not in args or "new_string" not in args or "content" in args:
+            raise ValueError("Supply either a complete edit pair or the full proposed content.")
+    elif "content" not in args:
+        raise ValueError("A file proposal needs content.")
 
 
 def exit_status(tool_response: object) -> int | None:
@@ -135,7 +237,7 @@ def activity_payload(
         payload["turn_id"] = raw.get("generation_id")
         payload["agent_id"] = raw.get("subagent_id") or payload["agent_id"]
     if platform == "kimi":
-        payload["tool_use_id"] = raw.get("tool_call_id") or raw.get("tool_use_id")
+        payload["tool_use_id"] = raw.get("tool_call_id") or payload["tool_use_id"]
     tool = native_tool_name(raw)
     inputs = raw.get("tool_input") or raw.get("arguments") or {}
     if platform == "cursor":
@@ -175,7 +277,18 @@ def activity_payload(
     return payload
 
 
-def tool_directory(payload: dict, project_dir: str, platform: str) -> str | None:
+def resolve_directory(project_dir: str, *parts: str, require_existing: bool) -> str:
+    """Keep preview and dispatch relative to the same physical directory."""
+    directory = os.path.join(project_dir, *parts)
+    if require_existing and ("" in parts or not os.path.isdir(directory)):
+        raise ValueError("Supply an existing working directory.")
+    # The file policy and snapshot must use the same physical directory.
+    return os.path.realpath(directory)
+
+
+def tool_directory(
+    payload: dict, project_dir: str, platform: str, *, require_existing: bool = False
+) -> str | None:
     """Resolve the host and tool directories once for evidence and policy checks."""
     cwd = payload.get("cwd")
     inputs = payload["tool_input"]
@@ -186,11 +299,10 @@ def tool_directory(payload: dict, project_dir: str, platform: str) -> str | None
             raise ValueError("malformed Codex working directory")
     if not isinstance(cwd, str) and not isinstance(workdir, str):
         return None
-    return os.path.abspath(
-        os.path.join(
-            os.path.join(project_dir, cwd) if isinstance(cwd, str) else project_dir,
-            workdir if isinstance(workdir, str) else ".",
-        )
+    return resolve_directory(
+        project_dir,
+        *(part for part in (cwd, workdir) if isinstance(part, str)),
+        require_existing=require_existing,
     )
 
 

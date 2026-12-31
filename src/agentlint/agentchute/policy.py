@@ -15,6 +15,7 @@ from typing import Any
 from agentlint.agentchute.settings import get_enabled_value, has_agentchute_credentials
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.recorder import safe_command_summary
+from agentlint.utils.paths import read_local_text
 from agentlint.utils.storage import write_atomic
 
 logger = logging.getLogger("agentlint.agentchute.policy")
@@ -45,32 +46,56 @@ def _meta_path() -> Path:
     return _policy_root() / "policy-meta.json"
 
 
-def load_cached_policy() -> dict | None:
+def load_cached_policy(*, strict: bool = False) -> dict | None:
     path = _policy_path()
-    if not path.exists():
-        return None
     try:
-        policy = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:
+        policy = json.loads(read_local_text(path))
+    except FileNotFoundError:
+        if strict and path.is_symlink():
+            raise ValueError("Missing target for linked policy.") from None
+        return None
+    except (OSError, ValueError, RecursionError) as e:
+        if strict:
+            raise ValueError("Cannot read cached policy.") from None
         _write_meta({"error": f"invalid cached policy: {e}", "checked_at": time.time()})
         return None
     errors = validate_policy(policy)
     if errors:
+        if strict:
+            raise ValueError("Invalid cached policy.")
         _write_meta({"error": "; ".join(errors), "checked_at": time.time()})
         return None
+    if strict:
+        _validate_requirements(policy.get("required_packs", []))
     return policy
 
 
+def _managed(pack: dict) -> bool:
+    return pack.get("type") == "cloud_feed" or pack.get("managed_by") == "agentchute"
+
+
+def _validate_requirements(packs: list) -> None:
+    for pack in packs:
+        if not isinstance(pack, dict):
+            raise ValueError("Required packs must be objects.")
+        name = pack.get("name")
+        if _managed(pack) and not name:
+            name = pack.get("id")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Missing a required pack name.")
+
+
 def policy_status() -> dict:
-    return _cache_status(load_cached_policy())
+    return cache_status(load_cached_policy())
 
 
-def _cache_status(cached: dict | None) -> dict:
+def cache_status(cached: dict | None) -> dict:
+    """Report the version of the loaded policy, even if the cache changes later."""
     meta = _read_meta()
     return {
         "cached": cached is not None,
-        "version": (cached or {}).get("version") or meta.get("version"),
-        "updated_at": (cached or {}).get("updated_at") or meta.get("updated_at"),
+        "version": (cached if cached is not None else meta).get("version"),
+        "updated_at": (cached if cached is not None else meta).get("updated_at"),
         "error": meta.get("error"),
     }
 
@@ -83,7 +108,7 @@ def policy_diagnostics(config=None, *, online: bool = False) -> dict:
 def inspect_policy(config=None, *, online: bool = False) -> tuple[dict | None, dict]:
     """Describe exactly the rules loadable from one local snapshot."""
     cached = load_cached_policy()
-    status = _cache_status(cached)
+    status = cache_status(cached)
     rules = build_policy_rules(cached or {})
     if config is not None:
         packs = config.configured_packs
@@ -107,7 +132,7 @@ def validate_policy(policy: Any) -> list[str]:
     errors: list[str] = []
     if not isinstance(policy, dict):
         return ["policy must be an object"]
-    if "version" in policy and not isinstance(policy["version"], int):
+    if "version" in policy and type(policy["version"]) is not int:
         errors.append("version must be an integer")
     rules = policy.get("rules", [])
     if not isinstance(rules, list):
@@ -124,39 +149,44 @@ def validate_policy(policy: Any) -> list[str]:
             errors.append(f"{prefix}.id is required")
         if rule.get("tool") == "Any":
             errors.append(f"{prefix}.tool must be omitted to match any tool")
-        if rule.get("severity", "warning") not in {"error", "warning", "info"}:
+        if rule.get("severity", "warning") not in ("error", "warning", "info"):
             errors.append(f"{prefix}.severity is invalid")
-        if rule.get("event") and rule["event"] not in {e.value for e in HookEvent}:
+        if rule.get("event") and rule["event"] not in (e.value for e in HookEvent):
             errors.append(f"{prefix}.event is invalid")
         match = rule.get("match")
         if not isinstance(match, dict):
             errors.append(f"{prefix}.match is required")
             continue
-        if match.get("operator") not in _SUPPORTED_OPERATORS:
+        op = match.get("operator")
+        if not isinstance(op, str) or op not in _SUPPORTED_OPERATORS:
             errors.append(f"{prefix}.match.operator is unsupported")
         if not isinstance(match.get("field"), str) or not match["field"]:
             errors.append(f"{prefix}.match.field is required")
         if not isinstance(match.get("value"), (str, int, float, bool)):
             errors.append(f"{prefix}.match.value must be scalar")
     packs = policy.get("required_packs", [])
-    if packs and not isinstance(packs, list):
+    if not isinstance(packs, list):
         errors.append("required_packs must be a list")
     return errors
 
 
-def build_policy_rules(policy: dict | None = None) -> list[Rule]:
+def build_policy_rules(policy: dict | None = None, *, strict: bool = False) -> list[Rule]:
     policy = policy if policy is not None else load_cached_policy()
     if not policy:
         return []
     rules: list[Rule] = []
     for raw in policy.get("rules") or []:
-        if raw.get("source", "declarative") != "declarative":
-            continue
         if raw.get("enabled", True) is False:
             continue
+        if raw.get("source", "declarative") != "declarative":
+            if strict:
+                raise ValueError("Unsupported source for an active cached rule.")
+            continue
         try:
-            rules.append(DeclarativePolicyRule(raw))
+            rules.append(DeclarativePolicyRule(raw, version=policy.get("version")))
         except Exception:
+            if strict:
+                raise ValueError("Cannot load a cached policy rule.") from None
             logger.debug("agentlint.agentchute.policy: skipped invalid policy rule", exc_info=True)
     return rules
 
@@ -172,7 +202,7 @@ def required_packs(policy: dict | None = None) -> list[dict]:
 def missing_required_packs(policy: dict | None = None) -> list[str]:
     missing: list[str] = []
     for pack in required_packs(policy):
-        if pack.get("type") == "cloud_feed" or pack.get("managed_by") == "agentchute":
+        if _managed(pack):
             continue
         name = str(pack.get("name") or "")
         if not name:
@@ -187,8 +217,9 @@ def missing_required_packs(policy: dict | None = None) -> list[str]:
 class DeclarativePolicyRule(Rule):
     pack = "universal"
 
-    def __init__(self, raw: dict):
+    def __init__(self, raw: dict, *, version: int | None = None):
         self.raw = raw
+        self.version = str(version) if version is not None else "unknown"
         self.id = str(raw["id"])
         self.description = str(raw.get("description") or raw.get("message") or self.id)
         self.severity = Severity(str(raw.get("severity", "warning")))
@@ -208,7 +239,7 @@ class DeclarativePolicyRule(Rule):
             if context.tool_name == "Bash"
             else context.tool_name
         )
-        source = f"cached AgentChute policy v{load_cached_policy_version()} ({_policy_path()})"
+        source = f"cached AgentChute policy v{self.version} ({_policy_path()})"
         condition = f"{match.get('field', 'input')} {match.get('operator', 'matches')}"
         return [
             Violation(
@@ -233,10 +264,30 @@ def load_cached_policy_version() -> str:
 def _matches(context: RuleContext, match: dict) -> bool:
     field = str(match.get("field") or "")
     operator = str(match.get("operator") or "")
-    expected = str(match.get("value") or "")
+    expected = str(match.get("value", ""))
     actual = _field_value(context, field)
-    actual_s = "" if actual is None else str(actual)
+    text = "" if actual is None else str(actual)
+    if _matches_text(text, operator, expected):
+        return True
+    # The adapter makes file paths absolute. Retain repository-relative
+    # policy matching without mistaking a shell's file metadata for a write.
+    if field not in {"file_path", "tool_input.file_path"} or not context.file_path:
+        return False
+    relative = context.relative_file_path
+    if relative and _matches_text(relative, operator, expected):
+        return True
+    if context.ci_scan is not None:
+        return False  # A Git snapshot must never inherit checkout symlinks.
+    root = Path(context.project_dir)
+    target = (root / context.file_path).resolve()
+    root = root.resolve()
+    return _matches_text(str(target), operator, expected) or (
+        target.is_relative_to(root)
+        and _matches_text(target.relative_to(root).as_posix(), operator, expected)
+    )
 
+
+def _matches_text(actual_s: str, operator: str, expected: str) -> bool:
     if operator == "equals":
         return actual_s == expected
     if operator == "contains":
@@ -279,9 +330,9 @@ def _field_value(context: RuleContext, field: str) -> Any:
 
 def _read_meta() -> dict:
     try:
-        meta = json.loads(_meta_path().read_text(encoding="utf-8"))
+        meta = json.loads(read_local_text(_meta_path()))
         return meta if isinstance(meta, dict) else {}
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
 
 

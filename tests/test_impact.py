@@ -596,6 +596,8 @@ def test_selecting_a_different_worker_changes_attribution_only(repo):
     tester = impact(repo, *selected, "tester")
     assert author["session"]["paths"]["observed"] == [path]
     assert tester["session"]["paths"]["other_agent"] == [path]
+    output = invoke(repo, "impact", *selected, "tester")
+    assert "other_agent · 1 path ·" in output and "1 paths" not in output
     assert (
         author["readiness"]["local_evidence"] == tester["readiness"]["local_evidence"] == "matched"
     )
