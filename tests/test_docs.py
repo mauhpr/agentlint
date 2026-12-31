@@ -98,3 +98,71 @@ def test_ci_installations_use_current_engine():
 
     pins = re.findall(r"agentlint==([^\s`]+)", (ROOT / "docs" / "ci.md").read_text())
     assert pins and set(pins) == {__version__}
+
+
+def test_documented_machine_readable_examples(tmp_path):
+    """Check snippets as data. Never execute commands or import code from Markdown."""
+    import ast
+    import json
+    import textwrap
+    import tomllib
+
+    import yaml
+
+    from agentlint.config import load_config
+    from agentlint.packs.universal.cli_integration import validate_commands
+
+    fence = re.compile(r"^( *)```(json|toml|yaml|python)\n(.*?)^\1```[ \t]*$", re.M | re.S)
+    for path in [ROOT / "README.md", ROOT / "SECURITY.md", *(ROOT / "docs").rglob("*.md")]:
+        text = path.read_text()
+        for match in fence.finditer(text):
+            _, lang, body = match.groups()
+            code = textwrap.dedent(body)
+            line = text.count("\n", 0, match.start()) + 1
+            try:
+                if lang == "python":
+                    ast.parse(code)
+                elif lang == "json":
+                    json.loads(code)
+                elif lang == "toml":
+                    tomllib.loads(code)
+                else:
+                    documents = list(yaml.safe_load_all(code))
+                    for item in documents:
+                        if not isinstance(item, dict) or not item.keys() & {
+                            "stack",
+                            "severity",
+                            "packs",
+                            "projects",
+                            "rules",
+                            "evidence",
+                            "exceptions",
+                            "circuit_breaker",
+                            "workspace",
+                        }:
+                            continue
+                        (tmp_path / "agentlint.yml").write_text(code)
+                        config = load_config(str(tmp_path), strict=True)
+                        validate_commands(config.rules.get("cli-integration", {}))
+            except (ValueError, SyntaxError, yaml.YAMLError) as exc:
+                raise AssertionError(f"{path.relative_to(ROOT)}:{line} invalid {lang}") from exc
+
+
+def test_sample_policy_keeps_detection_and_supports_its_documented_override(tmp_path):
+    from agentlint.config import load_config
+
+    sample = (ROOT / "agentlint.yml.example").read_text()
+    policy = tmp_path / "agentlint.yml"
+    policy.write_text(sample)
+    config = load_config(str(tmp_path), strict=True)
+    assert config.packs == ["universal", "quality"]
+    (tmp_path / "pyproject.toml").touch()
+    (tmp_path / "package.json").write_text('{"dependencies":{"react":"latest"}}')
+    detected = load_config(str(tmp_path), strict=True)
+    assert {"python", "frontend", "react"} <= set(detected.packs)
+    assert not detected.packs_explicit
+    block = re.search(r"^# rules:\n(?:#  .*\n)+", sample, re.M)[0]
+    policy.write_text(sample.replace(block, block.replace("# ", "")))
+    edited = load_config(str(tmp_path), strict=True)
+    assert edited.rules["max-file-size"]["limit"] == 300
+    assert edited.packs == detected.packs

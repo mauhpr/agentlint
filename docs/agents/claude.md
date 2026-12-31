@@ -12,12 +12,16 @@ Use this integration for automatic checks on matching reported tool calls. Pre-t
 
 ## Install
 
-```bash
-agentlint setup claude            # project: .claude/settings.json
-agentlint setup claude --global   # user:    ~/.claude/settings.json
-```
+Preview from the project root with `agentlint setup claude --dry-run`.
+Review the [policy filenames](../configuration.md#creating-a-policy) and
+the settings locally. Choose one scope to avoid duplicate calls.
 
-Setup merges AgentLint entries into the `hooks` key of the settings file and leaves your other hooks alone. Each hook command uses the absolute path of the `agentlint` binary found at install time. If the project has no `agentlint.yml`, setup also creates one. Use `--dry-run` to print the result without writing.
+| Scope | Install | Settings |
+|-------|---------|----------|
+| Project | `agentlint setup claude` | `.claude/settings.json` |
+| User | `agentlint setup claude --global` | `~/.claude/settings.json` |
+
+Setup merges AgentLint entries into the `hooks` key of the settings file and leaves your other hooks alone. Each hook command uses the absolute path of the `agentlint` binary found at install time. On a fresh project, project setup also creates `agentlint.yml`.
 
 Restart Claude Code in the project so it loads the new hooks.
 
@@ -71,15 +75,14 @@ How results reach Claude Code:
 
 - Project directory: `--project-dir`, then `AGENTLINT_PROJECT_DIR`, then `CLAUDE_PROJECT_DIR` (set by Claude Code), then the current directory.
 - Session state key: `AGENTLINT_SESSION_ID`, then `CLAUDE_SESSION_ID`, then the parent process ID.
-- The installed hooks do not pass `--adapter`; with no other agent's environment variables present, `agentlint check` uses the Claude adapter.
+- Passive observations, session start and post-tool failure specify `--adapter claude`. Other checks rely on agent detection. If the environment also contains another host's markers, check the adapter named in a decision.
 - Current Claude Code documentation describes session-wide hooks applying inside subagents. Verify your installed version and actual child workflow; a parent heartbeat alone does not establish child coverage. See [Subagent safety](../subagent-safety.md).
 
 ## Uninstall
 
-```bash
-agentlint uninstall claude            # project scope
-agentlint uninstall claude --global   # user scope
-```
+Use `agentlint uninstall claude` for project hooks or
+`agentlint uninstall claude --global` for user hooks. Keep the policy if
+another integration still uses it.
 
 Only AgentLint entries are removed. If nothing else remains, the settings file is deleted.
 

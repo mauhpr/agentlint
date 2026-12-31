@@ -12,12 +12,16 @@ Matching pre-tool hooks can deny shell and file actions on ERROR findings; post-
 
 ## Install
 
-```bash
-agentlint setup kimi            # project: .kimi/config.toml
-agentlint setup kimi --global   # user:    ~/.kimi/config.toml
-```
+Preview from the project root with `agentlint setup kimi --dry-run`.
+Review the [policy filenames](../configuration.md#creating-a-policy) and
+the settings locally. Choose one scope to avoid duplicate calls.
 
-Setup adds one `[[hooks]]` table per event, replaces any earlier AgentLint entries, and uses the absolute path of the `agentlint` binary. If the project has no `agentlint.yml`, it creates one. `--dry-run` prints the entries without writing.
+| Scope | Install | Settings |
+|-------|---------|----------|
+| Project | `agentlint setup kimi` | `.kimi/config.toml` |
+| User | `agentlint setup kimi --global` | `~/.kimi/config.toml` |
+
+Setup adds one `[[hooks]]` table per event, replaces any earlier AgentLint entries, and uses the absolute path of the `agentlint` binary. On a fresh project, project setup also creates `agentlint.yml`.
 
 ## Verify
 
@@ -46,16 +50,19 @@ Kimi uses the Claude Code output format: a PreToolUse block is exit 0 with `hook
 ## Configuration notes
 
 - Kimi's native tool names (`Shell`, `WriteFile`, `StrReplaceFile`) are translated to the canonical `Bash`/`Write`/`Edit` before rules run, so every built-in shell and file rule applies.
-- AgentLint rewrites the whole TOML file when it installs or uninstalls. It keeps top-level scalar keys, one level of tables with simple values, and `[[hooks]]` entries. Comments, nested tables, arrays and inline tables are not preserved. If your `config.toml` uses them, run `agentlint setup kimi --dry-run` and add the printed entries by hand instead.
+- Review the generated `[[hooks]]` tables with `agentlint setup kimi --dry-run`.
+  The installer checks the parsed settings before saving changes and refuses
+  layouts it cannot preserve. In that case merge the preview manually.
+  **On 3.0.1**, automatic installation and removal can discard comments,
+  arrays or nested settings. Keep a backup and edit those tables by hand.
 - Project directory: `--project-dir`, then `AGENTLINT_PROJECT_DIR`, then `CLAUDE_PROJECT_DIR`, then the hook's working directory.
 - Session state key: `AGENTLINT_SESSION_ID`, otherwise the parent process ID.
 
 ## Uninstall
 
-```bash
-agentlint uninstall kimi            # project scope
-agentlint uninstall kimi --global   # user scope
-```
+Use `agentlint uninstall kimi` for project hooks or
+`agentlint uninstall kimi --global` for user hooks. Keep the policy if
+another integration still uses it.
 
 Only AgentLint `[[hooks]]` entries are removed. If the file cannot be parsed, uninstall leaves it untouched.
 

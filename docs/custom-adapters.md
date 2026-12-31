@@ -100,18 +100,10 @@ shape as `PlainJsonFormatter`.
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 
-import click
-
-from agentlint.adapters._utils import (
-    is_agentlint_nested_entry,
-    read_json_config,
-    resolve_command,
-    write_json_config,
-)
+from agentlint.adapters._utils import hook_command, resolve_command, update_json_hooks
 from agentlint.adapters.base import AgentAdapter
 from agentlint.formats.plain_json import PlainJsonFormatter
 from agentlint.models import AgentEvent, NormalizedTool
@@ -148,6 +140,7 @@ def _build_hooks(cmd: str) -> dict[str, list[dict]]:
                 "hooks": [
                     {
                         "type": "command",
+                        "_agentlint": "v2",
                         "command": f"{cmd} check --event {event} --adapter acme",
                         "timeout": timeout,
                     }
@@ -198,55 +191,27 @@ class AcmeAdapter(AgentAdapter):
         dry_run: bool = False,
         cmd: str | None = None,
     ) -> None:
-        cmd = cmd or resolve_command()
         path = _hooks_path(scope, project_dir)
-        existing = read_json_config(path)
-        if existing is None:
-            raise click.ClickException(f"{path} is not valid JSON; fix it and retry.")
-
-        settings = dict(existing)
-        hooks = dict(settings.get("hooks", {}))
-        for event, ours in _build_hooks(cmd).items():
-            # Drop our previous entries so repeated installs are idempotent.
-            kept = [e for e in hooks.get(event, []) if not is_agentlint_nested_entry(e)]
-            hooks[event] = kept + ours
-        settings["hooks"] = hooks
-
-        if dry_run:
-            click.echo(f"\nDry run - would write to {path}:")
-            click.echo(json.dumps(settings, indent=2))
-            return
-        write_json_config(path, settings)
+        hooks = _build_hooks(hook_command(cmd or resolve_command()))
+        update_json_hooks(path, hooks, dry_run=dry_run)
 
     def uninstall_hooks(self, project_dir: str, scope: str = "project") -> None:
-        path = _hooks_path(scope, project_dir)
-        existing = read_json_config(path)
-        if not existing:
-            return  # Missing (empty dict) or corrupted (None): leave it alone.
-
-        settings = dict(existing)
-        hooks = {
-            event: [e for e in entries if not is_agentlint_nested_entry(e)]
-            for event, entries in settings.get("hooks", {}).items()
-        }
-        hooks = {event: entries for event, entries in hooks.items() if entries}
-        if hooks:
-            settings["hooks"] = hooks
-        else:
-            settings.pop("hooks", None)
-        write_json_config(path, settings)
+        update_json_hooks(_hooks_path(scope, project_dir))
 ```
 
-Helpers in `agentlint.adapters._utils`:
+The example uses internal helpers from this checkout. The 3.0.1 wheel
+predates `update_json_hooks`. Run the example against the source tree
+you are extending.
 
-- `resolve_command()` returns the absolute command used to run `agentlint`.
-- `read_json_config(path)` returns `{}` for a missing file and `None` for a
-  corrupted one.
-- `write_json_config(path, data)` creates parent directories and writes
-  indented JSON.
-- `is_agentlint_nested_entry(entry)` / `is_agentlint_flat_entry(entry)` detect
-  entries AgentLint installed earlier, for
-  `{"matcher": ..., "hooks": [{"command": ...}]}` and `{"command": ...}` shapes.
+- `resolve_command()` locates the executable. `hook_command()` quotes its
+  path for a shell, including paths that contain spaces.
+- `update_json_hooks(path, hooks, dry_run=True)` previews the settings
+  without writing. Review previews locally because they may include private
+  host settings.
+- `update_json_hooks(path, hooks)` replaces managed commands and retains
+  other hooks sharing the same matcher. Mark every owned command with
+  `"_agentlint": "v2"`. Passing only the path removes managed commands.
+  Keep host-specific schemas in the adapter.
 
 If the agent needs a different response format, add a formatter in
 `src/agentlint/formats/` that subclasses `OutputFormatter`
@@ -313,28 +278,17 @@ _SUPPORTED_ADAPTERS = (
 )
 ```
 
-### 3. `check --adapter` mapping
+### 3. Adapter selection
 
-`src/agentlint/cli.py`: import the class at the top of the module and add it to
-the `_ADAPTERS` dict inside `_resolve_adapter()`. If the agent sets a
-recognisable environment variable, add an auto-detection branch before the
-Claude default.
+The CLI's `_resolve_adapter()` passes an explicit `--adapter acme` to
+`get_adapter()`. The registry entry above supplies the class. Keep imports
+lazy so other hosts can start without your adapter's dependencies.
 
-```python
-from agentlint.adapters.acme import AcmeAdapter
-
-# inside _resolve_adapter():
-    _ADAPTERS: dict[str, Any] = {
-        # ... existing entries ...
-        "acme": AcmeAdapter,
-    }
-    # ...
-    if os.environ.get("ACME_SESSION_ID") or os.environ.get("ACME_PROJECT_DIR"):
-        return AcmeAdapter()
-```
-
-Installed hooks should always pass `--adapter <name>` explicitly; auto-detection
-is a fallback.
+Always pass `--adapter acme` in installed hook commands. If the host
+provides reliable `ACME_SESSION_ID` or `ACME_PROJECT_DIR` markers, you can
+also add `"acme"` to the environment-detection loop in
+`src/agentlint/cli.py`. Test that explicit selection still wins when another
+agent launches a child process.
 
 ### 4. Hook platform lists (hook-based adapters only)
 
@@ -388,7 +342,8 @@ Add `tests/test_acme_adapter.py`, following `tests/test_gemini_adapter.py` or
 - `build_rule_context()` fields;
 - `_hooks_path()` for project and user scope (monkeypatch `Path.home`);
 - install into an empty directory, repeated install (idempotent), preserving
-  third-party hooks, `dry_run` writing nothing;
+  third-party hooks even in shared matchers, quoted executable paths and a
+  `dry_run` that writes nothing;
 - uninstall removing only AgentLint entries, and leaving a corrupted file alone;
 - the formatter's output and exit code for ERROR, WARNING and no violations;
 - an end-to-end `check` run through `click.testing.CliRunner` with

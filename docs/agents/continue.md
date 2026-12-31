@@ -12,12 +12,16 @@ Matching pre-tool hooks can deny an action on ERROR findings. Post-tool hooks pr
 
 ## Install
 
-```bash
-agentlint setup continue            # project: .continue/settings.json
-agentlint setup continue --global   # user:    ~/.continue/settings.json
-```
+Preview from the project root with `agentlint setup continue --dry-run`.
+Review the [policy filenames](../configuration.md#creating-a-policy) and
+the settings locally. Choose one scope to avoid duplicate calls.
 
-Setup merges AgentLint entries into the `hooks` key, keeps your other hooks, and uses the absolute path of the `agentlint` binary. If the project has no `agentlint.yml`, it creates one. `--dry-run` prints the result without writing.
+| Scope | Install | Settings |
+|-------|---------|----------|
+| Project | `agentlint setup continue` | `.continue/settings.json` |
+| User | `agentlint setup continue --global` | `~/.continue/settings.json` |
+
+Setup merges AgentLint entries into the `hooks` key, keeps your other hooks, and uses the absolute path of the `agentlint` binary. On a fresh project, project setup also creates `agentlint.yml`.
 
 ## Verify
 
@@ -52,10 +56,9 @@ Output is identical to [Claude Code](claude.md#what-is-checked): a PreToolUse bl
 
 ## Uninstall
 
-```bash
-agentlint uninstall continue            # project scope
-agentlint uninstall continue --global   # user scope
-```
+Use `agentlint uninstall continue` for project hooks or
+`agentlint uninstall continue --global` for user hooks. Keep the policy if
+another integration still uses it.
 
 Only AgentLint entries are removed.
 

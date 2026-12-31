@@ -12,45 +12,73 @@ This is an application integration: attach the guardrail to each supported tool 
 
 ## Install
 
+Install both packages in the same Python environment.
+
 ```bash
-pip install agentlint openai-agents
-agentlint init          # writes agentlint.yml
+python -m pip install agentlint openai-agents
+agentlint setup openai --dry-run
 ```
 
-`agentlint setup openai` writes no files; it prints the snippet below.
+The setup command prints a wiring example. No project file is required.
+Review any existing [policy](../configuration.md) first.
 
-Attach AgentLint to each function tool with a tool input guardrail:
+## Exercise a guarded tool locally
 
-The following is a wiring example: replace the tool bodies with your application's implementations. The guardrail checks the proposed arguments before those bodies run.
+Run this script from a fresh directory with the default policy. It sends
+two proposals through the guardrail attached to a real SDK function tool.
+It requires no API key. The script never starts a runner or calls the tool.
 
 ```python
-from agents import Agent, Runner
-from agents.decorators import tool
+import asyncio
+import json
+from pathlib import Path
 
+from agents import Agent
+from agents.decorators import tool
+from agents.tool_context import ToolContext
+from agents.tool_guardrails import ToolInputGuardrailData
 from agentlint.adapters.openai_agents import OpenAIAgentsAdapter
 
-agentlint = OpenAIAgentsAdapter()
-
-
-@tool(tool_input_guardrails=[agentlint.tool_input_guardrail("Bash")])
-def run_shell(command: str) -> str:
-    """Run a shell command in the project."""
-    ...
-
-
-@tool(
-    tool_input_guardrails=[
-        agentlint.tool_input_guardrail("Write", arguments={"file_path": "path", "content": "text"})
-    ]
+guard = OpenAIAgentsAdapter().tool_input_guardrail(
+    "Write",
+    arguments={"file_path": "path", "content": "text"},
+    project_dir=str(Path.cwd()),
 )
+
+
+@tool(tool_input_guardrails=[guard])
 def write_file(path: str, text: str) -> str:
-    """Write a file in the project."""
-    ...
+    """Propose writing text to a project file."""
+    raise AssertionError("This example must never dispatch a write")
 
 
-agent = Agent(name="builder", tools=[run_shell, write_file])
-result = Runner.run_sync(agent, "List the files in the repo")
+async def main():
+    agent = Agent(name="local-check", tools=[write_file])
+    for path in [".env", ".env.example"]:
+        context = ToolContext(
+            context=None,
+            tool_name=write_file.name,
+            tool_call_id=f"proposal-{path}",
+            tool_arguments=json.dumps({"path": path, "text": "# proposed settings"}),
+        )
+        request = ToolInputGuardrailData(context=context, agent=agent)
+        result = await write_file.tool_input_guardrails[0].run(request)
+        print(path, result.behavior["type"])
+
+
+asyncio.run(main())
 ```
+
+With `openai-agents` 0.30.0 the expected output is
+
+```text
+.env reject_content
+.env.example allow
+```
+
+In your application, attach the guardrail to the real tool and check that
+a rejected call never reaches the write operation. Your SDK runner may
+contact a model provider. AgentLint evaluates the proposal locally.
 
 `tool_input_guardrail(tool_name, arguments=None, project_dir=None)` takes what
 the tool does in AgentLint terms (`Bash`, `Write` or `Edit`) and, if your tool's
@@ -67,7 +95,7 @@ its [guardrails documentation](https://openai.github.io/openai-agents-python/gua
 `as_guardrail()` from earlier versions returned a plain dict the SDK can't use
 and is deprecated.
 
-## Verify
+## Check the adapter alone
 
 Call the adapter directly with a proposed environment-file write. This evaluates data; it does not write a file or call an LLM:
 

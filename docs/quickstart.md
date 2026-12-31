@@ -19,12 +19,22 @@ Or use `pipx install agentlint`. If neither installer is available, follow the [
 
 ## 2. Connect your agent
 
-Run setup **from the project you want to check**:
+Start in the project root. These commands show the current policy and
+preview the Claude settings. Substitute your agent's name in the preview.
 
 ```bash
 cd your-project
-agentlint setup claude
+agentlint status --summary
+agentlint setup claude --dry-run
 ```
+
+Review the preview locally. It can include unrelated host settings.
+Use a trusted checkout before running project checks or loading custom
+Python rules. [Offline execution](offline.md) still permits local file access.
+Check [policy precedence](configuration.md#creating-a-policy) first.
+**On 3.0.1, if you use `agentlint.yaml` or `.agentlint.yml`, stop before
+installing.** Setup can create another file that takes precedence. Keep
+using the current hooks or install the reviewed entries manually.
 
 Choose the appropriate command and activation step:
 
@@ -38,13 +48,16 @@ Choose the appropriate command and activation step:
 | [Kimi](agents/kimi.md) | `agentlint setup kimi` | Follow the guide; preview setup if your TOML has complex settings |
 | [Grok](agents/grok.md) | `agentlint setup grok` | Follow the guide and make a tool call |
 
-Setup writes agent hook settings and creates `agentlint.yml` with detected packs if the policy file does not already exist. Use `--dry-run` to preview settings; `--global` installs user-scope hooks where supported. Read your agent guide for file locations and host-specific limitations.
+Project setup adds hooks and saves a fixed list of detected packs when it
+creates a policy. Use `--global` for user-scope hooks where supported.
+Choose one scope. For Codex, project setup may also enable the hooks
+feature in `~/.codex/config.toml`. Read the host guide before installation.
 
 Claude Code users can use the [marketplace plugin](https://github.com/mauhpr/agentlint-plugin) instead. Install the plugin **or** run native setup, to avoid duplicate hooks.
 
 For [OpenAI Agents SDK](agents/openai-agents.md), [MCP hosts](agents/mcp-hosts.md), or [your own tooling](agents/generic.md), use the dedicated guide. Those paths do not use this native-hook setup flow.
 
-Prefer a guided command? `agentlint onboard` detects agents, installs hooks and runs a smoke check.
+For guided installation, preview `agentlint onboard --dry-run` first. Running `agentlint onboard` installs hooks for detected agents and runs a local smoke check.
 
 ## 3. Confirm it's running
 
@@ -71,6 +84,9 @@ agentlint test
 ```
 
 With the default policy, its first line starts with `Local rule smoke: blocked risky fixture`. It evaluates an in-memory proposed `.env` write; it does not create that file. This smoke check verifies the engine and policy, **not** the host's hook wiring; observation is still necessary.
+
+For a second local exercise, [verify a staged change](guides/verify-a-change.md)
+and see what invalidates a test result.
 
 ## 4. See a block
 

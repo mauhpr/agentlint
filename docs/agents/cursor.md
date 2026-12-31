@@ -14,12 +14,16 @@ Follow the [quickstart](../quickstart.md) for a first check and correction, then
 
 ## Install
 
-```bash
-agentlint setup cursor            # project: .cursor/hooks.json
-agentlint setup cursor --global   # user:    ~/.cursor/hooks.json
-```
+Preview from the project root with `agentlint setup cursor --dry-run`.
+Review the [policy filenames](../configuration.md#creating-a-policy) and
+the settings locally. Choose one scope to avoid duplicate calls.
 
-Setup merges AgentLint entries into `hooks.json` (format `version: 1`), keeps your other hooks, and uses the absolute path of the `agentlint` binary. If the project has no `agentlint.yml`, it creates one. `--dry-run` prints the result without writing.
+| Scope | Install | Settings |
+|-------|---------|----------|
+| Project | `agentlint setup cursor` | `.cursor/hooks.json` |
+| User | `agentlint setup cursor --global` | `~/.cursor/hooks.json` |
+
+Setup merges AgentLint entries into `hooks.json` (format `version: 1`), keeps your other hooks, and uses the absolute path of the `agentlint` binary. On a fresh project, project setup also creates `agentlint.yml`.
 
 Reload the Cursor window so it picks up the new hooks.
 
@@ -66,10 +70,9 @@ How results reach Cursor:
 
 ## Uninstall
 
-```bash
-agentlint uninstall cursor            # project scope
-agentlint uninstall cursor --global   # user scope
-```
+Use `agentlint uninstall cursor` for project hooks or
+`agentlint uninstall cursor --global` for user hooks. Keep the policy if
+another integration still uses it.
 
 Only AgentLint entries are removed.
 

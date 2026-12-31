@@ -12,12 +12,16 @@ The `BeforeTool` hook can deny matching shell and file actions on ERROR findings
 
 ## Install
 
-```bash
-agentlint setup gemini            # project: .gemini/settings.json
-agentlint setup gemini --global   # user:    ~/.gemini/settings.json
-```
+Preview from the project root with `agentlint setup gemini --dry-run`.
+Review the [policy filenames](../configuration.md#creating-a-policy) and
+the settings locally. Choose one scope to avoid duplicate calls.
 
-Setup merges AgentLint entries into the `hooks` key, keeps your other hooks and settings, and uses the absolute path of the `agentlint` binary. If the project has no `agentlint.yml`, it creates one. `--dry-run` prints the result without writing.
+| Scope | Install | Settings |
+|-------|---------|----------|
+| Project | `agentlint setup gemini` | `.gemini/settings.json` |
+| User | `agentlint setup gemini --global` | `~/.gemini/settings.json` |
+
+Setup merges AgentLint entries into the `hooks` key, keeps your other hooks and settings, and uses the absolute path of the `agentlint` binary. On a fresh project, project setup also creates `agentlint.yml`.
 
 Start a new Gemini CLI session after installing.
 
@@ -63,10 +67,9 @@ How results reach Gemini CLI:
 
 ## Uninstall
 
-```bash
-agentlint uninstall gemini            # project scope
-agentlint uninstall gemini --global   # user scope
-```
+Use `agentlint uninstall gemini` for project hooks or
+`agentlint uninstall gemini --global` for user hooks. Keep the policy if
+another integration still uses it.
 
 Only AgentLint entries are removed.
 

@@ -18,11 +18,15 @@ Use MCP to ask for a check before a real edit, inspect available rules, or previ
 pip install "agentlint[mcp]"
 ```
 
-This installs the `agentlint-mcp` command. To run it without installing, use `uvx --from "agentlint[mcp]" agentlint-mcp` as the command.
+Install the extra in the environment that supplies `agentlint-mcp`.
+Use that executable's absolute path if the host starts with a different
+`PATH`. Point `AGENTLINT_PROJECT_DIR` at the absolute project root so the
+server loads the correct [policy](../configuration.md). Use an installed
+executable to avoid package downloads at startup.
 
-Every host needs the same three things: the command `agentlint-mcp`, no arguments, and `AGENTLINT_PROJECT_DIR` set to the project's absolute path. Hosts often start MCP servers from a different working directory, so do not rely on the current directory.
-
-`agentlint setup mcp` writes nothing; it prints a config snippet with the `agentlint-mcp` command (the binary next to your `agentlint`, if found) and the absolute project path.
+Run `agentlint setup mcp --dry-run` from the project root and copy just
+the JSON object into the appropriate host configuration. The example
+below uses a placeholder path. Merge it with any existing servers.
 
 ### Claude Code
 
@@ -61,15 +65,6 @@ In `~/.codex/config.toml`:
 command = "agentlint-mcp"
 args = []
 env = { AGENTLINT_PROJECT_DIR = "/path/to/your/project" }
-```
-
-### Using uvx
-
-Replace the command and arguments in any of the JSON examples:
-
-```json
-"command": "uvx",
-"args": ["--from", "agentlint[mcp]", "agentlint-mcp"]
 ```
 
 ## Verify

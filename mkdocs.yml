@@ -75,6 +75,7 @@ nav:
       - MCP hosts: agents/mcp-hosts.md
       - Generic integration: agents/generic.md
   - Task guides:
+      - Verify a staged change: guides/verify-a-change.md
       - Preview change impact: impact.md
       - Review an agent session: session-review.md
       - Protect main: guides/protect-main.md

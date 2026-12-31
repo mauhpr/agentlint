@@ -1,8 +1,32 @@
 # Configuration
 
-AgentLint reads `agentlint.yml` (or `agentlint.yaml`, `.agentlint.yml`) from the
-project root. `agentlint init` writes one with detected defaults. Without a file,
-AgentLint runs with built-in defaults.
+AgentLint uses the first project policy it finds, in this order.
+
+1. `agentlint.yml`
+2. `agentlint.yaml`
+3. `.agentlint.yml`
+
+Run `agentlint status` from the project root before changing settings. Edit the
+active file. The loader does not combine these three files. A separate
+[workspace policy](#workspace-policy) can also supply settings.
+
+## Creating a policy
+
+You can use the defaults without a project file. For a new project,
+`agentlint init` saves the packs detected at that moment. The list stays fixed
+until you edit or remove `packs`. For ongoing detection, use the example below.
+
+Project hook setup and `agentlint onboard` keep existing project policies.
+On a fresh project they create the same file as `init`. Use `--dry-run`
+to preview the hook changes. User-scope `setup --global` only installs user
+settings. The generic, MCP and OpenAI adapters print instructions.
+
+> **Using 3.0.1?** Skip `init` in an existing project. It can overwrite
+> `agentlint.yml`. Even user-scope or instructions-only setup can create
+> that file and take precedence over an alternate filename. Check all three
+> names before setup. If a previously enabled pack disappears, compare
+> the files with version control and restore the intended policy before
+> trusting the result. Run `agentlint status` and `agentlint test` again.
 
 Start with stack detection and change only the rules that need tuning:
 
@@ -32,15 +56,16 @@ Rules are grouped into packs. `universal` and `quality` are enabled by default;
 
 | Key | Effect |
 |-----|--------|
-| `packs: [...]` | Packs to enable in addition to the core packs. Disables stack detection. |
-| `stack: auto` | Default when `packs` is absent: enable packs detected from project files. |
+| `packs: [...]` | A nonempty list selects additional packs and disables stack detection. |
+| `stack: auto` | Detect packs when `packs` is absent or empty. |
 | `exclude_packs: [...]` | Turn a pack off deliberately, including a core pack (`[quality]`). |
 | `drift_ignore_packs: [...]` | Don't report the listed packs as [drift](#pack-drift). |
 
 Stack detection enables `python` for `pyproject.toml`/`setup.py`, `frontend` for
 `package.json`, `react` when React is a dependency, and `seo` for SSR/SSG
 frameworks. An `AGENTS.md` can add packs too (see [AGENTS.md](#agentsmd-import)).
-`security` and `autopilot` are always opt-in.
+`AGENTS.md` keywords such as `security` or `credentials` can enable the
+`security` pack through detection. Enable `autopilot` explicitly.
 
 An explicit pack list is a choice to replace stack detection, not to extend it.
 For example, `packs: [python, security]` enables those packs plus the core packs,
@@ -185,17 +210,21 @@ Required rules ignore both.
 ## Exceptions
 
 An exception allows one exact command for one rule in one repository, for at
-most seven days. Use it for a specific, reviewed operation; for a class of
-actions use an [approval](approvals-and-evidence.md#approvals).
+most seven days. Use an [approval](approvals-and-evidence.md#approvals)
+for a class of actions.
+
+This example has expired intentionally. Use the repository's absolute path
+and the approved UTC window. Keep the quotes around both timestamps so the
+YAML loader reads them as strings.
 
 ```yaml
 exceptions:
   - id: ticket-123
-    rule_id: no-force-push
+    rule_id: no-push-to-main
     repository: /absolute/path/to/repository
-    operation: git push --force origin maintenance
-    created_at: 2026-10-03T10:00:00Z
-    expires_at: 2026-10-03T12:00:00Z
+    operation: git push origin main
+    created_at: "2026-10-03T10:00:00Z"
+    expires_at: "2026-10-03T12:00:00Z"
     reason: Approved maintenance window
 ```
 
@@ -309,9 +338,22 @@ before configuring project commands or Python extensions.
 
 ## AGENTS.md import
 
-`agentlint import-agents-md` turns conventions in an [AGENTS.md](https://agents.md/)
-file into configuration (`--dry-run` to preview, `--merge` to add to an existing
-file). With `stack: auto`, AGENTS.md keywords can also enable extra packs.
+With automatic detection, [AGENTS.md](https://agents.md/) already supplies
+pack hints. To bring rule suggestions into your policy, preview first.
+
+```bash
+agentlint import-agents-md --merge --dry-run
+```
+
+Review the proposed list of packs and rule settings locally. A preview can
+contain private configuration. If you want the merged file, run the command
+without `--dry-run`. It keeps existing rule settings, adds missing ones and
+writes a fixed pack list. It reserializes YAML, so comments and formatting
+can change. To retain comments or automatic detection, copy just the desired
+settings by hand. Edit linked policies at their source.
+
+On 3.0.1 use the preview only, especially with an alternate filename.
+That version targets `agentlint.yml` even when the active file has another name.
 
 ## Environment variables
 
