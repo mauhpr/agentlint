@@ -61,17 +61,22 @@ class GenericAdapter(AgentAdapter):
         cmd: str | None = None,
     ) -> None:
         """Generic adapter does not install hooks; print how to call AgentLint."""
+        import shlex
+
         import click
 
-        agentlint = cmd or "agentlint"
+        from agentlint.adapters._utils import hook_command
+
+        agentlint = hook_command(cmd or "agentlint")
+        root = shlex.quote(os.path.abspath(project_dir))
         click.echo("The generic adapter has no hook file. Call AgentLint from your tool:")
         click.echo(f"""
-echo '{{"tool_name": "Bash", "tool_input": {{"command": "git push --force origin main"}}}}' \\
-  | {agentlint} check --adapter generic --event pre_tool_use --project-dir {os.path.abspath(project_dir)}
+echo '{{"tool_name": "Bash", "tool_input": {{"command": "wc -l README.md"}}}}' \\
+  | {agentlint} check --adapter generic --event pre_tool_use --project-dir {root} --format decision
 
 Use Claude-style tool names (Bash, Write, Edit) or shell/file_write/file_edit.
-The output is JSON; a non-zero exit code means the call is blocked.
-Details: https://github.com/mauhpr/agentlint/blob/main/docs/agents/generic.md
+Require a valid version 1 decision of allow and exit 0 before dispatch. Hold all other results.
+Details: https://mauhpr.github.io/agentlint/agents/generic/#portable-pre-tool-decisions
 """)
 
     def uninstall_hooks(

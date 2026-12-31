@@ -8,13 +8,19 @@ Reference: https://www.kimi-cli.com/en/customization/hooks.html
 
 from __future__ import annotations
 
+import json
 import os
+import re
+import tomllib
 from pathlib import Path
 
 from agentlint.adapters._utils import (
+    UnreadableSettingsError,
+    hook_command,
     is_agentlint_flat_entry,
+    read_settings_snapshot,
     resolve_command,
-    settings_for_update,
+    save_settings,
 )
 from agentlint.adapters.base import AgentAdapter
 from agentlint.formats.claude_hooks import ClaudeHookFormatter
@@ -132,51 +138,73 @@ def _config_path(scope: str, project_dir: str | None = None) -> Path:
     return base / ".kimi" / "config.toml"
 
 
-def _read_config(path: Path) -> dict | None:
-    """Read and parse TOML config. Returns {} if missing, None if invalid."""
-    if not path.exists():
-        return {}
-    try:
-        with open(path, "rb") as f:
-            import tomllib
-
-            return tomllib.load(f)
-    except Exception:
-        return None
-
-
-def _write_config(path: Path, data: dict) -> None:
-    """Write TOML config with [[hooks]] arrays. Creates parent dirs if needed."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lines: list[str] = []
-
-    # Write non-hooks sections first (preserve existing)
-    for key, val in data.items():
-        if key == "hooks":
-            continue
-        if isinstance(val, dict):
-            lines.append(f"[{key}]")
-            for k, v in val.items():
-                lines.append(f'{k} = "{v}"')
-            lines.append("")
-        elif isinstance(val, str):
-            lines.append(f'{key} = "{val}"')
-        elif isinstance(val, bool):
-            lines.append(f"{key} = {str(val).lower()}")
-        elif isinstance(val, (int, float)):
-            lines.append(f"{key} = {val}")
-
-    # Write hooks arrays
-    for hook in data.get("hooks", []):
+def _render_hooks(hooks: list[dict]) -> str:
+    """Generate only our scalar hook fields, leaving host TOML untouched."""
+    lines = []
+    for hook in hooks:
         lines.append("[[hooks]]")
-        for key, val in hook.items():
-            if isinstance(val, int):
-                lines.append(f"{key} = {val}")
-            else:
-                lines.append(f'{key} = "{val}"')
+        for key, value in hook.items():
+            lines.append(f"{key} = {json.dumps(value, ensure_ascii=False)}")
         lines.append("")
+    return "\n".join(lines)
 
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+def _without_managed_tables(source: str) -> str:
+    """Only cut independently parseable hook tables. Validate the full result below."""
+    chunks = re.split(r"(?m)(?=^[ \t]*\[)", source)
+    kept = []
+    for chunk in chunks:
+        if chunk.lstrip().startswith("[[hooks]]"):
+            try:
+                hooks = tomllib.loads(chunk).get("hooks", [])
+            except tomllib.TOMLDecodeError:
+                hooks = []
+            if len(hooks) == 1 and is_agentlint_flat_entry(hooks[0]):
+                continue
+        kept.append(chunk)
+    return "".join(kept)
+
+
+def _update_config(path: Path, additions: list[dict] | None, dry_run: bool = False) -> None:
+    original, source = read_settings_snapshot(path)
+    try:
+        config = tomllib.loads(source)
+    except (tomllib.TOMLDecodeError, RecursionError) as exc:
+        if additions is None:
+            return
+        raise UnreadableSettingsError(path) from exc
+    hooks = config.get("hooks", [])
+    if not isinstance(hooks, list) or not all(isinstance(hook, dict) for hook in hooks):
+        raise UnreadableSettingsError(path)
+    kept = [hook for hook in hooks if not is_agentlint_flat_entry(hook)]
+    if dry_run:
+        import click
+
+        click.echo(f"\nDry run — would write to {path}:")
+        click.echo(_render_hooks(additions or []))
+        return
+    if additions is None and kept == hooks:
+        return
+
+    text = _without_managed_tables(source) if hooks != kept else source
+    if additions:
+        if text and not text.endswith("\n"):
+            text += "\n"
+        text += _render_hooks(additions)
+        kept.extend(additions)
+    if kept:
+        config["hooks"] = kept
+    else:
+        config.pop("hooks", None)
+    try:
+        if tomllib.loads(text) != config:
+            raise ValueError("Unexpected TOML change")
+    except (ValueError, RecursionError) as exc:
+        raise UnreadableSettingsError(
+            path, "Cannot safely edit these TOML tables. Preview with --dry-run and edit manually."
+        ) from exc
+    if text != source:
+        save_settings(path, text if text.strip() else None, original)
 
 
 class KimiAdapter(AgentAdapter):
@@ -221,30 +249,8 @@ class KimiAdapter(AgentAdapter):
         cmd: str | None = None,
     ) -> None:
         """Install AgentLint hooks into Kimi config.toml."""
-        cmd = cmd or resolve_command()
-        path = _config_path(scope, project_dir)
-        existing = _read_config(path)
-
-        config = settings_for_update(path, existing)
-        our_hooks = _build_hooks(cmd)
-        hooks = list(config.get("hooks", []))
-
-        # Remove existing agentlint entries
-        hooks = [h for h in hooks if not is_agentlint_flat_entry(h)]
-        hooks.extend(our_hooks)
-        config["hooks"] = hooks
-
-        if dry_run:
-            import click
-
-            click.echo(f"\nDry run — would write to {path}:")
-            for hook in our_hooks:
-                click.echo("  [[hooks]]")
-                for k, v in hook.items():
-                    click.echo(f"    {k} = {v!r}")
-            return
-
-        _write_config(path, config)
+        hooks = _build_hooks(hook_command(cmd or resolve_command()))
+        _update_config(_config_path(scope, project_dir), hooks, dry_run)
 
     def uninstall_hooks(
         self,
@@ -252,21 +258,4 @@ class KimiAdapter(AgentAdapter):
         scope: str = "project",
     ) -> None:
         """Remove AgentLint hooks from Kimi config.toml."""
-        path = _config_path(scope, project_dir)
-        existing = _read_config(path)
-        if existing is None:
-            return  # Corrupted file — don't touch it
-        config = dict(existing)
-        hooks = list(config.get("hooks", []))
-
-        hooks = [h for h in hooks if not is_agentlint_flat_entry(h)]
-
-        if hooks:
-            config["hooks"] = hooks
-        else:
-            config.pop("hooks", None)
-
-        if config:
-            _write_config(path, config)
-        elif path.exists():
-            path.unlink(missing_ok=True)
+        _update_config(_config_path(scope, project_dir), None)

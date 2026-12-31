@@ -25,7 +25,12 @@ import yaml
 from agentlint import __version__, review_store
 from agentlint import trial as review_trial
 from agentlint.adapters import get_adapter
-from agentlint.adapters._utils import resolve_command
+from agentlint.adapters._utils import (
+    UnreadableSettingsError,
+    read_settings_snapshot,
+    resolve_command,
+    save_settings,
+)
 from agentlint.agents_md import (
     find_agents_md,
     generate_config,
@@ -134,15 +139,11 @@ def _codex_hooks_enabled() -> bool:
     """Return whether current Codex native hooks are enabled in config.toml."""
     import tomllib
 
-    config_path = Path.home() / ".codex" / "config.toml"
-    try:
-        text = config_path.read_text()
-    except OSError:
-        return False
+    from agentlint.utils.paths import read_local_text
 
     try:
-        config = tomllib.loads(text)
-    except tomllib.TOMLDecodeError:
+        config = tomllib.loads(read_local_text(Path.home() / ".codex" / "config.toml"))
+    except (OSError, ValueError, RecursionError):
         return False
 
     features = config.get("features")
@@ -151,15 +152,27 @@ def _codex_hooks_enabled() -> bool:
     return features.get("hooks") is True
 
 
-def _enable_codex_hooks() -> Path:
-    """Enable Codex hooks in ~/.codex/config.toml without corrupting TOML tables."""
-    config_path = Path.home() / ".codex" / "config.toml"
-    config_path.parent.mkdir(parents=True, exist_ok=True)
+def _codex_feature_update() -> tuple[Path, str, os.stat_result | None]:
+    """Validate the intended TOML edit before changing project or user settings."""
+    import tomllib
 
+    config_path = Path.home() / ".codex" / "config.toml"
+    original, text = read_settings_snapshot(config_path)
     try:
-        text = config_path.read_text()
-    except OSError:
-        text = ""
+        expected = tomllib.loads(text)
+    except (tomllib.TOMLDecodeError, RecursionError) as exc:
+        raise UnreadableSettingsError(config_path) from exc
+
+    features = expected.setdefault("features", {})
+    if not isinstance(features, dict):
+        raise UnreadableSettingsError(config_path, "Expected a [features] table.")
+    features["hooks"] = True
+    features.pop("codex_hooks", None)
+    expected.pop("codex_hooks", None)
+    # Older installers also left this key under the last UI table.
+    tui = expected.get("tui")
+    if isinstance(tui, dict) and isinstance(tui.get("model_availability_nux"), dict):
+        tui["model_availability_nux"].pop("codex_hooks", None)
 
     lines = text.splitlines()
     output: list[str] = []
@@ -179,10 +192,11 @@ def _enable_codex_hooks() -> Path:
             output.append(line)
             continue
 
-        if _CODEX_HOOKS_KEY_RE.match(line):
-            # Drop the deprecated key from any table. Codex now expects
-            # [features].hooks, and orphan/nested codex_hooks keys can break
-            # schema loading.
+        if current_section in (
+            None,
+            "features",
+            "tui.model_availability_nux",
+        ) and _CODEX_HOOKS_KEY_RE.match(line):
             continue
 
         if current_section == "features" and _HOOKS_KEY_RE.match(line):
@@ -204,7 +218,20 @@ def _enable_codex_hooks() -> Path:
             insert_at = features_end if features_end is not None else len(output)
             output.insert(insert_at, "hooks = true")
 
-    config_path.write_text("\n".join(output) + "\n")
+    updated = "\n".join(output) + "\n"
+    try:
+        if tomllib.loads(updated) != expected:
+            raise ValueError("Unexpected configuration change")
+    except (ValueError, RecursionError) as exc:
+        raise UnreadableSettingsError(
+            config_path, "Cannot safely change this layout. Enable hooks in [features] manually."
+        ) from exc
+    return config_path, updated, original
+
+
+def _enable_codex_hooks() -> Path:
+    config_path, text, original = _codex_feature_update()
+    save_settings(config_path, text, original)
     return config_path
 
 
@@ -2411,6 +2438,9 @@ def setup(platform: str, scope: str, project_dir: str | None, dry_run: bool):
     agentlint_cmd = resolve_command()
     click.echo(f"Resolved agentlint: {agentlint_cmd}")
 
+    activation = None
+    if platform == "codex" and not _codex_hooks_enabled():
+        activation = _codex_feature_update()
     adapter.install_hooks(project_dir, scope=scope, dry_run=dry_run, cmd=agentlint_cmd)
 
     if platform not in _HOOK_PLATFORMS:
@@ -2419,16 +2449,17 @@ def setup(platform: str, scope: str, project_dir: str | None, dry_run: bool):
 
     if dry_run:
         click.echo(f"Would install AgentLint hooks for {platform} ({scope})")
-        if platform == "codex" and not _codex_hooks_enabled():
+        if activation:
             click.echo("Would enable Codex hooks in ~/.codex/config.toml.")
     else:
         click.echo(f"Installed AgentLint hooks for {platform}")
 
     if platform == "codex" and not dry_run:
-        if _codex_hooks_enabled():
+        if activation is None:
             click.echo("Codex hooks are enabled in ~/.codex/config.toml.")
         else:
-            config_path = _enable_codex_hooks()
+            config_path, text, original = activation
+            save_settings(config_path, text, original)
             click.echo(f"Enabled Codex hooks in {config_path}.")
             click.echo("Set [features].hooks = true.")
         click.echo(
