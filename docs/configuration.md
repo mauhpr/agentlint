@@ -350,7 +350,8 @@ contain private configuration. If you want the merged file, run the command
 without `--dry-run`. It keeps existing rule settings, adds missing ones and
 writes a fixed pack list. It reserializes YAML, so comments and formatting
 can change. To retain comments or automatic detection, copy just the desired
-settings by hand. Edit linked policies at their source.
+settings by hand. Edit linked policies at their source. Resolve duplicate or
+overlapping YAML keys before merging so the rewrite can preserve every setting.
 
 On 3.0.1 use the preview only, especially with an alternate filename.
 That version targets `agentlint.yml` even when the active file has another name.

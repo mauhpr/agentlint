@@ -3671,8 +3671,10 @@ def uninstall(platform: str, scope: str, project_dir: str | None):
         raise click.UsageError(
             f"Unknown platform: {platform}. Supported: {', '.join(_SUPPORTED_ADAPTERS)}"
         )
+    if platform not in _HOOK_PLATFORMS:
+        click.echo(f"No files were changed for {platform}. Remove the integration in your host.")
+        return
     adapter = get_adapter(platform)
-
     adapter.uninstall_hooks(project_dir, scope=scope)
     click.echo(f"Removed AgentLint hooks for {platform}")
 

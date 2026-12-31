@@ -177,6 +177,16 @@ def generate_config(mapped: dict) -> str:
     return header + yaml.dump(config, default_flow_style=False, sort_keys=False)
 
 
+class _MergeLoader(yaml.SafeLoader):
+    """Refuse to rewrite mappings that would discard keys during YAML loading."""
+
+    def construct_mapping(self, node, deep=False):
+        mapping = super().construct_mapping(node, deep=deep)
+        if len(mapping) != len(node.value):
+            raise ValueError("Resolve duplicate or overlapping keys before merging.")
+        return mapping
+
+
 def merge_with_existing(
     existing_yaml: str, mapped: dict, *, detected_packs: list[str] | None = None
 ) -> str:
@@ -186,7 +196,7 @@ def merge_with_existing(
     """
     from agentlint.config import validate_structure
 
-    existing = yaml.safe_load(existing_yaml)
+    existing = yaml.load(existing_yaml, Loader=_MergeLoader)
     if existing is None:
         existing = {}
     validate_structure(existing)
@@ -199,7 +209,7 @@ def merge_with_existing(
     merged_packs = sorted(existing_packs | new_packs)
 
     # Merge rules (additive, don't overwrite existing rule configs).
-    existing_rules = existing.get("rules", {}) or {}
+    existing_rules = dict(existing.get("rules", {}))
     new_rules = mapped.get("rules", {})
     for rule_id, rule_cfg in new_rules.items():
         if rule_id not in existing_rules:
@@ -214,4 +224,4 @@ def merge_with_existing(
         "# Updated with conventions from AGENTS.md\n"
         "# Docs: https://github.com/mauhpr/agentlint\n\n"
     )
-    return header + yaml.dump(existing, default_flow_style=False, sort_keys=False)
+    return header + yaml.safe_dump(existing, default_flow_style=False, sort_keys=False)

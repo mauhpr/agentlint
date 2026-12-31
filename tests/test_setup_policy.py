@@ -48,6 +48,8 @@ def test_existing_policy_is_neither_replaced_nor_shadowed(tmp_path, name, args):
 def test_instructions_only_setup_has_no_project_side_effects(tmp_path, platform):
     result = invoke(tmp_path, "setup", platform)
     assert result.exit_code == 0 and "No files were changed" in result.output
+    removed = invoke(tmp_path, "uninstall", platform)
+    assert removed.exit_code == 0 and "No files were changed" in removed.output
     assert not list(tmp_path.iterdir())
 
 
@@ -123,7 +125,17 @@ def test_merge_only_updates_selected_policy_after_preview(tmp_path):
     assert data["severity"] == "strict"
 
 
-@pytest.mark.parametrize("policy", ["packs: [", "rules: null", "packs: invalid", "false"])
+@pytest.mark.parametrize(
+    "policy",
+    [
+        "packs: [",
+        "rules: null",
+        "packs: invalid",
+        "false",
+        "packs: [security]\npacks: [python]",
+        "rules: {custom: {limit: 4, limit: 8}}",
+    ],
+)
 def test_merge_refuses_invalid_policy(tmp_path, policy):
     (tmp_path / "AGENTS.md").write_text("## Testing\nRun pytest\n")
     config = tmp_path / "agentlint.yml"
@@ -144,3 +156,32 @@ def test_import_keeps_detected_packs(tmp_path, existing):
     result = invoke(tmp_path, "import-agents-md", "--merge")
     assert result.exit_code == 0, result.output
     assert set(before.packs) <= set(load_config(str(tmp_path), strict=True).packs)
+
+
+def test_merge_does_not_edit_aliased_rule_settings(tmp_path):
+    (tmp_path / "AGENTS.md").write_text("## Testing\nRun pytest\n")
+    config = tmp_path / "agentlint.yaml"
+    config.write_text("defaults: &shared {custom: {limit: 4}}\nrules: *shared\n")
+    result = invoke(tmp_path, "import-agents-md", "--merge")
+    assert result.exit_code == 0, result.output
+    data = yaml.safe_load(config.read_text())
+    assert "drift-detector" in data["rules"]
+    assert data["defaults"] == {"custom": {"limit": 4}}
+
+
+def test_merge_supports_empty_policy(tmp_path):
+    (tmp_path / "AGENTS.md").write_text("## Testing\nRun pytest\n")
+    config = tmp_path / "agentlint.yaml"
+    config.touch()
+    result = invoke(tmp_path, "import-agents-md", "--merge")
+    assert result.exit_code == 0 and "python" in load_config(str(tmp_path), strict=True).packs
+
+
+def test_init_refuses_unreadable_policy_directory(tmp_path, monkeypatch):
+    def inaccessible(_root):
+        raise PermissionError("cannot inspect")
+
+    monkeypatch.setattr("agentlint.cli.find_config_path", inaccessible)
+    result = invoke(tmp_path, "init")
+    assert result.exit_code == 1 and "cannot inspect" in result.output
+    assert not list(tmp_path.iterdir())
