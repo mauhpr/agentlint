@@ -6,8 +6,6 @@ import re
 
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 
-_BASH_TOOLS = {"Bash"}
-
 # Match paths like /boot/..., /mnt/boot/..., /target/boot/...
 _BOOT_RM_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (
@@ -39,9 +37,10 @@ class RemoteBootPartitionGuard(Rule):
     severity = Severity.ERROR
     events = [HookEvent.PRE_TOOL_USE]
     pack = "autopilot"
+    tool_names = ("Bash",)
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _BASH_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
 
         command: str = context.command or ""

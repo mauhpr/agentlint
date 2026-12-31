@@ -1,8 +1,9 @@
 """AgentLint generic core — engine, models, config, and evaluation."""
 
-from agentlint.core.analysis import Certainty, VerifiedFact
+from agentlint.core.analysis import AnalysisDiagnostic, Certainty, FileAnalysis, VerifiedFact
 from agentlint.core.models import (
     AgentEvent,
+    EvaluationResult,
     HookEvent,
     NormalizedTool,
     Rule,
@@ -13,7 +14,10 @@ from agentlint.core.models import (
 
 __all__ = [
     "AgentEvent",
+    "AnalysisDiagnostic",
     "Certainty",
+    "EvaluationResult",
+    "FileAnalysis",
     "HookEvent",
     "NormalizedTool",
     "Rule",

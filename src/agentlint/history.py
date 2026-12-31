@@ -8,6 +8,7 @@ from collections import Counter
 from datetime import datetime
 
 from agentlint.ci_changes import UNFINISHED_CHECKS
+from agentlint.reports import check_version
 
 _FAILURES = {"failure", "timed_out", "startup_failure", "action_required"}
 _CONCLUSIONS = _FAILURES | {"success", "cancelled", "skipped", "neutral", "stale"}
@@ -122,7 +123,8 @@ def _origins(reviewed: dict, scope: dict, items: list[dict]) -> list[dict]:
 
 def check_summary(data: dict, scope: dict) -> dict:
     """Reference findings by their number in the original local report and a stable digest."""
-    reviewed = data.get("review_scope") if isinstance(data, dict) else None
+    check_version(data, "ci")
+    reviewed = data.get("review_scope")
     if (
         not scope
         or not isinstance(reviewed, dict)

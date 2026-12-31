@@ -15,8 +15,6 @@ from agentlint.packs.file_patterns import JS_TS_EXTENSIONS
 if TYPE_CHECKING:
     from tree_sitter import Node
 
-_FILE_TOOLS = {"Write", "Edit"}
-
 
 # Files where unused imports are expected (re-exports)
 _IGNORE_BASENAMES = {"__init__.py", *("index" + ext for ext in JS_TS_EXTENSIONS)}
@@ -230,9 +228,10 @@ class NoDeadImports(Rule):
     severity = Severity.INFO
     events = [HookEvent.POST_TOOL_USE]
     pack = "quality"
+    tool_names = ("Write", "Edit")
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _FILE_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
 
         file_path = context.file_path or ""

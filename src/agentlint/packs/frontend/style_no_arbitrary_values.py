@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
-from agentlint.packs.frontend._helpers import _WRITE_TOOLS, is_frontend_file
+from agentlint.packs.frontend._helpers import is_frontend_file
 
 # Hex colors in Tailwind: bg-[#...], text-[#...]
 _HEX_COLOR_RE = re.compile(r"\b(?:bg|text|border|ring|fill|stroke)-\[#[0-9a-fA-F]+\]")
@@ -29,10 +29,11 @@ class StyleNoArbitraryValues(Rule):
     severity = Severity.INFO
     events = [HookEvent.PRE_TOOL_USE]
     pack = "frontend"
+    tool_names = ("Write", "Edit")
     compare_snapshots = True
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _WRITE_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
         if not is_frontend_file(context.file_path):
             return []

@@ -118,7 +118,7 @@ class TestCheckErrorPaths:
         assert result.exit_code != 0
 
     def test_malformed_json_stdin(self, tmp_path) -> None:
-        """Malformed JSON should not crash — treated as empty input."""
+        """Malformed JSON must use the host's denial protocol."""
         runner = CliRunner()
         result = runner.invoke(
             main,
@@ -126,6 +126,7 @@ class TestCheckErrorPaths:
             input="not json at all {{{",
         )
         assert result.exit_code == 0
+        assert json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
 
     def test_binary_like_content(self, tmp_path) -> None:
         """Binary-like content in stdin should not crash."""

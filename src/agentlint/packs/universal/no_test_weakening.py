@@ -6,8 +6,6 @@ import re
 
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 
-_WRITE_TOOLS = {"Write", "Edit"}
-
 # File patterns that indicate test files.
 _TEST_FILE_RE = re.compile(
     r"(?:^|/)(?:test_|tests?/|spec_|__tests__/|.*\.test\.|.*\.spec\.)", re.IGNORECASE
@@ -46,9 +44,10 @@ class NoTestWeakening(Rule):
     severity = Severity.WARNING
     events = [HookEvent.PRE_TOOL_USE]
     pack = "universal"
+    tool_names = ("Write", "Edit")
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _WRITE_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
 
         file_path: str | None = context.file_path

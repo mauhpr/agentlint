@@ -304,3 +304,187 @@ class TestCheckPatch:
         patch = "*** Begin Patch\n*** Update File: mod.py\n@@\n-x = 1\n+x = 2\n*** End Patch"
         data = json.loads((await client.call_tool("check_patch", {"patch": patch})).data)
         assert data == {"decision": "allow", "violations": []}
+
+
+class TestPatchCoverage:
+    @pytest.mark.parametrize("policy", ["packs: [missing-pack]\n", "packs: [invalid\n"])
+    async def test_absent_or_malformed_policy_is_never_approval(self, client, tmp_path, policy):
+        (tmp_path / "agentlint.yml").write_text(policy)
+        patch = "*** Begin Patch\n*** Add File: new.py\n+x = 1\n*** End Patch"
+        data = json.loads((await client.call_tool("check_patch", {"patch": patch})).data)
+        assert data["decision"] == "incomplete"
+        assert data["error"] and "missing-pack" not in data["error"]
+        assert not (tmp_path / "new.py").exists()
+
+    @pytest.mark.parametrize("blocked", [False, True])
+    @pytest.mark.parametrize("relative", [False, True])
+    async def test_patch_gaps_and_deny_match_cli(
+        self, client, tmp_path, monkeypatch, blocked, relative
+    ):
+        from click.testing import CliRunner
+
+        from agentlint.cli import main
+
+        (tmp_path / "sub").mkdir()
+        (tmp_path / "agentlint.yml").write_text(
+            "packs: [universal]\nrules:\n  ignore_paths: [sub/omitted.py]\n"
+        )
+        # The CLI can be invoked from a different folder with a same-named subdirectory.
+        (tmp_path / "tools" / "sub").mkdir(parents=True)
+        monkeypatch.chdir(tmp_path / "tools")
+        other = ".env" if blocked else "ok.py"
+        patch = (
+            "*** Begin Patch\n*** Add File: omitted.py\n+x = 1\n"
+            f"*** Add File: {other}\n+# sample\n*** End Patch"
+        )
+        args = {"patch": patch, "cwd": "sub"}
+        data = json.loads((await client.call_tool("check_patch", args)).data)
+        result = CliRunner().invoke(
+            main,
+            [
+                "check-patch",
+                "--json",
+                "--project-dir",
+                str(tmp_path),
+                "--cwd",
+                "sub" if relative else str(tmp_path / "sub"),
+            ],
+            input=patch,
+        )
+        assert result.exit_code == (1 if blocked else 2)
+        report = json.loads(result.stdout)
+        assert data["decision"] == report["decision"]
+        assert data["analysis_diagnostics"] == report["analysis_diagnostics"]
+        assert data["analysis_diagnostics"][0]["file_path"].endswith("sub/omitted.py")
+        assert not list((tmp_path / "sub").iterdir())
+
+    @pytest.mark.parametrize("cwd", ["", "missing", "missing/..", "agentlint.yml"])
+    async def test_patch_requires_an_existing_directory(self, client, tmp_path, cwd):
+        from click.testing import CliRunner
+
+        from agentlint.cli import main
+
+        patch = "*** Begin Patch\n*** Add File: ok.py\n+x = 1\n*** End Patch"
+        args = {"patch": patch, "cwd": cwd}
+        data = json.loads((await client.call_tool("check_patch", args)).data)
+        assert data["decision"] == "incomplete"
+        result = CliRunner().invoke(
+            main,
+            ["check-patch", "--json", "--project-dir", str(tmp_path), "--cwd", cwd],
+            input=patch,
+        )
+        assert result.exit_code == 2 and not result.stdout
+        assert "directory" in result.stderr
+
+    async def test_patch_uses_the_physical_directory_like_the_hook(self, client, tmp_path):
+        from tests.test_decision_contract import proposal
+
+        (tmp_path / "sub" / "child").mkdir(parents=True)
+        (tmp_path / "link").symlink_to(tmp_path / "sub" / "child", target_is_directory=True)
+        (tmp_path / "agentlint.yml").write_text("rules:\n  ignore_paths: [sub/omitted.py]\n")
+        patch = "*** Begin Patch\n*** Add File: omitted.py\n+x = 1\n*** End Patch"
+        args = {"patch": patch, "cwd": "link/.."}
+        data = json.loads((await client.call_tool("check_patch", args)).data)
+        raw = {"tool_name": "apply_patch", "tool_input": {"command": patch}, "cwd": args["cwd"]}
+        response = proposal(tmp_path, raw, adapter="codex", event="PreToolUse", code=2)
+        assert data["decision"] == json.loads(response.stdout)["decision"] == "incomplete"
+        assert data["analysis_diagnostics"][0]["file_path"].endswith("sub/omitted.py")
+
+    @pytest.mark.parametrize("exists", [True, False])
+    async def test_project_root_is_checked_before_collapsing_parents(
+        self, client, tmp_path, monkeypatch, exists
+    ):
+        from click.testing import CliRunner
+
+        from agentlint.cli import main
+        from tests.test_decision_contract import proposal
+
+        (tmp_path / "sub" / "child").mkdir(parents=True)
+        (tmp_path / "sub" / "agentlint.yml").write_text("rules:\n  ignore_paths: [omitted.py]\n")
+        if exists:
+            (tmp_path / "link").symlink_to(tmp_path / "sub" / "child", target_is_directory=True)
+        project = tmp_path / "link" / ".."
+        monkeypatch.setenv("AGENTLINT_PROJECT_DIR", str(project))
+        raw = {
+            "tool_name": "Write",
+            "tool_input": {"file_path": "omitted.py", "content": "x = 1\n"},
+        }
+        patch = "*** Begin Patch\n*** Add File: omitted.py\n+x = 1\n*** End Patch"
+        mcp = json.loads((await client.call_tool("check_patch", {"patch": patch})).data)
+        assert mcp["decision"] == "incomplete"
+        check = proposal(project, raw, code=2)
+        preview = CliRunner().invoke(
+            main, ["check-patch", "--json", "--project-dir", str(project)], input=patch
+        )
+        assert preview.exit_code == 2
+        for result in [check, preview]:
+            if exists:
+                report = json.loads(result.stdout)
+                assert report["decision"] == mcp["decision"]
+                assert report["analysis_diagnostics"] == mcp["analysis_diagnostics"]
+            else:
+                assert not result.stdout and "directory" in result.stderr
+
+
+@pytest.mark.parametrize("method", ["check_content", "check_event"])
+async def test_unchecked_content_is_never_an_empty_success(client, tmp_path, method):
+    (tmp_path / "agentlint.yml").write_text("rules:\n  ignore_paths: [omitted.py]\n")
+    inputs = {"file_path": "omitted.py", "content": "x = 1\n"}
+    args = (
+        inputs
+        if method == "check_content"
+        else {"event": "pre_tool_use", "tool_name": "Write", "tool_input": inputs}
+    )
+    gaps = json.loads((await client.call_tool(method, args)).data)
+    assert len(gaps) == 1
+    assert gaps[0]["certainty"] == "unknown"
+    assert "No applicable policy checks" in gaps[0]["message"]
+    assert gaps[0]["file_path"].endswith("omitted.py")
+
+
+async def test_failed_shell_rule_has_explicit_mcp_uncertainty(client, tmp_path, monkeypatch):
+    from agentlint.packs.security.no_bash_file_write import NoBashFileWrite
+
+    def fail(self, context):
+        raise RuntimeError("sensitive example")
+
+    (tmp_path / "agentlint.yml").write_text("packs: [universal, security]\n")
+    monkeypatch.setattr(NoBashFileWrite, "evaluate", fail)
+    args = {"content": "cp input.txt file.txt", "file_path": "", "tool_name": "Bash"}
+    data = json.loads((await client.call_tool("check_content", args)).data)
+    assert any(
+        "no-bash-file-write" in v["message"] and v["certainty"] == "unknown" for v in data
+    ), data
+    assert "sensitive example" not in json.dumps(data)
+
+
+async def test_missing_cached_requirements_cannot_pass_mcp(client, tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTLINT_AGENTCHUTE_POLICY_DIR", str(tmp_path))
+    (tmp_path / "policy.json").write_text('{"required_packs": [{"id": "private-marker"}]}')
+    inputs = {"file_path": "clean.py", "content": "pass"}
+    for method, args in (
+        ("check_patch", {"patch": "*** Begin Patch\n*** Add File: clean.py\n+pass\n*** End Patch"}),
+        ("check_content", inputs),
+        ("check_event", {"tool_name": "Write", "event": "pre_tool_use", "tool_input": inputs}),
+    ):
+        data = json.loads((await client.call_tool(method, args)).data)
+        assert "private-marker" not in json.dumps(data)
+        if method == "check_patch":
+            assert data["decision"] == "incomplete"
+        else:
+            assert data[0]["certainty"] == "unknown"
+
+
+async def test_patch_preview_uses_the_normal_approval_audit(client, tmp_path, monkeypatch):
+    from agentlint.approvals import create_grant
+
+    audit = tmp_path / "test-audit.jsonl"
+    monkeypatch.setenv("AGENTLINT_APPROVALS_FILE", str(tmp_path / "test-grants.jsonl"))
+    monkeypatch.setenv("AGENTLINT_APPROVAL_AUDIT_FILE", str(audit))
+    create_grant("cicd-edit", repository=str(tmp_path), reason="isolated preview test")
+    target = ".github/workflows/demo.yml"
+    patch = f"*** Begin Patch\n*** Add File: {target}\n+name: demo\n*** End Patch"
+    data = json.loads((await client.call_tool("check_patch", {"patch": patch})).data)
+    assert data["decision"] == "allow"
+    assert not (tmp_path / target).exists()
+    assert json.loads(audit.read_text())["rule_id"] == "cicd-pipeline-guard"

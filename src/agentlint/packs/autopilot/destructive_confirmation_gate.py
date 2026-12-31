@@ -6,8 +6,6 @@ import re
 
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 
-_BASH_TOOLS = {"Bash"}
-
 # Each tuple: (compiled_regex, label, confirmation_key).
 _CATASTROPHIC_OPS: list[tuple[re.Pattern[str], str, str]] = [
     (re.compile(r"\bDROP\s+DATABASE\b", re.IGNORECASE), "DROP DATABASE", "DROP DATABASE"),
@@ -45,9 +43,10 @@ class DestructiveConfirmationGate(Rule):
     severity = Severity.ERROR
     events = [HookEvent.PRE_TOOL_USE]
     pack = "autopilot"
+    tool_names = ("Bash",)
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _BASH_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
 
         command: str = context.command or ""

@@ -29,8 +29,6 @@ from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 logger = logging.getLogger("agentlint.security.no_leaked_secret_pattern")
 
 
-_FILE_TOOLS = {"Edit", "Write"}
-
 # Cap how many patterns we run per evaluation. The full gitleaks set is
 # ~220 regexes; running all of them on every Edit/Write is fine
 # performance-wise (each regex is < 1KB and Python's re is fast) but
@@ -77,9 +75,10 @@ class NoLeakedSecretPattern(Rule):
     severity = Severity.ERROR
     events = [HookEvent.PRE_TOOL_USE]
     pack = "security"
+    tool_names = ("Edit", "Write")
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _FILE_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
 
         content = context.content_or_fragment

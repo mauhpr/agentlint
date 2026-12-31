@@ -6,7 +6,7 @@ import re
 
 from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
-from agentlint.packs.frontend._helpers import _WRITE_TOOLS, is_frontend_file
+from agentlint.packs.frontend._helpers import is_frontend_file
 
 # grid-cols-{4-12} without responsive breakpoint
 _GRID_COLS_RE = re.compile(r"\bgrid-cols-(\d+)\b")
@@ -28,10 +28,11 @@ class MobileResponsivePatterns(Rule):
     severity = Severity.INFO
     events = [HookEvent.PRE_TOOL_USE]
     pack = "frontend"
+    tool_names = ("Write", "Edit")
     compare_snapshots = True
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _WRITE_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
         if not is_frontend_file(context.file_path):
             return []

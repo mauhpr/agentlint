@@ -16,8 +16,6 @@ from collections.abc import Iterator
 from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 
-_WRITE_TOOLS = {"Write", "Edit"}
-
 _DEFAULT_MIGRATION_MARKERS = {"migration", "alembic", "versions"}
 
 _DROP_TABLE_RE = re.compile(r"\bop\.drop_table\s*\(")
@@ -209,9 +207,10 @@ class NoDangerousMigration(Rule):
     severity = Severity.WARNING
     events = [HookEvent.PRE_TOOL_USE]
     pack = "python"
+    tool_names = ("Write", "Edit")
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _WRITE_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
 
         file_path = context.file_path

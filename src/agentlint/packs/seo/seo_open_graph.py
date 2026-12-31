@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
-from agentlint.packs.seo._helpers import _WRITE_TOOLS, is_page_file
+from agentlint.packs.seo._helpers import is_page_file
 
 _METADATA_MARKERS = {"<Head", "<Helmet", "<title", "generateMetadata", "metadata"}
 _DEFAULT_REQUIRED = {"og:title", "og:description", "og:image"}
@@ -18,10 +18,11 @@ class SeoOpenGraph(Rule):
     severity = Severity.INFO
     events = [HookEvent.PRE_TOOL_USE]
     pack = "seo"
+    tool_names = ("Write", "Edit")
     compare_snapshots = True
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _WRITE_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
 
         file_path = context.file_path

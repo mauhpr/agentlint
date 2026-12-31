@@ -12,6 +12,8 @@ from pathlib import Path
 
 import yaml
 
+from agentlint.utils.paths import read_local_text
+
 logger = logging.getLogger("agentlint")
 
 # Canonical AGENTS.md file names (case-insensitive search).
@@ -88,8 +90,8 @@ def parse_agents_md(path: str | Path) -> dict[str, str]:
     """
     path = Path(path)
     try:
-        content = path.read_text(encoding="utf-8")
-    except OSError:
+        content = read_local_text(path)
+    except (OSError, UnicodeError):
         logger.warning("Could not read AGENTS.md at %s", path)
         return {}
 

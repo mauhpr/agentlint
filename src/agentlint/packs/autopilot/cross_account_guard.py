@@ -8,8 +8,6 @@ import shlex
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.utils.shell import executable_operations, executable_words, is_readonly_cloud_command
 
-_BASH_TOOLS = {"Bash"}
-
 _GCLOUD_PROJECT_RE = re.compile(r"--project[=\s]+(\S+)", re.IGNORECASE)
 _AWS_PROFILE_RE = re.compile(r"(?:--profile\s+(\S+)|AWS_PROFILE\s*=\s*(\S+))", re.IGNORECASE)
 
@@ -37,9 +35,10 @@ class CrossAccountGuard(Rule):
     severity = Severity.WARNING
     events = [HookEvent.PRE_TOOL_USE]
     pack = "autopilot"
+    tool_names = ("Bash",)
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _BASH_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
 
         command: str = context.command or ""

@@ -29,6 +29,8 @@
 - [Share required rules](https://mauhpr.github.io/agentlint/guides/shared-policy/)
 
 ## Reference
+- [Upgrade to AgentLint 3](https://mauhpr.github.io/agentlint/migration-v3/)
+- [Performance and regression checks](https://mauhpr.github.io/agentlint/performance/)
 - [Rules](https://mauhpr.github.io/agentlint/rules/)
 - [Configuration](https://mauhpr.github.io/agentlint/configuration/)
 - [Approvals and evidence](https://mauhpr.github.io/agentlint/approvals-and-evidence/)

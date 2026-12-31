@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 _FRONTEND_EXTENSIONS = {".tsx", ".jsx", ".vue", ".svelte", ".html"}
-_WRITE_TOOLS = {"Write", "Edit"}
 
 
 def is_frontend_file(file_path: str | None) -> bool:

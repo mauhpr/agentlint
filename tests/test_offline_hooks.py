@@ -9,6 +9,8 @@ import sys
 
 import pytest
 
+from tests.adapter_cases import SHELL_CASES
+
 # Install before importing the CLI. A caught exception must still fail the test.
 PROBE = """
 import sys
@@ -40,8 +42,8 @@ finally:
 """
 
 
-@pytest.mark.parametrize("adapter", ["codex", "claude"])
-def test_real_hooks_cannot_reenable_delivery(tmp_path, adapter):
+@pytest.mark.parametrize("adapter,before,tool", SHELL_CASES)
+def test_real_hooks_cannot_reenable_delivery(tmp_path, adapter, before, tool):
     env = {
         "HOME": str(tmp_path),
         "PATH": os.environ["PATH"],
@@ -62,7 +64,7 @@ def test_real_hooks_cannot_reenable_delivery(tmp_path, adapter):
         "agentchute:\n  enabled: true\npacks: [universal, quality, security]\n"
     )
 
-    def invoke(*args, **payload):
+    def invoke(*args, expected=0, **payload):
         result = subprocess.run(
             [sys.executable, "-I", "-c", PROBE, *args],
             cwd=repo,
@@ -72,11 +74,12 @@ def test_real_hooks_cannot_reenable_delivery(tmp_path, adapter):
             input=json.dumps(payload),
             timeout=20,
         )
-        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.returncode == expected, result.stdout + result.stderr
+        assert "Traceback" not in result.stderr, result.stderr
         assert env["AGENTCHUTE_LICENSE_KEY"] not in result.stdout + result.stderr
         return result.stdout
 
-    def event(action, name, command):
+    def event(action, name, command, expected=0):
         return invoke(
             action,
             "--event",
@@ -85,20 +88,38 @@ def test_real_hooks_cannot_reenable_delivery(tmp_path, adapter):
             adapter,
             "--project-dir",
             str(repo),
+            expected=expected,
             session_id="test-only",
             cwd=str(repo),
             hook_event_name=name,
-            tool_name="Bash",
+            tool_name=tool,
             tool_input={"command": command},
         )
 
-    event("observe", "PostToolUse", "ls")
-    assert "deny" not in event("check", "PreToolUse", "ls")
-    denied = event("check", "PreToolUse", "cp file.txt another.txt")
-    assert "deny" in denied and "no-bash-file-write" in denied
-    event("check", "PostToolUse", "ls")
-    event("check", "Stop", "ls")
-    invoke("ci", "--staged", "--format", "json")
+    assert "no-bash-file-write" not in event("check", before, "ls")
+    # Assert the integrator's native denial contract independently of the formatter.
+    if adapter in {"generic", "mcp", "openai"}:
+        expected = 1
+    elif adapter in {"cursor", "gemini"}:
+        expected = 2
+    else:
+        expected = 0
+    denied = event("check", before, "cp file.txt another.txt", expected)
+    assert "no-bash-file-write" in denied
+    data = json.loads(denied)
+    if expected == 1:
+        assert data["blocked"] is True
+    elif adapter == "cursor":
+        assert data["permission"] == "deny"
+    elif adapter == "gemini":
+        assert data["decision"] == "deny"
+    else:
+        assert data["hookSpecificOutput"]["permissionDecision"] == "deny"
+    if adapter in {"codex", "claude"}:
+        event("observe", "PostToolUse", "ls")
+        event("check", "PostToolUse", "ls")
+        event("check", "Stop", "ls")
+        invoke("ci", "--staged", "--format", "json")
     assert not (tmp_path / "events").exists()
 
 
@@ -115,3 +136,55 @@ def test_lazy_entry_point_still_lists_and_resolves_all_commands():
     unknown = runner.invoke(main, ["removed-command"])
     assert unknown.exit_code == 2
     assert "No such command" in unknown.output
+
+
+def test_mcp_server_and_preview_make_no_network_requests(tmp_path):
+    # Async transports can create a local socket pair. Prohibit resolution and
+    # network activity before the first server import, including caught attempts.
+    probe = r"""
+import sys
+
+attempts = []
+
+def audit(event, args):
+    # urllib3 tests IPv6 capability at import by binding the loopback address.
+    if event == "socket.bind" and args[1] == ("::1", 0):
+        return
+    if event.startswith("socket.") and event != "socket.__new__":
+        attempts.append(event)
+        raise RuntimeError(event)
+
+sys.addaudithook(audit)
+import asyncio
+import json
+
+from agentlint.mcp_server import mcp
+from fastmcp import Client
+
+async def main():
+    async with Client(mcp) as client:
+        response = await client.call_tool("check_patch", {
+            "patch": "*** Begin Patch\n*** Add File: demo.py\n+x = 1\n*** End Patch",
+        })
+        assert json.loads(response.data)["decision"] == "allow", response
+
+asyncio.run(main())
+assert "agentlint.cli" not in sys.modules
+assert not attempts, attempts
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", probe],
+        cwd=tmp_path,
+        env={
+            "HOME": str(tmp_path),
+            "PATH": os.environ["PATH"],
+            "AGENTCHUTE_ENABLED": "true",
+            "AGENTCHUTE_LICENSE_KEY": "ac_team_test_disabled",
+            "AGENTCHUTE_API_URL": "https://example.invalid/v1",
+        },
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert not (tmp_path / "demo.py").exists()

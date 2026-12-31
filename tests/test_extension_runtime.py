@@ -229,6 +229,10 @@ def test_context_wire_format_keeps_snapshots_out_of_internal_state(tmp_path):
     )
     rule = Example()
     assert extensions._description(rule)["events"] == ["PreToolUse"]
+    rule.tool_names = ("",)
+    with pytest.raises(ValueError, match="nonempty tool names"):
+        extensions._description(rule)
+    rule.tool_names = ()
     data = json.loads(json.dumps(extensions._context_data(context)))
     assert "ci_snapshot_bytes" not in data and "analysis" not in data
     result = extensions._evaluate(rule, data)
@@ -648,3 +652,42 @@ def test_worker_cannot_report_a_fact_on_behalf_of_a_different_rule(tmp_path):
     with pytest.raises(offline.OfflineUnavailable, match="ValueError"):
         rule.evaluate(ctx)
     assert not ctx.analysis.verified
+
+
+@pytest.mark.parametrize("name", ["Bash", "Write"])
+def test_custom_tool_selection_and_facts_survive_the_worker_boundary(tmp_path, name):
+    from agentlint.config import AgentLintConfig
+    from agentlint.engine import Engine
+
+    project(
+        tmp_path,
+        SOURCE.split("    def evaluate")[0]
+        + """
+    tool_names = ("Write",)
+
+    def evaluate(self, context):
+        from agentlint.core import VerifiedFact
+
+        context.analysis.verified.append(
+            VerifiedFact(self.id, context.file_path or "", "after", "validated")
+        )
+        return []
+""",
+    )
+    [rule] = load_custom_rules("rules", str(tmp_path))
+    engine = Engine(AgentLintConfig(packs=["custom"]), [rule])
+    args = {"command": "ls"} if name == "Bash" else {"file_path": "example.py", "content": "pass"}
+    context = RuleContext(HookEvent.PRE_TOOL_USE, name, args, str(tmp_path))
+    first = engine.evaluate(context)
+    second = engine.evaluate(context)
+    assert first.to_dict() == second.to_dict()
+    assert first.rules_evaluated == int(name == "Write")
+    assert len(first.verified_facts) == len(context.analysis.verified) == first.rules_evaluated
+    assert rule.tool_names == ("Write",)
+
+
+@pytest.mark.parametrize("selector", ["'Write'", "(None,)", "('',)"])
+def test_malformed_tool_selection_cannot_silently_skip_a_custom_rule(tmp_path, selector):
+    project(tmp_path, SOURCE + "\n    tool_names = " + selector)
+    with pytest.raises(offline.OfflineUnavailable):
+        load_custom_rules("rules", str(tmp_path), strict=True)

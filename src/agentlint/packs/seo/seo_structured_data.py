@@ -6,7 +6,6 @@ import re
 
 from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
-from agentlint.packs.seo._helpers import _WRITE_TOOLS
 
 _SEO_EXTENSIONS = {".tsx", ".jsx", ".vue", ".svelte", ".html"}
 _DEFAULT_CONTENT_PATTERNS = {"product", "article", "blog", "post", "recipe", "event"}
@@ -22,10 +21,11 @@ class SeoStructuredData(Rule):
     severity = Severity.INFO
     events = [HookEvent.PRE_TOOL_USE]
     pack = "seo"
+    tool_names = ("Write", "Edit")
     compare_snapshots = True
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _WRITE_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
 
         file_path = context.file_path

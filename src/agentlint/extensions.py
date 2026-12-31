@@ -75,6 +75,10 @@ def _evaluate(rule: Rule, data: dict) -> dict:
 
 
 def _description(rule: Rule) -> dict:
+    if not isinstance(rule.tool_names, (tuple, list)) or not all(
+        isinstance(name, str) and name.strip() for name in rule.tool_names
+    ):
+        raise ValueError("Expected a sequence of nonempty tool names")
     return {
         "id": rule.id,
         "pack": rule.pack,
@@ -82,6 +86,7 @@ def _description(rule: Rule) -> dict:
         "severity": rule.severity.value,
         "events": [e.value for e in HookEvent if rule.matches_event(e)],
         "locked": bool(getattr(rule, "locked", False)),
+        "tool_names": rule.tool_names,
         "compare_snapshots": rule.compare_snapshots,
     }
 
@@ -232,6 +237,7 @@ class _Extension(Rule):
         self.severity = Severity(info["severity"])
         self.events = [HookEvent(event) for event in info["events"]]
         self.locked = info["locked"]
+        self.tool_names = tuple(info["tool_names"])
         self.compare_snapshots = info["compare_snapshots"]
 
     def evaluate(self, context):

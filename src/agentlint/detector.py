@@ -7,6 +7,7 @@ import logging
 from pathlib import Path
 
 from agentlint.packs import PACK_MODULES
+from agentlint.utils.paths import read_local_text
 
 logger = logging.getLogger("agentlint")
 
@@ -32,12 +33,15 @@ def detect_stack(project_dir: str) -> list[str]:
 
     if _has_python(root) and "python" in PACK_MODULES:
         packs.append("python")
-    if _has_frontend(root) and "frontend" in PACK_MODULES:
-        packs.append("frontend")
-    if _has_react(root) and "react" in PACK_MODULES:
-        packs.append("react")
-    if _has_seo_framework(root) and "seo" in PACK_MODULES:
-        packs.append("seo")
+    manifest = root / "package.json"
+    if manifest.exists():
+        deps = _dependencies(manifest)
+        if "frontend" in PACK_MODULES:
+            packs.append("frontend")
+        if "react" in deps and "react" in PACK_MODULES:
+            packs.append("react")
+        if _SSR_SSG_FRAMEWORKS & deps and "seo" in PACK_MODULES:
+            packs.append("seo")
 
     # Additive: use AGENTS.md hints to discover additional packs.
     _add_agents_md_hints(root, packs)
@@ -49,20 +53,19 @@ def _has_python(root: Path) -> bool:
     return (root / "pyproject.toml").exists() or (root / "setup.py").exists()
 
 
-def _has_frontend(root: Path) -> bool:
-    return (root / "package.json").exists()
-
-
-def _has_react(root: Path) -> bool:
-    package_json = root / "package.json"
-    if not package_json.exists():
-        return False
+def _dependencies(manifest: Path) -> set[str]:
+    """Use a single consistent manifest for stack hints, even during drift checks."""
     try:
-        data = json.loads(package_json.read_text())
-        deps = {**data.get("dependencies", {}), **data.get("devDependencies", {})}
-        return "react" in deps
-    except (json.JSONDecodeError, OSError):
-        return False
+        data = json.loads(read_local_text(manifest))
+    except (ValueError, OSError, RecursionError):
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    names = set()
+    for key in ("dependencies", "devDependencies"):
+        if isinstance(group := data.get(key), dict):
+            names.update(group)
+    return names
 
 
 def _add_agents_md_hints(root: Path, packs: list[str]) -> None:
@@ -83,18 +86,6 @@ def _add_agents_md_hints(root: Path, packs: list[str]) -> None:
                 packs.append(pack)
     except Exception:
         logger.debug("Failed to parse AGENTS.md for detection hints", exc_info=True)
-
-
-def _has_seo_framework(root: Path) -> bool:
-    package_json = root / "package.json"
-    if not package_json.exists():
-        return False
-    try:
-        data = json.loads(package_json.read_text())
-        deps = {**data.get("dependencies", {}), **data.get("devDependencies", {})}
-        return bool(_SSR_SSG_FRAMEWORKS & set(deps.keys()))
-    except (json.JSONDecodeError, OSError):
-        return False
 
 
 # --- Configuration drift (v2.9.0) -------------------------------------------
@@ -161,9 +152,10 @@ def _stack_signals(root: Path) -> dict[str, list[str]]:
                 signals["python"].append(rel)
             elif entry.name == "package.json":
                 signals["frontend"].append(rel)
-                if _has_react(entry.parent):
+                deps = _dependencies(entry)
+                if "react" in deps:
                     signals["react"].append(rel)
-                if _has_seo_framework(entry.parent):
+                if _SSR_SSG_FRAMEWORKS & deps:
                     seo_roots.append(entry.parent)
             elif entry.suffix in _FRONTEND_SUFFIXES:
                 signals["frontend"].append(rel)

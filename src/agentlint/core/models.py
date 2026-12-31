@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from agentlint.core.analysis import Certainty, FileAnalysis
+from agentlint.core.analysis import AnalysisDiagnostic, Certainty, FileAnalysis, VerifiedFact
 
 if TYPE_CHECKING:
     from agentlint.ci_changes import CIScan
@@ -306,6 +306,50 @@ class Violation:
         return result
 
 
+@dataclass
+class EvaluationResult:
+    """Result of evaluating rules against a context."""
+
+    violations: list[Violation] = field(default_factory=list)
+    rules_evaluated: int = 0
+    rule_ids_evaluated: list[str] = field(default_factory=list)
+    analysis_diagnostics: list[AnalysisDiagnostic] = field(default_factory=list)
+    verified_facts: list[VerifiedFact] = field(default_factory=list)
+    failed_rule_ids: list[str] = field(default_factory=list)
+
+    @property
+    def is_blocking(self) -> bool:
+        return any(v.severity == Severity.ERROR for v in self.violations)
+
+    @property
+    def decision(self) -> Literal["deny", "incomplete", "allow"]:
+        """A denial wins even if another applicable check could not finish."""
+        if self.is_blocking:
+            return "deny"
+        if (
+            self.analysis_diagnostics
+            or self.failed_rule_ids
+            or not self.rules_evaluated
+            or any(v.certainty == Certainty.UNKNOWN for v in self.violations)
+        ):
+            return "incomplete"
+        return "allow"
+
+    def to_dict(self) -> dict:
+        """Return the decision without native hook formatting or process timing."""
+        decision = self.decision
+        return dict(
+            decision=decision,
+            blocked=decision == "deny",
+            rules_evaluated=self.rules_evaluated,
+            rule_ids_evaluated=self.rule_ids_evaluated,
+            failed_rule_ids=self.failed_rule_ids,
+            analysis_diagnostics=[asdict(d) for d in self.analysis_diagnostics],
+            verified_facts=[asdict(f) for f in self.verified_facts],
+            violations=[v.to_dict() for v in self.violations],
+        )
+
+
 @dataclass(frozen=True)
 class FileMove:
     """One inspected move, shared by the separate source and destination checks."""
@@ -437,6 +481,8 @@ class Rule(ABC):
     severity: Severity
     events: list[HookEvent]
     pack: str
+    # An empty tuple leaves selection to the rule, including lifecycle and custom rules.
+    tool_names: tuple[str, ...] = ()
     # Opt in only for stateless rules that read a single file and have no side effects.
     compare_snapshots = False
 

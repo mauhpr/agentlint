@@ -8,7 +8,7 @@ from collections import defaultdict
 from agentlint.config import get_rule_setting
 from agentlint.core.markup import inline_style
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
-from agentlint.packs.frontend._helpers import _WRITE_TOOLS, is_frontend_file
+from agentlint.packs.frontend._helpers import is_frontend_file
 from agentlint.packs.frontend.markup import Markup
 from agentlint.utils.syntax import operator, required_tests
 
@@ -93,10 +93,11 @@ class A11yHeadingHierarchy(Rule):
     severity = Severity.INFO
     events = [HookEvent.PRE_TOOL_USE]
     pack = "frontend"
+    tool_names = ("Write", "Edit")
     compare_snapshots = True
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _WRITE_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
         if not is_frontend_file(context.file_path):
             return []

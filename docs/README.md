@@ -22,7 +22,7 @@ hide:
 
 </div>
 
-<p class="agentlint-caption">Python 3.11+ · Local checks · No account required for offline rules</p>
+<p class="agentlint-caption">Python 3.11+ · Local execution · No model, account or telemetry</p>
 
 </div>
 

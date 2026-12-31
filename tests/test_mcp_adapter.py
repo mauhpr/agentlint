@@ -77,7 +77,8 @@ class TestMCPAdapterServerMode:
         assert "severity" in config
         assert "packs" in config
 
-    def test_check_content_detects_secrets(self, tmp_path) -> None:
+    def test_check_content_detects_secrets(self, tmp_path, monkeypatch) -> None:
+        monkeypatch.setenv("AGENTLINT_PROJECT_DIR", str(tmp_path))
         adapter = MCPAdapter()
         violations = adapter.check_content(
             content='API_KEY = "sk_live_abc123"',

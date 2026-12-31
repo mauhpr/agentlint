@@ -6,7 +6,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
-from agentlint.packs.frontend._helpers import _WRITE_TOOLS, is_frontend_file
+from agentlint.packs.frontend._helpers import is_frontend_file
 from agentlint.packs.frontend.markup import Markup
 
 _FORM_ELEMENTS = {"input", "select", "textarea"}
@@ -96,10 +96,11 @@ class A11yFormLabels(Rule):
     severity = Severity.WARNING
     events = [HookEvent.PRE_TOOL_USE]
     pack = "frontend"
+    tool_names = ("Write", "Edit")
     compare_snapshots = True
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _WRITE_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
         if not is_frontend_file(context.file_path):
             return []

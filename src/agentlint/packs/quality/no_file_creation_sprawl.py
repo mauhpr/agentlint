@@ -71,9 +71,10 @@ class NoFileCreationSprawl(Rule):
     severity = Severity.WARNING
     events = [HookEvent.POST_TOOL_USE]
     pack = "quality"
+    tool_names = ("Write",)
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name != "Write":
+        if context.tool_name not in self.tool_names:
             return []
 
         # Only trigger for new files (no file_content_before means it didn't exist)

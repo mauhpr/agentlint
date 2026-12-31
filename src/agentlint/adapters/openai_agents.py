@@ -25,14 +25,11 @@ import os
 from typing import Any
 
 from agentlint.adapters.base import AgentAdapter
-from agentlint.config import load_config
-from agentlint.engine import Engine
 from agentlint.models import (
     AgentEvent,
     NormalizedTool,
     Severity,
 )
-from agentlint.packs import load_project_rules
 
 # Mapping from OpenAI Agents SDK event names to generic AgentEvent
 _OPENAI_EVENT_MAP: dict[str, AgentEvent] = {
@@ -151,23 +148,22 @@ agent = Agent(name="builder", tools=[run_shell])
 
         Returns a guardrail-compatible result dict.
         """
-        project_dir = os.path.abspath(project_dir or self.resolve_project_dir())
-        config = load_config(project_dir)
-        rules = load_project_rules(config, project_dir)
-        context = self.build_rule_context(
+        from agentlint.proposals import evaluate_embedded
+
+        result = evaluate_embedded(
+            self,
             AgentEvent.PRE_TOOL_USE,
-            {"tool_name": tool_name, "tool_input": tool_input},
-            project_dir,
-            {},
+            tool_name,
+            tool_input,
+            project_dir or self.resolve_project_dir(),
         )
-        engine = Engine(config=config, rules=rules)
-        result = engine.evaluate(context)
 
         errors = [v for v in result.violations if v.severity == Severity.ERROR]
         warnings = [v for v in result.violations if v.severity == Severity.WARNING]
 
         return {
-            "tripwire_triggered": len(errors) > 0,
+            "decision": result.decision,
+            "tripwire_triggered": result.decision != "allow",
             "violations": [v.to_dict() for v in result.violations],
             "blocked_count": len(errors),
             "warning_count": len(warnings),
@@ -193,21 +189,36 @@ agent = Agent(name="builder", tools=[run_shell])
         from agents import ToolGuardrailFunctionOutput
         from agents.decorators import tool_input_guardrail
 
+        from agentlint.adapters.normalize import unique_fields
+
         mapping = arguments or {}
 
         @tool_input_guardrail
         def agentlint_guardrail(data):
-            raw = json.loads(data.context.tool_arguments or "{}")
+            try:
+                raw = json.loads(
+                    data.context.tool_arguments or "{}", object_pairs_hook=unique_fields
+                )
+            except (ValueError, RecursionError):
+                raw = None
+            if not isinstance(raw, dict):
+                return ToolGuardrailFunctionOutput.reject_content(
+                    "Supply one JSON tool input object with unique fields."
+                )
             tool_input = dict(raw)
             for agentlint_key, tool_key in mapping.items():
                 if tool_key in raw:
+                    if agentlint_key in raw and raw[agentlint_key] != raw[tool_key]:
+                        return ToolGuardrailFunctionOutput.reject_content(
+                            "Conflicting mapped tool arguments."
+                        )
                     tool_input[agentlint_key] = raw[tool_key]
             result = self.evaluate_tool_call(tool_name, tool_input, project_dir)
             if result["tripwire_triggered"]:
                 reasons = "\n".join(
                     f"[{v['rule_id']}] {v['message']}"
                     for v in result["violations"]
-                    if v["severity"] == Severity.ERROR.value
+                    if v["severity"] == Severity.ERROR.value or v["certainty"] == "unknown"
                 )
                 return ToolGuardrailFunctionOutput.reject_content(reasons)
             return ToolGuardrailFunctionOutput.allow()

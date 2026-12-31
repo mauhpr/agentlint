@@ -35,9 +35,6 @@ from typing import Any
 
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 
-_FILE_TOOLS = {"Edit", "Write"}
-
-
 # Match `uses: owner/repo@ref` lines in YAML. Owner+repo allow letters,
 # digits, dashes, dots, underscores; ref can be a tag, branch, or SHA.
 # Action references can also be local (``./.github/actions/foo``) or
@@ -151,9 +148,10 @@ class NoCompromisedAction(Rule):
     severity = Severity.ERROR
     events = [HookEvent.PRE_TOOL_USE]
     pack = "security"
+    tool_names = ("Edit", "Write")
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _FILE_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
 
         content = context.content_or_fragment

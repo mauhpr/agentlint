@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## v3.0.0 (2026-12-30) — Versioned local decisions
+
+- From the project root, pipe one JSON proposal to `agentlint check --adapter generic --event pre_tool_use --project-dir . --format decision`. Require a valid versioned `allow` and exit 0. A denial exits 1. Incomplete input or analysis exits 2. Native hooks keep their host protocols.
+- **Migration required for patch consumers.** `check-patch` preserves incomplete targets and exits 2 for a partial analysis unless a denial takes precedence. Resolve a relative `--cwd` from the selected project root. Check the type and version of saved reports before importing them.
+- Keep locked policies and approval protections active across inline exceptions. MCP reports unchecked content explicitly, and the OpenAI Agents adapter rejects incomplete checks. Patch previews may record use of a matching human approval locally.
+- Review removed Python validation branches that raise directly, including newly empty bodies. A mixed patch no longer sends unrelated documentation or TypeScript to the Python guard parser.
+- Compare local hook timings, enforce per-case latency limits on the reference host and replay offline rendering tests in development. Runtime verification needs no browser, model or connected service.
+- Review [the migration guide](https://mauhpr.github.io/agentlint/migration-v3/) before switching. It covers the offline boundary added in 2.20, report compatibility and rollback.
+
 ## v2.21.0 (2026-12-30) — Verification and review by change
 
 - Use `agentlint impact --session-id SESSION` to see which edits the session observed, which paths were already dirty, and which checks still apply. Narrow write attribution with `--agent-id` and `--adapter`.

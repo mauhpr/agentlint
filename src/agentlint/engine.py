@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import logging
 import os
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from fnmatch import fnmatch
 
 from agentlint.ci_changes import classify_findings
 from agentlint.circuit_breaker import apply_circuit_breaker
 from agentlint.config import AgentLintConfig, get_rule_setting
 from agentlint.core.analysis import AnalysisDiagnostic, Certainty
+from agentlint.core.models import EvaluationResult
 from agentlint.exceptions import applies as exception_applies
 from agentlint.exceptions import audit_use
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
@@ -78,26 +79,18 @@ def _operation_allowed(operation: Operation, allowances: list) -> bool:
     return False
 
 
-@dataclass
-class EvaluationResult:
-    """Result of evaluating rules against a context."""
-
-    violations: list[Violation] = field(default_factory=list)
-    rules_evaluated: int = 0
-    rule_ids_evaluated: list[str] = field(default_factory=list)
-    analysis_diagnostics: list[AnalysisDiagnostic] = field(default_factory=list)
-
-    @property
-    def is_blocking(self) -> bool:
-        return any(v.severity == Severity.ERROR for v in self.violations)
-
-
 class Engine:
     """Orchestrates rule loading and evaluation."""
 
     def __init__(self, config: AgentLintConfig, rules: list[Rule]):
         self.config = config
         self.rules = rules
+
+    @property
+    def protected_rule_ids(self) -> set[str]:
+        """Rules that source directives and session preferences cannot silence."""
+        locked = {rule.id for rule in self.rules if getattr(rule, "locked", False)}
+        return locked.union(self.config.required_rules, {"approval-self-grant"})
 
     def evaluate(self, context: RuleContext) -> EvaluationResult:
         """Evaluate all applicable rules against the context."""
@@ -112,8 +105,8 @@ class Engine:
         # An earlier phase may have inspected the same invalid syntax. Share
         # parse caches while collecting fresh evidence for each evaluation.
         analysis = context.analysis
-        if analysis.diagnostics:
-            context = replace(context, analysis=replace(analysis, diagnostics=[]))
+        if analysis.diagnostics or analysis.verified:
+            context = replace(context, analysis=replace(analysis, diagnostics=[], verified=[]))
         required = set(self.config.required_rules)
         active_packs = self.config.resolve_packs_for_file(
             context.file_path or "", context.project_dir
@@ -149,12 +142,13 @@ class Engine:
                         ),
                     )
                 )
-        protected = required | {rule.id for rule in self.rules if getattr(rule, "locked", False)}
-        protected.add("approval-self-grant")
+        protected = self.protected_rule_ids
 
         for rule in self.rules:
             locked = getattr(rule, "locked", False)
             if not self.config.selects_rule(rule, active_packs):
+                continue
+            if rule.tool_names and context.tool_name not in rule.tool_names:
                 continue
             if not rule.matches_event(context.event) and not (
                 context.deferred_edit
@@ -284,14 +278,15 @@ class Engine:
                 else:
                     violations = rule.evaluate(checked)
             except Exception as exc:
-                logger.exception("Rule %s raised an exception", rule.id)
+                logger.error("Rule %s failed (%s)", rule.id, type(exc).__name__)
+                result.failed_rule_ids.append(rule.id)
                 if context.file_path:
                     context.analysis.diagnostics.append(
                         AnalysisDiagnostic(
                             rule.id, context.file_path, "after", "skipped", type(exc).__name__
                         )
                     )
-                if rule.id in required or isinstance(exc, OfflineUnavailable):
+                if rule.id in protected or isinstance(exc, OfflineUnavailable):
                     # A failed check cannot earn a less restrictive decision by retrying.
                     protected.add(rule.id)
                     result.violations.append(
@@ -300,6 +295,8 @@ class Engine:
                             severity=Severity.ERROR,
                             message=str(exc)
                             if isinstance(exc, OfflineUnavailable)
+                            else "Locked policy rule could not complete its check"
+                            if locked
                             else "Required workspace rule could not complete its check",
                             certainty=Certainty.UNKNOWN,
                         )
@@ -376,8 +373,12 @@ class Engine:
                 if not exempted:
                     result.violations.append(v)
 
+        result.verified_facts = list(context.analysis.verified)
         result.analysis_diagnostics = list(context.analysis.diagnostics)
         if context.analysis is not analysis:
+            if result.verified_facts:
+                seen = set(analysis.verified)
+                analysis.verified.extend(fact for fact in result.verified_facts if fact not in seen)
             for issue in result.analysis_diagnostics:
                 if issue not in analysis.diagnostics:
                     analysis.diagnostics.append(issue)
@@ -397,13 +398,15 @@ class Engine:
             {**context.config, "_circuit_breaker_global": cb},
         )
 
-        # Suppress acknowledged rules (ERRORs are never suppressed)
+        # Keep protected findings visible even when the session predates the policy.
         suppressed = set(context.session_state.get("suppressed_rules", []))
         if suppressed:
             result.violations = [
                 v
                 for v in result.violations
-                if v.rule_id not in suppressed or v.severity == Severity.ERROR
+                if v.rule_id not in suppressed
+                or v.severity == Severity.ERROR
+                or v.rule_id in protected
             ]
 
         # Auto-suppress: track consecutive fires per rule (after manual suppress
@@ -415,7 +418,9 @@ class Engine:
             fire_counts = context.session_state.setdefault("rule_fire_counts", {})
             # Count once per rule per invocation, not per violation
             fired_non_error_ids: set[str] = {
-                v.rule_id for v in result.violations if v.severity != Severity.ERROR
+                v.rule_id
+                for v in result.violations
+                if v.severity != Severity.ERROR and v.rule_id not in protected
             }
             for rule_id in fired_non_error_ids:
                 count = fire_counts.get(rule_id, 0) + 1

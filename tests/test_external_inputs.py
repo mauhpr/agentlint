@@ -58,15 +58,18 @@ class TestExternalInputs(GitRepo):
         workspace = tmp_path / "agentlint.yml"
         workspace.write_text("workspace: {required_rules: [no-env-commit]}\n")
         monkeypatch.setenv("AGENTLINT_WORKSPACE_CONFIG", str(workspace))
-        monkeypatch.setattr(
-            "agentlint.agentchute.policy.policy_status",
-            lambda: {"cached": True, "version": "org-7", "error": "internal detail"},
+        cache = tmp_path / "policy"
+        cache.mkdir()
+        monkeypatch.setenv("AGENTLINT_AGENTCHUTE_POLICY_DIR", str(cache))
+        (cache / "policy.json").write_text(json.dumps({"version": 7, "rules": []}))
+        (cache / "policy-meta.json").write_text(
+            json.dumps({"version": 8, "error": "internal detail"})
         )
         data = self.scan(repo, "--staged")
         assert data["policy_sources"] == [
             {"kind": "workspace", "path": str(workspace.resolve())},
             {"kind": "repository", "path": str((repo / "agentlint.yml").resolve())},
-            {"kind": "AgentChute cache", "version": "org-7"},
+            {"kind": "AgentChute cache", "version": 7},
         ]
         assert "internal detail" not in str(data)
 

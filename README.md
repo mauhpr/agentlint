@@ -1,8 +1,8 @@
 # AgentLint
 
-**Catch risky actions while your coding agent works.**
+**Check proposed actions and see what still needs testing.**
 
-AgentLint checks proposed file changes and shell commands locally. It blocks detected secret writes and plain force-pushes to `main` or `master`, warns about risky operations, and gives your agent feedback it can act on.
+AgentLint checks proposed file changes and shell commands locally. It blocks detected secret writes and plain force-pushes to `main` or `master`, warns about risky operations, and gives your agent feedback it can act on. Run `agentlint impact` to see which changes have matching test evidence and what to verify next. Decisions stay local and require no model.
 
 [![PyPI](https://img.shields.io/pypi/v/agentlint)](https://pypi.org/project/agentlint/)
 [![CI](https://github.com/mauhpr/agentlint/actions/workflows/ci.yml/badge.svg)](https://github.com/mauhpr/agentlint/actions/workflows/ci.yml)
@@ -46,6 +46,8 @@ https://github.com/user-attachments/assets/ae9a6b72-8bf7-4b73-abe3-7f0f3b483d3b
 <a id="install"></a>
 
 ## Get started
+
+Already using AgentLint 2? Check the [migration guide](https://mauhpr.github.io/agentlint/migration-v3/) before upgrading.
 
 Requires Python 3.11+ and [pipx](https://pipx.pypa.io/stable/installation/) or [uv](https://docs.astral.sh/uv/getting-started/installation/).
 
@@ -158,9 +160,25 @@ Use `{file.snapshot}` for the exact staged or committed file. Commands using `{f
 
 Before pushing, run `agentlint impact --diff origin/main...HEAD --worktrees`. Use `--session-id SESSION --agent-id AGENT` to identify changes observed for one agent. Check each suite’s revision, remaining risks and the next local command. Import an optional CI forecast or job history to distinguish new executions from reused results. The preview runs offline. [Pre-push evidence and private PR trials](https://mauhpr.github.io/agentlint/impact/)
 
+## Integrate a custom runner
+
+For a custom runner, send one JSON proposal on standard input from the
+project root. This example evaluates a read without running it.
+
+```sh
+printf '%s\n' '{"tool_name":"shell","tool_input":{"command":"wc -l README.md"}}' \
+  | agentlint check --adapter generic --event pre_tool_use --project-dir . --format decision
+```
+
+Proceed only on exit 0 with a valid version 1 `decision` report that says
+`allow`. Stop on a denial, incomplete analysis, missing or malformed output,
+an unfamiliar version or a mismatch between the decision and exit code.
+
+See [the JSON contract](https://mauhpr.github.io/agentlint/agents/generic/#portable-pre-tool-decisions), [upgrading to 3](https://mauhpr.github.io/agentlint/migration-v3/) and [measured hook performance](https://mauhpr.github.io/agentlint/performance/).
+
 <a id="faq"></a>
 
-## Local by default
+## Local execution
 
 AgentLint runs locally with no model, network service or telemetry. Project commands and Python extensions require operating system support for offline execution. Review them before use because they retain local file access. See [offline requirements and migration](https://mauhpr.github.io/agentlint/agentchute/) for supported systems, cached policies and old queues.
 

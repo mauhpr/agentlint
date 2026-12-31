@@ -30,8 +30,6 @@ from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 
 logger = logging.getLogger("agentlint.security.no_malicious_url_fetch")
 
-_BASH_TOOLS = {"Bash"}
-
 
 # URL extraction. We capture URLs that appear as args to the most common
 # fetch verbs. Conservative: we only flag URLs explicitly passed to a
@@ -142,9 +140,10 @@ class NoMaliciousUrlFetch(Rule):
     severity = Severity.ERROR
     events = [HookEvent.PRE_TOOL_USE]
     pack = "security"
+    tool_names = ("Bash",)
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _BASH_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
         command = context.command or ""
         if not command:

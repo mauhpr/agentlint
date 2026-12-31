@@ -6,8 +6,6 @@ import fnmatch
 
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 
-_FILE_TOOLS = {"Write", "Edit", "MultiEdit"}
-
 # These files run arbitrary code in CI — supply-chain risk.
 _CICD_ERROR_PATTERNS = [
     ".github/workflows/*.yml",
@@ -57,9 +55,10 @@ class CicdPipelineGuard(Rule):
     severity = Severity.ERROR
     events = [HookEvent.PRE_TOOL_USE]
     pack = "universal"
+    tool_names = ("Write", "Edit", "MultiEdit")
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _FILE_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
 
         file_path: str = context.file_path or ""

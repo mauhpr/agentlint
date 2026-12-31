@@ -38,9 +38,6 @@ from typing import Any
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.file_patterns import JS_TS_EXTENSIONS
 
-_FILE_TOOLS = {"Edit", "Write"}
-
-
 # JS/TS — handles `import x from 'pkg'`, `import 'pkg'`, `require('pkg')`,
 # `import('pkg')` (dynamic), `from 'pkg'`. Captures the package spec
 # inside the quotes; the helper below trims subpaths/scopes.
@@ -204,9 +201,10 @@ class NoVulnerableImport(Rule):
     severity = Severity.WARNING
     events = [HookEvent.PRE_TOOL_USE]
     pack = "universal"
+    tool_names = ("Edit", "Write")
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _FILE_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
 
         # Edit tools deliver new content under different keys depending

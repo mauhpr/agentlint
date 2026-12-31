@@ -12,10 +12,9 @@ from agentlint.core.models import EditCounts, FileMove
 from agentlint.models import HookEvent, RuleContext
 from agentlint.session import edit_key, remember_edit
 from agentlint.utils.git import snapshot_counts
-from agentlint.utils.paths import is_safe_path, read_snapshot
+from agentlint.utils.paths import MAX_FILE_BYTES, is_safe_path, read_snapshot
 
 MAX_PATCH_BYTES = 2_000_000
-MAX_FILE_BYTES = 5_000_000
 MAX_FILES = 200
 
 

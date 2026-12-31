@@ -85,7 +85,9 @@ nav:
       - Diagnostics: diagnostics.md
       - Continuous integration: ci.md
       - MCP server: mcp.md
+      - Upgrade to AgentLint 3: migration-v3.md
       - Local execution and migration: agentchute.md
+      - Performance and regression checks: performance.md
       - CLI reference: cli.md
   - Extending AgentLint:
       - Custom rules: custom-rules.md

@@ -11,8 +11,6 @@ from agentlint.core.models import SizeMeasurement
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.file_patterns import exempt_test_file
 
-_WRITE_TOOLS = {"Write", "Edit"}
-
 _DEFAULT_LIMIT = 500
 
 
@@ -24,9 +22,10 @@ class MaxFileSize(Rule):
     severity = Severity.WARNING
     events = [HookEvent.PRE_TOOL_USE, HookEvent.POST_TOOL_USE]
     pack = "universal"
+    tool_names = ("Write", "Edit")
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _WRITE_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
 
         content = context.file_content

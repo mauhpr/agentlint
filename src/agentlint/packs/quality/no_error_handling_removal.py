@@ -14,28 +14,38 @@ from agentlint.packs.quality.guard_sites import (
     GuardIndex,
     PythonGuard,
     exposed_calls,
+    first_action,
     local_sites,
     match_sites,
 )
 from agentlint.utils.git import ignored_output
-
-_FILE_TOOLS = {"Write", "Edit"}
 
 _TEST_PATTERNS = re.compile(
     r"(?:^|/)(?:tests?|specs?)(?:_|/)|_test\.|\.test\.|\.spec\.", re.IGNORECASE
 )
 
 
-def _python_guards(tree: ast.Module) -> list[PythonGuard]:
-    """Track None checks, individual handlers and finally blocks by lexical owner."""
+def _python_guards(tree: ast.Module, *, include_empty: bool = False) -> list[PythonGuard]:
+    """Track None checks, conditional raises, handlers and cleanup by lexical owner."""
     guards = []
     for scope, node in scoped_statements(tree):
-        if isinstance(node, ast.If) and isinstance(node.test, ast.Compare):
+        if isinstance(node, ast.If):
             test = node.test
-            if any(
-                isinstance(value, ast.Constant) and value.value is None
-                for value in [test.left, *test.comparators]
-            ) and any(isinstance(op, ast.Is | ast.IsNot) for op in test.ops):
+            checks_none = (
+                isinstance(test, ast.Compare)
+                and any(
+                    isinstance(value, ast.Constant) and value.value is None
+                    for value in [test.left, *test.comparators]
+                )
+                and any(isinstance(op, ast.Is | ast.IsNot) for op in test.ops)
+            )
+            # A nested function or child branch owns its own raises. An empty
+            # replacement can match a previous guard but cannot establish one.
+            if (
+                checks_none
+                or any(isinstance(stmt, ast.Raise) for stmt in node.body)
+                or (include_empty and first_action(node.body) is None)
+            ):
                 guards.append(
                     PythonGuard(scope, "guard", ast.dump(test), node, node.lineno, node.body)
                 )
@@ -262,9 +272,10 @@ class NoErrorHandlingRemoval(Rule):
     severity = Severity.WARNING
     events = [HookEvent.PRE_TOOL_USE]
     pack = "quality"
+    tool_names = ("Write", "Edit")
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _FILE_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
 
         file_path = context.file_path or ""
@@ -324,7 +335,7 @@ class NoErrorHandlingRemoval(Rule):
                     )
                 ]
             relocated: dict[ast.Call, ast.stmt] = {}
-            current = _python_guards(new)
+            current = _python_guards(new, include_empty=True)
             missing, emptied = _compare_guards(guards, current, new_content)
             unverified = [
                 guard

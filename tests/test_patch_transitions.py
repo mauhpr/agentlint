@@ -123,3 +123,17 @@ def test_delete_distinguishes_ignored_test_output_from_source(tmp_path, kind):
         assert "Deleting" in pre and "2" in pre
     path.unlink()
     assert "Deleting file removes 130 lines" in json.dumps(check(tmp_path, patch, "PostToolUse"))
+
+
+@pytest.mark.parametrize("related", ["guide.md", "guide.ts", "guide.py"])
+def test_guard_search_only_parses_related_python_sources(tmp_path, related):
+    (tmp_path / "agentlint.yml").write_text("packs: [universal, quality]\n")
+    (tmp_path / "service.py").write_text(HANDLER + "keep()\n")
+    patch = envelope(
+        "*** Update File: service.py\n@@\n"
+        "-try:\n-    work()\n-except ValueError:\n-    recover()\n+work()\n keep()\n"
+        f"*** Add File: {related}\n+// Use def example() if available."
+    )
+    response = json.dumps(check(tmp_path, patch))
+    assert "no-error-handling-removal" in response
+    assert ("SyntaxError" in response) == related.endswith(".py")

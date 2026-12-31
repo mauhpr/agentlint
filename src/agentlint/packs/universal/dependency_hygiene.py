@@ -7,8 +7,6 @@ import re
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.utils.shell import split_operations
 
-_BASH_TOOLS = {"Bash"}
-
 # pip install <something> — but not `pip install -e .` (local dev) or `pip install -r` (lockfile).
 _PIP_INSTALL_RE = re.compile(r"\bpip3?\s+install\b", re.IGNORECASE)
 _PIP_LOCAL_DEV_RE = re.compile(r"\bpip3?\s+install\s+-e\s+\.", re.IGNORECASE)
@@ -29,9 +27,10 @@ class DependencyHygiene(Rule):
     severity = Severity.WARNING
     events = [HookEvent.PRE_TOOL_USE]
     pack = "universal"
+    tool_names = ("Bash",)
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _BASH_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
 
         command: str = context.command or ""

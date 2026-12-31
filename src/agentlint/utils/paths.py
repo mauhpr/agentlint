@@ -12,6 +12,10 @@ from __future__ import annotations
 import os
 import posixpath
 import stat
+from pathlib import Path
+
+# Bound file materialization when expanding edits in memory.
+MAX_FILE_BYTES = 5_000_000
 
 # Default ephemeral/scratch path prefixes recognised as "safe" across rules.
 # - ``/tmp/`` and ``/private/tmp/`` are POSIX scratch.
@@ -72,3 +76,13 @@ def read_snapshot(path: str | os.PathLike, *, errors: str = "strict") -> str:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise OSError("Expected a regular source file.")
         return stream.read()
+
+
+def read_local_text(path: Path) -> str:
+    """Read a regular configuration or metadata file, allowing intentional links."""
+    if path.is_symlink():
+        try:
+            path = path.resolve(strict=True)
+        except RuntimeError as exc:  # Python < 3.13 reports a link loop as RuntimeError.
+            raise OSError("Cannot resolve linked file.") from exc
+    return read_snapshot(path)

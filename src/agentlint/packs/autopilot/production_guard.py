@@ -8,8 +8,6 @@ from agentlint.config import get_rule_setting
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.utils.shell import is_readonly_cloud_command, is_readonly_psql_command
 
-_BASH_TOOLS = {"Bash"}
-
 # Staging/test context words — if a matched target also contains one of these,
 # downgrade from ERROR to WARNING (unless strict_mode).
 _STAGING_CONTEXT_RE = re.compile(
@@ -103,9 +101,10 @@ class ProductionGuard(Rule):
     severity = Severity.ERROR
     events = [HookEvent.PRE_TOOL_USE]
     pack = "autopilot"
+    tool_names = ("Bash",)
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _BASH_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
 
         command: str = context.command or ""

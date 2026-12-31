@@ -132,9 +132,10 @@ Inside a file:
 # agentlint:ignore-next-line
 ```
 
-All three forms suppress warnings and errors (except [required
-rules](#workspace-policy)). A `reason="..."` appears in the session summary
-(`agentlint report --summary`).
+These directives can suppress optional warnings and errors. Neither inline
+directives nor session preferences can silence [required workspace
+rules](#workspace-policy) or [locked cached policy rules](agentchute.md).
+A `reason="..."` appears in the session summary (`agentlint report --summary`).
 
 `no-destructive-commands` and `no-bash-file-write` treat `/tmp/`,
 `/var/folders/` and `/private/tmp/` as scratch space. Add prefixes with

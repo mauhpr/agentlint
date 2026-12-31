@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
-from agentlint.packs.frontend._helpers import _WRITE_TOOLS, is_frontend_file
+from agentlint.packs.frontend._helpers import is_frontend_file
 
 _OUTLINE_NONE_RE = re.compile(r"\boutline-none\b")
 _FOCUS_RING_RE = re.compile(r"\bfocus(?:-visible)?:ring-")
@@ -19,10 +19,11 @@ class StyleFocusVisible(Rule):
     severity = Severity.WARNING
     events = [HookEvent.PRE_TOOL_USE]
     pack = "frontend"
+    tool_names = ("Write", "Edit")
     compare_snapshots = True
 
     def evaluate(self, context: RuleContext) -> list[Violation]:
-        if context.tool_name not in _WRITE_TOOLS:
+        if context.tool_name not in self.tool_names:
             return []
         if not is_frontend_file(context.file_path):
             return []

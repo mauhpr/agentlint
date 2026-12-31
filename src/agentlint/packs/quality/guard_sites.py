@@ -55,6 +55,17 @@ class EmptyClause:
     clause: int
 
 
+def first_action(body: list[ast.stmt]) -> int | None:
+    """Ignore placeholders and standalone literal expressions in a protected clause."""
+    for stmt in body:
+        if isinstance(stmt, ast.Pass) or (
+            isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant)
+        ):
+            continue
+        return stmt.lineno
+    return None
+
+
 @dataclass(frozen=True)
 class PythonGuard:
     scope: tuple[str, ...]
@@ -66,13 +77,7 @@ class PythonGuard:
 
     @property
     def action(self) -> int | None:
-        for stmt in self.body:
-            if isinstance(stmt, ast.Pass) or (
-                isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant)
-            ):
-                continue
-            return stmt.lineno
-        return None
+        return first_action(self.body)
 
     def clause_line(self, lines: list[str]) -> int:
         # Python records the try and its statements but no node for "finally:".
@@ -333,6 +338,9 @@ class GuardIndex:
                         self.departures[path, line] = (signature, i)
 
     def add(self, path: str, analysis: FileAnalysis, before: str | None, after: str) -> None:
+        # Codex groups all languages from a patch in the same set of related files.
+        if not path.endswith(".py"):
+            return
         new = analysis.parsed_tree(after)
         # New helper modules have no previous guard to compare and may be
         # untouched by the other rules. Inspect potential validation sites.

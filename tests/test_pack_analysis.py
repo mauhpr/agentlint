@@ -91,7 +91,9 @@ def test_rule_failure_names_file_and_does_not_prevent_other_checks(tmp_path, mon
 
 
 def test_missing_policy_pack_preserves_reporting_shape_and_denial(tmp_path, monkeypatch):
-    monkeypatch.setattr("agentlint.agentchute.policy.missing_required_packs", lambda: ["org-rules"])
+    monkeypatch.setattr(
+        "agentlint.agentchute.policy.missing_required_packs", lambda policy: ["org-rules"]
+    )
     args = ["ci", "--project-dir", str(tmp_path)]
     text = CliRunner().invoke(main, args)
     assert text.exit_code == 1 and "org-rules" in text.output
