@@ -430,7 +430,11 @@ def test_non_repo_and_arbitrary_git_paths(repo, tmp_path, monkeypatch):
     path = repo / "strange\nname 🪐.py"
     path.write_text("example=1")
     assert str(path) in checkout(str(repo))
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(OSError()))
+
+    def unavailable(*args, **kwargs):
+        raise OSError
+
+    monkeypatch.setattr("agentlint.session_scope.local_git", unavailable)
     assert checkout(os.fspath(repo)) is None
 
 

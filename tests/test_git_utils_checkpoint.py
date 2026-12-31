@@ -29,26 +29,27 @@ class TestIsGitRepo:
 
 
 class TestGitHasChanges:
-    @patch("agentlint.utils.git.subprocess.run")
+    @patch("agentlint.utils.git.local_git")
     def test_returns_true_with_changes(self, mock_run):
-        mock_run.return_value = MagicMock(returncode=0, stdout=" M file.py\n")
+        mock_run.return_value = MagicMock(returncode=0, stdout=b" M file.py\n")
         assert git_has_changes("/tmp/project") is True
+        mock_run.assert_called_once_with("/tmp/project", "status", "--porcelain", timeout=5)
 
-    @patch("agentlint.utils.git.subprocess.run")
+    @patch("agentlint.utils.git.local_git")
     def test_returns_false_with_clean_tree(self, mock_run):
-        mock_run.return_value = MagicMock(returncode=0, stdout="")
+        mock_run.return_value = MagicMock(returncode=0, stdout=b"")
         assert git_has_changes("/tmp/project") is False
 
-    @patch("agentlint.utils.git.subprocess.run")
+    @patch("agentlint.utils.git.local_git")
     def test_returns_false_on_error(self, mock_run):
-        mock_run.return_value = MagicMock(returncode=128, stdout="")
+        mock_run.return_value = MagicMock(returncode=128, stdout=b"")
         assert git_has_changes("/tmp/project") is False
 
-    @patch("agentlint.utils.git.subprocess.run", side_effect=FileNotFoundError)
+    @patch("agentlint.utils.git.local_git", side_effect=FileNotFoundError)
     def test_returns_false_when_git_not_installed(self, mock_run):
         assert git_has_changes("/tmp/project") is False
 
-    @patch("agentlint.utils.git.subprocess.run", side_effect=subprocess.TimeoutExpired("git", 5))
+    @patch("agentlint.utils.git.local_git", side_effect=subprocess.TimeoutExpired("git", 5))
     def test_returns_false_on_timeout(self, mock_run):
         assert git_has_changes("/tmp/project") is False
 
