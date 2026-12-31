@@ -1,9 +1,14 @@
 """One-hop evidence for a list passed to a file-private JSX component."""
 
-from tree_sitter import Node
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
 
 from agentlint.core.script import FUNCTIONS, REORDER, ScriptFacts
 from agentlint.utils.syntax import expression
+
+if TYPE_CHECKING:
+    from tree_sitter import Node
 
 _MAX_LOCAL_CALLS = 16
 

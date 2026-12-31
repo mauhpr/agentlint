@@ -298,10 +298,11 @@ evidence:
 See [Approvals and evidence](approvals-and-evidence.md). For path-specific
 checks and manual reviews, declare [evidence requirements](impact.md#declare-the-checks).
 
-## Optional cloud and recording
+## Local recording and legacy settings
 
-`agentchute:` and `recording:` control the optional [AgentChute](agentchute.md)
-connection and local session recordings. Both are off unless you enable them.
+`recording:` controls optional local session recordings. Legacy `agentchute:`
+settings cannot enable delivery. Review the [offline requirements](agentchute.md)
+before configuring project commands or Python extensions.
 
 ## AGENTS.md import
 
@@ -323,7 +324,7 @@ file). With `stack: auto`, AGENTS.md keywords can also enable extra packs.
 | `AGENTLINT_APPROVALS_FILE`, `AGENTLINT_APPROVAL_AUDIT_FILE` | Approvals and their audit log |
 | `AGENTLINT_EXCEPTION_AUDIT_FILE` | Exception audit log |
 | `AGENTLINT_RECORDING`, `AGENTLINT_RECORDINGS_DIR` | Local session recordings |
-| `AGENTCHUTE_*`, `AGENTLINT_AGENTCHUTE_*`, `AGENTLINT_FEEDS_DIR` | [AgentChute](agentchute.md) settings and caches |
+| `AGENTCHUTE_*`, `AGENTLINT_AGENTCHUTE_*`, `AGENTLINT_FEEDS_DIR` | [Legacy settings and local caches](agentchute.md) |
 
 ## Complete example
 

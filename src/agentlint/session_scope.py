@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from agentlint.session import workspace_dir
+from agentlint.utils.git import local_git
 
 MAX_PATHS = 4096
 
@@ -37,21 +38,13 @@ def checkout(root: str, *, limit: int | None = None) -> dict[str, str] | None:
     if not (Path(root) / ".git").exists():
         return None
     try:
-        raw = subprocess.run(
-            [
-                "git",
-                "--no-optional-locks",
-                "-c",
-                "core.fsmonitor=false",
-                "status",
-                "--porcelain=v2",
-                "-z",
-                "--no-renames",
-                "--untracked-files=all",
-            ],
-            cwd=root,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
+        raw = local_git(
+            root,
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
             check=True,
             timeout=2,
         ).stdout

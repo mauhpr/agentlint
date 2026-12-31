@@ -5,10 +5,8 @@ Run `agentlint <command> --help` for the same text in your terminal.
 
 ## Commands
 
-- [`agentlint agentchute`](#agentlint-agentchute) — Manage AgentChute queue, policy, and cloud status.
-- [`agentlint agentchute flush`](#agentlint-agentchute-flush) — Flush queued AgentChute events now.
+- [`agentlint agentchute`](#agentlint-agentchute) — Inspect retained queue and cached policy data.
 - [`agentlint agentchute policy`](#agentlint-agentchute-policy) — Show cached AgentChute org policy.
-- [`agentlint agentchute refresh`](#agentlint-agentchute-refresh) — Refresh cached AgentChute org policy.
 - [`agentlint agentchute status`](#agentlint-agentchute-status) — Show local AgentChute queue and policy status.
 - [`agentlint approve`](#agentlint-approve) — Typed, expiring approvals issued by a human (docs/approvals-and-evidence.md).
 - [`agentlint approve grant`](#agentlint-approve-grant) — Approve one ACTION_CLASS for this repository until the TTL expires.
@@ -18,28 +16,24 @@ Run `agentlint <command> --help` for the same text in your terminal.
 - [`agentlint check-patch`](#agentlint-check-patch) — Preview an apply_patch payload against the same validator and rules as the hook.
 - [`agentlint ci`](#agentlint-ci) — Scan changed files and report violations for CI pipelines.
 - [`agentlint ci-setup`](#agentlint-ci-setup) — Generate CI configuration for AgentLint.
-- [`agentlint doctor`](#agentlint-doctor) — Diagnose common AgentLint misconfigurations.
-- [`agentlint env`](#agentlint-env) — Manage AgentChute shell environment.
+- [`agentlint doctor`](#agentlint-doctor) — Diagnose local configuration and optionally repair it with --fix.
+- [`agentlint env`](#agentlint-env) — Inspect or remove legacy AgentChute settings.
 - [`agentlint env doctor`](#agentlint-env-doctor) — Check whether AgentChute env vars are available in this shell/profile.
-- [`agentlint env install`](#agentlint-env-install) — Persist AgentChute env vars into the shell profile.
 - [`agentlint env remove`](#agentlint-env-remove) — Remove the managed AgentChute env block from the shell profile.
-- [`agentlint env show`](#agentlint-env-show) — Show AgentChute env status without revealing secrets.
+- [`agentlint env show`](#agentlint-env-show) — Report only the presence of legacy credentials.
 - [`agentlint evidence`](#agentlint-evidence) — Show verification evidence (test runs, reviews, verified deploys) for this repo.
 - [`agentlint feedback`](#agentlint-feedback) — Label a local intervention by ID.
 - [`agentlint impact`](#agentlint-impact) — Preview changed components, remaining proof and expected CI without starting jobs.
 - [`agentlint import-agents-md`](#agentlint-import-agents-md) — Import conventions from AGENTS.md into AgentLint config.
 - [`agentlint init`](#agentlint-init) — Initialize AgentLint config in the project.
 - [`agentlint list-rules`](#agentlint-list-rules) — List all available rules.
-- [`agentlint login`](#agentlint-login) — Pair this machine with AgentChute through the dashboard.
 - [`agentlint observe`](#agentlint-observe) — Passively record native lifecycle state.
-- [`agentlint onboard`](#agentlint-onboard) — Guided setup: update, configure AgentChute, install hooks, and smoke test.
-- [`agentlint policy`](#agentlint-policy) — Inspect and refresh cached AgentChute workspace policy.
+- [`agentlint onboard`](#agentlint-onboard) — Create a local configuration, install hooks and run a smoke test.
+- [`agentlint policy`](#agentlint-policy) — Inspect the cached workspace policy.
 - [`agentlint policy explain`](#agentlint-policy-explain) — Explain effective cached policy behavior.
-- [`agentlint policy refresh`](#agentlint-policy-refresh) — Refresh cached AgentChute workspace policy.
 - [`agentlint policy status`](#agentlint-policy-status) — Show local policy cache status.
-- [`agentlint queue`](#agentlint-queue) — Inspect and flush the local AgentChute queue.
+- [`agentlint queue`](#agentlint-queue) — Inspect or retire legacy AgentChute queue data locally.
 - [`agentlint queue discard-pending`](#agentlint-queue-discard-pending) — Mark pending AgentChute events delivered without uploading them.
-- [`agentlint queue flush`](#agentlint-queue-flush) — Flush queued AgentChute events now.
 - [`agentlint queue inspect`](#agentlint-queue-inspect) — Show privacy-safe queued event summaries.
 - [`agentlint queue status`](#agentlint-queue-status) — Show local AgentChute queue status.
 - [`agentlint recordings`](#agentlint-recordings) — Manage session recordings.
@@ -50,17 +44,16 @@ Run `agentlint <command> --help` for the same text in your terminal.
 - [`agentlint report`](#agentlint-report) — Generate session summary report (for Stop event).
 - [`agentlint setup`](#agentlint-setup) — Install AgentLint hooks into agent settings.
 - [`agentlint setup-agent`](#agentlint-setup-agent) — Detect and add AgentLint hooks for coding agents.
-- [`agentlint status`](#agentlint-status) — Show AgentLint coverage, effective policy and cloud health.
+- [`agentlint status`](#agentlint-status) — Show hook coverage, effective policy and local verification status.
 - [`agentlint suppress`](#agentlint-suppress) — Suppress a warning rule for the rest of the session.
-- [`agentlint sync`](#agentlint-sync) — Sync queued AgentChute events now.
-- [`agentlint test`](#agentlint-test) — Run a safe local and AgentChute end-to-end smoke test.
-- [`agentlint test-policy`](#agentlint-test-policy) — Safely simulate a named org-policy template without running a risky command.
+- [`agentlint test`](#agentlint-test) — Evaluate a synthetic risky write without executing the tool.
+- [`agentlint test-policy`](#agentlint-test-policy) — Simulate a cached policy against a named fixture without running the command.
 - [`agentlint trial`](#agentlint-trial) — Keep a private PR scorecard in the local cache.
 - [`agentlint trial label`](#agentlint-trial-label) — Classify one finding.
 - [`agentlint trial record`](#agentlint-trial-record) — Record a reviewed PR revision once, including zero counts.
 - [`agentlint trial report`](#agentlint-trial-report) — Review individual outcomes and compare the first five PRs with the next five.
 - [`agentlint uninstall`](#agentlint-uninstall) — Remove AgentLint hooks from agent settings.
-- [`agentlint update`](#agentlint-update) — Update AgentLint using the detected installer.
+- [`agentlint update`](#agentlint-update) — Print the installer command for a manual update.
 - [`agentlint verify`](#agentlint-verify) — Run one explicitly supplied suite without a shell and record its outcome.
 
 ## agentlint agentchute
@@ -68,32 +61,14 @@ Run `agentlint <command> --help` for the same text in your terminal.
 ```text
 Usage: agentlint agentchute [OPTIONS] COMMAND [ARGS]...
 
-  Manage AgentChute queue, policy, and cloud status.
+  Inspect retained queue and cached policy data.
 
 Options:
   --help  Show this message and exit.
 
 Commands:
-  flush    Flush queued AgentChute events now.
-  policy   Show cached AgentChute org policy.
-  refresh  Refresh cached AgentChute org policy.
-  status   Show local AgentChute queue and policy status.
-```
-
-## agentlint agentchute flush
-
-```text
-Usage: agentlint agentchute flush [OPTIONS]
-
-  Flush queued AgentChute events now.
-
-Options:
-  --background          Bounded background flush mode
-  --max-events INTEGER  Maximum queued events to send
-  --batch-size INTEGER  Maximum events per API batch
-  --time-budget FLOAT   Maximum seconds to spend flushing
-  --dry-run             Count events without POSTing
-  --help                Show this message and exit.
+  policy  Show cached AgentChute org policy.
+  status  Show local AgentChute queue and policy status.
 ```
 
 ## agentlint agentchute policy
@@ -106,17 +81,6 @@ Usage: agentlint agentchute policy [OPTIONS]
 Options:
   --format [text|json]
   --help                Show this message and exit.
-```
-
-## agentlint agentchute refresh
-
-```text
-Usage: agentlint agentchute refresh [OPTIONS]
-
-  Refresh cached AgentChute org policy.
-
-Options:
-  --help  Show this message and exit.
 ```
 
 ## agentlint agentchute status
@@ -273,14 +237,11 @@ Options:
 ```text
 Usage: agentlint doctor [OPTIONS]
 
-  Diagnose common AgentLint misconfigurations.
-
-  Read-only unless --fix (repairs) or --online (policy refresh) is given.
+  Diagnose local configuration and optionally repair it with --fix.
 
 Options:
   --project-dir TEXT  Project directory
   --fix               Repair common issues automatically
-  --online            Also refresh the cloud policy (network call, writes cache)
   --help              Show this message and exit.
 ```
 
@@ -289,16 +250,15 @@ Options:
 ```text
 Usage: agentlint env [OPTIONS] COMMAND [ARGS]...
 
-  Manage AgentChute shell environment.
+  Inspect or remove legacy AgentChute settings.
 
 Options:
   --help  Show this message and exit.
 
 Commands:
-  doctor   Check whether AgentChute env vars are available in this shell/profile.
-  install  Persist AgentChute env vars into the shell profile.
-  remove   Remove the managed AgentChute env block from the shell profile.
-  show     Show AgentChute env status without revealing secrets.
+  doctor  Check whether AgentChute env vars are available in this shell/profile.
+  remove  Remove the managed AgentChute env block from the shell profile.
+  show    Report only the presence of legacy credentials.
 ```
 
 ## agentlint env doctor
@@ -310,20 +270,6 @@ Usage: agentlint env doctor [OPTIONS]
 
 Options:
   --help  Show this message and exit.
-```
-
-## agentlint env install
-
-```text
-Usage: agentlint env install [OPTIONS]
-
-  Persist AgentChute env vars into the shell profile.
-
-Options:
-  --team-key TEXT  AgentChute license key
-  --api-url TEXT   AgentChute API URL
-  --profile TEXT   Shell profile to update
-  --help           Show this message and exit.
 ```
 
 ## agentlint env remove
@@ -343,7 +289,7 @@ Options:
 ```text
 Usage: agentlint env show [OPTIONS]
 
-  Show AgentChute env status without revealing secrets.
+  Report only the presence of legacy credentials.
 
 Options:
   --help  Show this message and exit.
@@ -430,9 +376,6 @@ Usage: agentlint init [OPTIONS]
 
 Options:
   --project-dir TEXT  Project directory
-  --team-key TEXT     AgentChute team key. Enables AgentChute in config and prints the
-                      env vars to add to your shell or AI tool settings; the secret is
-                      not written to disk.
   --help              Show this message and exit.
 ```
 
@@ -447,21 +390,6 @@ Options:
   --pack TEXT         Filter rules by pack name
   --project-dir TEXT  Project directory
   --help              Show this message and exit.
-```
-
-## agentlint login
-
-```text
-Usage: agentlint login [OPTIONS]
-
-  Pair this machine with AgentChute through the dashboard.
-
-Options:
-  --dashboard-url TEXT  AgentChute dashboard URL
-  --api-url TEXT        AgentChute API URL
-  --project-dir TEXT    Project directory
-  --manual              Paste a license key instead of using dashboard pairing
-  --help                Show this message and exit.
 ```
 
 ## agentlint observe
@@ -483,16 +411,11 @@ Options:
 ```text
 Usage: agentlint onboard [OPTIONS]
 
-  Guided setup: update, configure AgentChute, install hooks, and smoke test.
+  Create a local configuration, install hooks and run a smoke test.
 
 Options:
   --project-dir TEXT  Project directory
   --platform TEXT     Coding agent to configure. Repeat or use comma list. Use auto/all.
-  --team-key TEXT     AgentChute license key
-  --api-url TEXT      AgentChute API URL
-  --no-update         Skip AgentLint self-update
-  --yes               Accept defaults without prompts
-  --open-dashboard    Open the AgentChute dashboard when finished
   --dry-run           Show actions without writing files
   --help              Show this message and exit.
 ```
@@ -502,14 +425,13 @@ Options:
 ```text
 Usage: agentlint policy [OPTIONS] COMMAND [ARGS]...
 
-  Inspect and refresh cached AgentChute workspace policy.
+  Inspect the cached workspace policy.
 
 Options:
   --help  Show this message and exit.
 
 Commands:
   explain  Explain effective cached policy behavior.
-  refresh  Refresh cached AgentChute workspace policy.
   status   Show local policy cache status.
 ```
 
@@ -525,17 +447,6 @@ Options:
   --help                Show this message and exit.
 ```
 
-## agentlint policy refresh
-
-```text
-Usage: agentlint policy refresh [OPTIONS]
-
-  Refresh cached AgentChute workspace policy.
-
-Options:
-  --help  Show this message and exit.
-```
-
 ## agentlint policy status
 
 ```text
@@ -544,8 +455,7 @@ Usage: agentlint policy status [OPTIONS]
   Show local policy cache status.
 
 Options:
-  --online  Test AgentChute connectivity (no cache changes)
-  --help    Show this message and exit.
+  --help  Show this message and exit.
 ```
 
 ## agentlint queue
@@ -553,14 +463,13 @@ Options:
 ```text
 Usage: agentlint queue [OPTIONS] COMMAND [ARGS]...
 
-  Inspect and flush the local AgentChute queue.
+  Inspect or retire legacy AgentChute queue data locally.
 
 Options:
   --help  Show this message and exit.
 
 Commands:
   discard-pending  Mark pending AgentChute events delivered without uploading them.
-  flush            Flush queued AgentChute events now.
   inspect          Show privacy-safe queued event summaries.
   status           Show local AgentChute queue status.
 ```
@@ -575,20 +484,6 @@ Usage: agentlint queue discard-pending [OPTIONS]
 Options:
   --yes   Skip confirmation
   --help  Show this message and exit.
-```
-
-## agentlint queue flush
-
-```text
-Usage: agentlint queue flush [OPTIONS]
-
-  Flush queued AgentChute events now.
-
-Options:
-  --max-events INTEGER  Maximum events to flush
-  --batch-size INTEGER  Maximum events per API batch
-  --time-budget FLOAT   Maximum seconds to spend flushing
-  --help                Show this message and exit.
 ```
 
 ## agentlint queue inspect
@@ -732,7 +627,7 @@ Options:
 ```text
 Usage: agentlint status [OPTIONS]
 
-  Show AgentLint coverage, effective policy and cloud health. Read-only.
+  Show hook coverage, effective policy and local verification status.
 
 Options:
   --project-dir TEXT              Project directory
@@ -765,32 +660,15 @@ Options:
   --help         Show this message and exit.
 ```
 
-## agentlint sync
-
-```text
-Usage: agentlint sync [OPTIONS]
-
-  Sync queued AgentChute events now.
-
-Options:
-  --background          Bounded background flush mode
-  --max-events INTEGER  Maximum queued events to send
-  --batch-size INTEGER  Maximum events per API batch
-  --time-budget FLOAT   Maximum seconds to spend flushing
-  --dry-run             Count events without POSTing
-  --help                Show this message and exit.
-```
-
 ## agentlint test
 
 ```text
 Usage: agentlint test [OPTIONS]
 
-  Run a safe local and AgentChute end-to-end smoke test.
+  Evaluate a synthetic risky write without executing the tool.
 
 Options:
   --project-dir TEXT  Project directory
-  --flush             Flush the AgentChute queue after enqueueing the test event
   --help              Show this message and exit.
 ```
 
@@ -799,12 +677,10 @@ Options:
 ```text
 Usage: agentlint test-policy [OPTIONS] TEMPLATE
 
-  Safely simulate a named org-policy template without running a risky command.
+  Simulate a cached policy against a named fixture without running the command.
 
 Options:
   --project-dir TEXT  Project directory
-  --flush             Flush the AgentChute queue after enqueueing the test event
-  --no-refresh        Use the cached policy without refreshing from AgentChute
   --help              Show this message and exit.
 ```
 
@@ -897,11 +773,10 @@ Options:
 ```text
 Usage: agentlint update [OPTIONS]
 
-  Update AgentLint using the detected installer.
+  Print the installer command for a manual update. AgentLint stays offline.
 
 Options:
-  --dry-run  Print the detected update command without running it
-  --help     Show this message and exit.
+  --help  Show this message and exit.
 ```
 
 ## agentlint verify

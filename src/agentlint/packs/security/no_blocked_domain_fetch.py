@@ -71,12 +71,7 @@ class NoBlockedDomainFetch(Rule):
     """
 
     id = "no-blocked-domain-fetch"
-    description = (
-        "Warns when `curl/wget/fetch/http` targets a domain on the "
-        "AgentChute cloud-curated StevenBlack/hosts deny-list "
-        "(ads/trackers/malware/etc). Self-degrades to no-op when "
-        "AgentChute is not configured."
-    )
+    description = "Warns about requests to domains in the local StevenBlack/hosts snapshot."
     severity = Severity.WARNING
     events = [HookEvent.PRE_TOOL_USE]
     pack = "security"

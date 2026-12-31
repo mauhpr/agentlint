@@ -6,8 +6,8 @@ import json
 import os
 import tomllib
 from pathlib import Path
-from unittest.mock import patch
 
+import pytest
 from click.testing import CliRunner
 
 from agentlint import __version__
@@ -97,21 +97,13 @@ class TestInitCommand:
         assert result.exit_code == 0
         assert "universal" in result.output.lower()
 
-    def test_init_team_key_enables_agentchute_without_persisting_secret(self, tmp_path) -> None:
-        """--team-key should wire AgentChute config without writing the key to disk."""
-        runner = CliRunner()
-        result = runner.invoke(
-            main,
-            ["init", "--project-dir", str(tmp_path), "--team-key", "ac_team_test_secret"],
+    def test_init_rejects_legacy_team_key_without_echoing_or_persisting_it(self, tmp_path):
+        key = "synthetic-legacy-" + tmp_path.name
+        result = CliRunner().invoke(
+            main, ["init", "--project-dir", str(tmp_path), "--team-key", key]
         )
-
-        assert result.exit_code == 0
-        config_text = (tmp_path / "agentlint.yml").read_text()
-        assert "agentchute:" in config_text
-        assert "enabled: true" in config_text
-        assert "ac_team_test_secret" not in config_text
-        assert "export AGENTCHUTE_API_URL=" in result.output
-        assert "export AGENTCHUTE_LICENSE_KEY=ac_team_test_secret" in result.output
+        assert result.exit_code != 0 and key not in result.output
+        assert not (tmp_path / "agentlint.yml").exists()
 
 
 class TestCheckErrorPaths:
@@ -555,21 +547,31 @@ class TestStatusCommand:
         assert "Projects:" not in result.output
 
 
-class TestSyncCommand:
-    def test_sync_dry_run_matches_agentchute_flush_dry_run(self, tmp_path, monkeypatch) -> None:
-        queue_dir = tmp_path / "queue"
-        monkeypatch.setenv("AGENTLINT_AGENTCHUTE_QUEUE_DIR", str(queue_dir))
-        monkeypatch.setenv("AGENTCHUTE_LICENSE_KEY", "ac_team_test_x")
+class TestLocalMigration:
+    @pytest.mark.parametrize(
+        "invocation",
+        [
+            "sync",
+            "sync --dry-run",
+            "login",
+            "env install",
+            "agentchute refresh",
+            "agentchute flush --background",
+            "queue flush",
+            "policy refresh",
+        ],
+    )
+    def test_removed_transport_commands_never_claim_success(
+        self, invocation, tmp_path, monkeypatch
+    ):
         monkeypatch.setenv("AGENTCHUTE_ENABLED", "true")
-
-        runner = CliRunner()
-        sync_result = runner.invoke(main, ["sync", "--dry-run"])
-        flush_result = runner.invoke(main, ["agentchute", "flush", "--dry-run"])
-
-        assert sync_result.exit_code == 0
-        assert flush_result.exit_code == 0
-        assert sync_result.output == flush_result.output
-        assert "Would deliver" in sync_result.output
+        monkeypatch.setenv("AGENTCHUTE_LICENSE_KEY", "synthetic-legacy-key")
+        monkeypatch.setenv("AGENTLINT_AGENTCHUTE_QUEUE_DIR", str(tmp_path / "queue"))
+        result = CliRunner().invoke(main, invocation.split())
+        assert result.exit_code == 1 and "local-only" in result.output
+        assert "integrations/agentchute" in result.output
+        assert "synthetic-legacy-key" not in result.output
+        assert not (tmp_path / "queue").exists()
 
     def test_agentchute_status_outputs_queue_and_policy(self, tmp_path, monkeypatch) -> None:
         monkeypatch.setenv("AGENTLINT_AGENTCHUTE_QUEUE_DIR", str(tmp_path / "queue"))
@@ -577,11 +579,8 @@ class TestSyncCommand:
         monkeypatch.setenv("AGENTCHUTE_LICENSE_KEY", "ac_team_test_x")
         from agentlint.agentchute import policy, queue
 
-        queue.enqueue_event(
-            {"tool_name": "Bash"},
-            session_key="s1",
-            config=type("Cfg", (), {"agentchute": {"enabled": True}})(),
-        )
+        queue._queue_root().mkdir()
+        queue._queue_path().write_text('{"event":{"tool_name":"Bash"}}\n')
         policy._policy_root().mkdir(parents=True, exist_ok=True)
         policy._policy_path().write_text(
             '{"version": 2, "updated_at": "today", "rules": []}',
@@ -596,46 +595,11 @@ class TestSyncCommand:
         assert "Policy: cached" in result.output
         assert "Policy version: 2" in result.output
 
-    def test_agentchute_flush_locked_and_aborted_messages(self) -> None:
-        from agentlint.agentchute.queue import FlushResult
-
-        runner = CliRunner()
-        with patch("agentlint.agentchute.queue.flush_queue", return_value=FlushResult(locked=True)):
-            result = runner.invoke(main, ["agentchute", "flush"])
-        assert result.exit_code == 0
-        assert "already running" in result.output
-
-        with patch(
-            "agentlint.agentchute.queue.flush_queue",
-            return_value=FlushResult(aborted_reason="missing key"),
-        ):
-            result = runner.invoke(main, ["agentchute", "flush"])
-        assert result.exit_code == 2
-        assert "Flush aborted: missing key" in result.output
-
     def test_agentchute_policy_commands(self, tmp_path, monkeypatch) -> None:
         monkeypatch.setenv("AGENTLINT_AGENTCHUTE_POLICY_DIR", str(tmp_path))
         from agentlint.agentchute import policy
-        from agentlint.agentchute.policy import PolicyRefreshResult
 
         runner = CliRunner()
-
-        with patch(
-            "agentlint.agentchute.policy.refresh_policy",
-            return_value=PolicyRefreshResult(ok=False, error="bad token"),
-        ):
-            result = runner.invoke(main, ["agentchute", "refresh"])
-        assert result.exit_code == 2
-        assert "Policy refresh failed: bad token" in result.output
-
-        with patch(
-            "agentlint.agentchute.policy.refresh_policy",
-            return_value=PolicyRefreshResult(ok=True, version=9),
-        ):
-            result = runner.invoke(main, ["agentchute", "refresh"])
-        assert result.exit_code == 0
-        assert "Policy cached: version 9" in result.output
-
         policy._policy_root().mkdir(parents=True, exist_ok=True)
         policy._policy_path().write_text(
             '{"version": 4, "required_packs": [{"name": "agentlint"}], "rules": [{"id": "r", "match": {"field": "tool_name", "operator": "equals", "value": "Bash"}}]}',
@@ -783,39 +747,6 @@ class TestMagicalUxCommands:
     def test_config_env_and_hook_helpers_cover_edge_states(self, tmp_path, monkeypatch) -> None:
         import agentlint.cli
 
-        profile = tmp_path / ".zshrc"
-        profile.write_text(
-            "before\n"
-            + agentlint.cli._agentchute_env_block(api_url="old", team_key="old")
-            + "\nafter\n"
-        )
-        agentlint.cli._persist_agentchute_env(
-            api_url="new-url", team_key="new-key", profile=profile
-        )
-        assert "old" not in profile.read_text()
-        assert "new-key" in profile.read_text()
-
-        missing_config = tmp_path / "missing.yml"
-        agentlint.cli._ensure_agentchute_enabled_config(missing_config)
-        assert not missing_config.exists()
-
-        config = tmp_path / "agentlint.yml"
-        config.write_text("agentchute:\n  policy:\n    enabled: true\npacks:\n  - universal\n")
-        agentlint.cli._ensure_agentchute_enabled_config(config)
-        assert "agentchute:\n  enabled: true\n  policy:" in config.read_text()
-
-        config.write_text("agentchute:\n  enabled: false\n")
-        agentlint.cli._ensure_agentchute_enabled_config(config)
-        assert "enabled: true" in config.read_text()
-
-        config.write_text("agentchute:\n")
-        agentlint.cli._ensure_agentchute_enabled_config(config)
-        assert config.read_text() == "agentchute:\n  enabled: true\n"
-
-        config.write_text("agentchute:\n# comment\npacks:\n  - universal\n")
-        agentlint.cli._ensure_agentchute_enabled_config(config)
-        assert "agentchute:\n# comment\n  enabled: true\npacks:" in config.read_text()
-
         assert agentlint.cli._platform_hook_file("unknown", str(tmp_path)) is None
         assert agentlint.cli._agentlint_hooks_present(None) is False
         assert agentlint.cli._agentlint_hooks_present(tmp_path / "absent.json") is False
@@ -875,141 +806,41 @@ class TestMagicalUxCommands:
         assert "Detected install: override" in result.output
         assert "uv tool install --upgrade agentlint" in result.output
 
-    def test_update_runs_detected_command_and_reports_failure(self, monkeypatch) -> None:
-        monkeypatch.setenv("AGENTLINT_UPDATE_COMMAND", "agentlint-self-test")
-        calls: list[list[str]] = []
-
-        class Completed:
-            returncode = 0
-
-        def fake_run(command, check=False):
-            calls.append(command)
-            return Completed()
-
-        monkeypatch.setattr("subprocess.run", fake_run)
-        runner = CliRunner()
-        ok = runner.invoke(main, ["update"])
-
-        assert ok.exit_code == 0
-        assert calls == [["agentlint-self-test"]]
-
-        class Failed:
-            returncode = 3
-
-        monkeypatch.setattr("subprocess.run", lambda _command, check=False: Failed())
-        failed = runner.invoke(main, ["update"])
-        assert failed.exit_code != 0
-        assert "Installer failed with exit code 3" in failed.output
-
-    def test_onboard_update_failure_and_prompt_existing_config(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.setenv("AGENTLINT_UPDATE_COMMAND", "agentlint-self-test")
-
-        class Failed:
-            returncode = 5
-
-        monkeypatch.setattr("subprocess.run", lambda _command, check=False: Failed())
-        failed = CliRunner().invoke(
-            main,
-            [
-                "onboard",
-                "--project-dir",
-                str(tmp_path),
-                "--platform",
-                "claude",
-                "--yes",
-            ],
-        )
-        assert failed.exit_code != 0
-        assert "AgentLint update failed" in failed.output
-
-        (tmp_path / "agentlint.yml").write_text("packs:\n  - universal\n")
-        ok = CliRunner().invoke(
-            main,
-            [
-                "onboard",
-                "--project-dir",
-                str(tmp_path),
-                "--platform",
-                "claude",
-                "--no-update",
-            ],
-            input="ac_team_prompted_secret\n",
-        )
-        assert ok.exit_code == 0
-        assert "Updated" in ok.output
-
-    def test_onboard_dry_run_shows_full_flow(self, tmp_path, monkeypatch) -> None:
-        profile = tmp_path / ".zshrc"
-        monkeypatch.setenv("AGENTLINT_SHELL_PROFILE", str(profile))
-        runner = CliRunner()
-
-        result = runner.invoke(
-            main,
-            [
-                "onboard",
-                "--project-dir",
-                str(tmp_path),
-                "--platform",
-                "claude",
-                "--team-key",
-                "ac_team_test_secret",
-                "--api-url",
-                "http://localhost:8000",
-                "--no-update",
-                "--dry-run",
-            ],
-        )
-
+    def test_upgrade_guidance_never_executes_an_installer(self, monkeypatch, tmp_path):
+        target = tmp_path / "installer"
+        monkeypatch.setenv("AGENTLINT_UPDATE_COMMAND", f"touch {target}")
+        result = CliRunner().invoke(main, ["update"])
         assert result.exit_code == 0
-        assert "AgentLint onboarding" in result.output
-        assert "Coding agents: claude" in result.output
-        assert "Would create/update" in result.output
-        assert "Would persist AgentChute credentials" in result.output
-        assert "Would persist AgentChute env vars" in result.output
-        assert "claude:" in result.output
-        assert not profile.exists()
+        assert "Run this command separately" in result.output
+        assert not target.exists()
 
-    def test_onboard_runs_update_and_writes_config_env_hooks_and_dashboard(
-        self, tmp_path, monkeypatch
-    ) -> None:
-        import agentlint.cli
-
-        profile = tmp_path / ".zshrc"
-        opened: list[str] = []
-
-        class Completed:
-            returncode = 0
-
+    @pytest.mark.parametrize("dry_run", [False, True])
+    def test_onboarding_ignores_previous_network_settings(self, tmp_path, monkeypatch, dry_run):
+        profile = tmp_path / "profile"
+        credentials = tmp_path / "credentials.json"
         monkeypatch.setenv("AGENTLINT_SHELL_PROFILE", str(profile))
-        monkeypatch.setenv("AGENTLINT_UPDATE_COMMAND", "agentlint-self-test")
-        monkeypatch.setattr("subprocess.run", lambda _command, check=False: Completed())
-        monkeypatch.setattr(agentlint.cli, "resolve_command", lambda: "agentlint")
-        monkeypatch.setattr("webbrowser.open", lambda url: opened.append(url) or True)
-
-        result = CliRunner().invoke(
-            main,
-            [
-                "onboard",
-                "--project-dir",
-                str(tmp_path),
-                "--platform",
-                "claude",
-                "--team-key",
-                "ac_team_test_secret",
-                "--api-url",
-                "https://api.agentchute.com/v1",
-                "--yes",
-                "--open-dashboard",
-            ],
-        )
-
-        assert result.exit_code == 0
-        assert "Saved AgentChute credentials" in result.output
-        assert "Saved AgentChute env vars" in result.output
-        assert "Local rule smoke:" in result.output
-        assert opened == ["https://app.agentchute.com/dashboard"]
-        assert (tmp_path / "agentlint.yml").exists()
-        assert "AGENTCHUTE_LICENSE_KEY=ac_team_test_secret" in profile.read_text()
+        monkeypatch.setenv("AGENTLINT_AGENTCHUTE_CREDENTIALS_FILE", str(credentials))
+        monkeypatch.setenv("AGENTCHUTE_ENABLED", "true")
+        monkeypatch.setenv("AGENTCHUTE_LICENSE_KEY", "synthetic-legacy-key")
+        monkeypatch.setenv("AGENTLINT_UPDATE_COMMAND", f"touch {tmp_path}/installer")
+        runner = CliRunner()
+        args = ["onboard", "--project-dir", str(tmp_path), "--platform", "claude", "--yes"]
+        result = runner.invoke(main, [*args, "--dry-run"] if dry_run else args)
+        assert result.exit_code == 0, result.output
+        assert "synthetic-legacy-key" not in result.output
+        assert not profile.exists() and not credentials.exists()
+        assert not (tmp_path / "installer").exists()
+        config = tmp_path / "agentlint.yml"
+        assert config.exists() is not dry_run
+        assert (tmp_path / ".claude" / "settings.json").exists() is not dry_run
+        if dry_run:
+            assert "Would create" in result.output
+        else:
+            assert "Local rule smoke" in result.output
+            assert "agentchute" not in config.read_text()
+            config.write_text("packs: [universal]\n")
+            assert runner.invoke(main, args).exit_code == 0
+            assert config.read_text() == "packs: [universal]\n"
 
     def test_onboard_codex_enables_feature(self, tmp_path, monkeypatch) -> None:
         import agentlint.cli
@@ -1079,31 +910,10 @@ class TestMagicalUxCommands:
         (tmp_path / "agentlint.yml").write_text("packs:\n  - universal\n")
         runner = CliRunner()
 
-        result = runner.invoke(main, ["test", "--project-dir", str(tmp_path), "--flush"])
-
+        result = runner.invoke(main, ["test", "--project-dir", str(tmp_path)])
         assert result.exit_code == 0
         assert "Local rule smoke:" in result.output
-        assert "AgentChute queue: skipped" in result.output
-        assert "AgentChute upload: skipped" in result.output
-
-    def test_agentlint_test_reports_locked_flush(self, tmp_path, monkeypatch) -> None:
-        from agentlint.agentchute.queue import FlushResult
-
-        monkeypatch.setenv("AGENTLINT_AGENTCHUTE_QUEUE_DIR", str(tmp_path / "queue"))
-        monkeypatch.setenv("AGENTCHUTE_LICENSE_KEY", "ac_team_test_secret")
-        (tmp_path / "agentlint.yml").write_text(
-            "packs:\n  - universal\nagentchute:\n  enabled: true\n"
-        )
-        monkeypatch.setattr(
-            "agentlint.agentchute.queue.flush_queue",
-            lambda max_events=10: FlushResult(delivered=0, failed=0, locked=True),
-        )
-
-        result = CliRunner().invoke(main, ["test", "--project-dir", str(tmp_path), "--flush"])
-
-        assert result.exit_code == 0
-        assert "AgentChute queue: wrote test event" in result.output
-        assert "queue is locked by another flusher" in result.output
+        assert not (tmp_path / "queue").exists()
 
     def test_policy_template_simulation_matches_cached_policy(self, tmp_path, monkeypatch) -> None:
         policy_dir = tmp_path / "policy"
@@ -1154,14 +964,7 @@ class TestMagicalUxCommands:
         assert result.exit_code == 0
         assert "Safe policy simulation" in result.output
         assert "Matched: org-block-forbidden-domain (error)" in result.output
-        assert "AgentChute queue: wrote policy simulation" in result.output
-        queued = json.loads((queue_dir / "queue.jsonl").read_text().splitlines()[0])
-        assert queued["event"]["policy"] == {
-            "cached": True,
-            "version": 1,
-            "updated_at": "2026-05-19T12:00:00Z",
-            "error": None,
-        }
+        assert not (queue_dir / "queue.jsonl").exists()
 
         status = runner.invoke(main, ["policy", "status"])
         explain = runner.invoke(main, ["policy", "explain"])
@@ -1222,72 +1025,13 @@ class TestMagicalUxCommands:
         assert result.exit_code != 0
         assert "Unknown policy test" in result.output
 
-    def test_policy_template_refresh_ok_and_locked_flush(self, tmp_path, monkeypatch) -> None:
-        from agentlint.agentchute.policy import PolicyRefreshResult
-        from agentlint.agentchute.queue import FlushResult
-
-        monkeypatch.setenv("AGENTLINT_AGENTCHUTE_POLICY_DIR", str(tmp_path / "policy"))
-        monkeypatch.setenv("AGENTCHUTE_LICENSE_KEY", "ac_team_test_secret")
-        (tmp_path / "agentlint.yml").write_text(
-            "packs:\n  - universal\nagentchute:\n  enabled: true\n"
-        )
-        monkeypatch.setattr(
-            "agentlint.agentchute.policy.refresh_policy",
-            lambda: PolicyRefreshResult(ok=True, version=9),
-        )
-        monkeypatch.setattr(
-            "agentlint.agentchute.queue.flush_queue",
-            lambda max_events=10: FlushResult(delivered=0, failed=0, locked=True),
-        )
-
+    def test_missing_policy_is_reported_locally(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("AGENTLINT_AGENTCHUTE_POLICY_DIR", str(tmp_path / "missing"))
         result = CliRunner().invoke(
-            main,
-            ["test-policy", "block-company-domain", "--project-dir", str(tmp_path), "--flush"],
+            main, ["test-policy", "block-company-domain", "--project-dir", str(tmp_path)]
         )
-
         assert result.exit_code == 0
-        assert "Policy refresh: cached v9" in result.output
-        assert "queue is locked by another flusher" in result.output
-
-        monkeypatch.setattr(
-            "agentlint.agentchute.queue.flush_queue",
-            lambda max_events=10: FlushResult(delivered=1, failed=0),
-        )
-        delivered = CliRunner().invoke(
-            main,
-            ["test-policy", "block-company-domain", "--project-dir", str(tmp_path), "--flush"],
-        )
-        assert delivered.exit_code == 0
-        assert "AgentChute upload: delivered 1, failed 0" in delivered.output
-
-    def test_policy_template_refresh_skipped_and_no_match_without_policy(
-        self, tmp_path, monkeypatch
-    ) -> None:
-        from agentlint.agentchute.policy import PolicyRefreshResult
-        from agentlint.agentchute.queue import FlushResult
-
-        monkeypatch.setenv("AGENTLINT_AGENTCHUTE_POLICY_DIR", str(tmp_path / "policy"))
-        monkeypatch.delenv("AGENTCHUTE_LICENSE_KEY", raising=False)
-        monkeypatch.delenv("AGENTCHUTE_ENABLED", raising=False)
-        monkeypatch.setattr(
-            "agentlint.agentchute.policy.refresh_policy",
-            lambda: PolicyRefreshResult(ok=False, error="offline"),
-        )
-        monkeypatch.setattr(
-            "agentlint.agentchute.queue.flush_queue",
-            lambda max_events=10: FlushResult(delivered=0, failed=0, aborted_reason="no client"),
-        )
-
-        result = CliRunner().invoke(
-            main,
-            ["test-policy", "block-company-domain", "--project-dir", str(tmp_path), "--flush"],
-        )
-
-        assert result.exit_code == 0
-        assert "Policy refresh: skipped (offline)" in result.output
-        assert "Matched: none" in result.output
-        assert "AgentChute queue: skipped" in result.output
-        assert "AgentChute upload: skipped (no client)" in result.output
+        assert "Matched: none" in result.output and "cache" in result.output
 
     def test_ci_setup_rejects_unsupported_provider(self, tmp_path) -> None:
         result = CliRunner().invoke(main, ["ci-setup", "gitlab", "--project-dir", str(tmp_path)])
@@ -1317,37 +1061,25 @@ class TestMagicalUxCommands:
         assert "name: AgentLint" in result.output
         assert not (tmp_path / ".github").exists()
 
-    def test_env_install_show_doctor_and_remove(self, tmp_path, monkeypatch) -> None:
-        profile = tmp_path / ".zshrc"
-        monkeypatch.setenv("AGENTLINT_SHELL_PROFILE", str(profile))
-        monkeypatch.setenv("AGENTCHUTE_LICENSE_KEY", "ac_team_test_1234567890")
-        runner = CliRunner()
-
-        install = runner.invoke(
-            main,
-            [
-                "env",
-                "install",
-                "--team-key",
-                "ac_team_test_1234567890",
-                "--api-url",
-                "http://localhost:8000",
-            ],
+    def test_inspect_and_remove_legacy_settings_preserves_other_configuration(
+        self, tmp_path, monkeypatch
+    ):
+        profile = tmp_path / "profile"
+        marker = "synthetic-legacy-value"
+        profile.write_text(
+            "before\n# >>> agentlint agentchute >>>\n"
+            f"export AGENTCHUTE_LICENSE_KEY={marker}\n"
+            "# <<< agentlint agentchute <<<\nafter\n"
         )
-        show = runner.invoke(main, ["env", "show"])
-        doctor = runner.invoke(main, ["env", "doctor"])
-        remove = runner.invoke(main, ["env", "remove"])
-
-        assert install.exit_code == 0
-        assert "Saved AgentChute credentials" in install.output
-        assert "Saved AgentChute env vars" in install.output
-        assert "AGENTCHUTE_LICENSE_KEY=ac_team_...7890" in show.output
-        assert "Credential file:" in show.output
-        assert "Managed profile block: present" in doctor.output
-        assert "Resolved key: set" in doctor.output
-        assert remove.exit_code == 0
-        assert "Removed AgentChute env block" in remove.output
-        assert "agentlint agentchute" not in profile.read_text()
+        monkeypatch.setenv("AGENTLINT_SHELL_PROFILE", str(profile))
+        monkeypatch.setenv("AGENTCHUTE_LICENSE_KEY", marker)
+        runner = CliRunner()
+        for command in ("show", "doctor"):
+            result = runner.invoke(main, ["env", command])
+            assert result.exit_code == 0 and "Resolved key: set" in result.output
+            assert marker not in result.output and marker[:8] not in result.output
+        assert runner.invoke(main, ["env", "remove"]).exit_code == 0
+        assert profile.read_text() == "before\nafter\n"
 
     def test_env_remove_missing_profile_is_noop(self, tmp_path) -> None:
         missing = tmp_path / ".missing-profile"
@@ -1357,216 +1089,18 @@ class TestMagicalUxCommands:
         assert result.exit_code == 0
         assert "No profile found" in result.output
 
-    def test_login_persists_key_and_enables_existing_config(self, tmp_path, monkeypatch) -> None:
-        profile = tmp_path / ".zshrc"
-        queue_dir = tmp_path / "queue"
-        queue_dir.mkdir()
-        (queue_dir / "queue.jsonl").write_text(
-            json.dumps({"event_id": "old-1", "event": {}})
-            + "\n"
-            + json.dumps({"event_id": "old-2", "event": {}})
-            + "\n",
-            encoding="utf-8",
-        )
-        (tmp_path / "agentlint.yml").write_text("packs:\n  - universal\n")
-        monkeypatch.setenv("AGENTLINT_SHELL_PROFILE", str(profile))
-        monkeypatch.setenv("AGENTLINT_AGENTCHUTE_QUEUE_DIR", str(queue_dir))
-        monkeypatch.delenv("AGENTCHUTE_LICENSE_KEY", raising=False)
-        monkeypatch.setattr("webbrowser.open", lambda _url: True)
-        runner = CliRunner()
-
-        result = runner.invoke(
-            main,
-            [
-                "login",
-                "--manual",
-                "--project-dir",
-                str(tmp_path),
-                "--dashboard-url",
-                "http://localhost:3001/dashboard/settings/license",
-                "--api-url",
-                "http://localhost:8000",
-            ],
-            input="ac_team_login_baseline\n",
-        )
-
-        assert result.exit_code == 0
-        assert "Paired. AgentChute credentials saved" in result.output
-        assert "Shell env vars saved" in result.output
-        assert "This terminal can use AgentChute immediately." in result.output
-        assert "AgentChute queue: skipped 2 pre-pairing event(s)" in result.output
-        assert json.loads((queue_dir / "cursor.json").read_text())["offset"] == 2
-        assert "AGENTCHUTE_LICENSE_KEY=ac_team_login_baseline" in profile.read_text()
-        assert "agentchute:" in (tmp_path / "agentlint.yml").read_text()
-        from agentlint.agentchute.settings import load_local_credentials
-
-        assert load_local_credentials()["license_key"] == "ac_team_login_baseline"
-
-    def test_login_pairs_through_dashboard(self, tmp_path, monkeypatch) -> None:
-        profile = tmp_path / ".zshrc"
-        monkeypatch.setenv("AGENTLINT_SHELL_PROFILE", str(profile))
-        opened: list[str] = []
-        monkeypatch.setattr("webbrowser.open", lambda url: opened.append(url) or True)
-        monkeypatch.setattr("time.sleep", lambda _seconds: None)
-
-        class Response:
-            def __init__(self, body: dict):
-                self.body = body
-
-            def raise_for_status(self) -> None:
-                return None
-
-            def json(self) -> dict:
-                return self.body
-
-        with (
-            patch(
-                "requests.post",
-                return_value=Response(
-                    {
-                        "pairing_id": "pair_123",
-                        "user_code": "ABC-123",
-                        "verification_url": "http://localhost:3001/dashboard/settings/license?pair=ABC-123",
-                        "expires_at": "2026-05-15T12:00:00Z",
-                    }
-                ),
-            ) as post,
-            patch(
-                "requests.get",
-                return_value=Response(
-                    {
-                        "status": "approved",
-                        "full_key": "ac_team_from_pairing",
-                        "api_url": "http://localhost:8000/v1",
-                        "expires_at": "2026-05-15T12:00:00Z",
-                    }
-                ),
-            ) as get,
-        ):
-            result = CliRunner().invoke(
-                main,
-                [
-                    "login",
-                    "--project-dir",
-                    str(tmp_path),
-                    "--api-url",
-                    "http://localhost:8000/v1",
-                ],
-            )
-
-        assert result.exit_code == 0
-        assert "Pairing code: ABC-123" in result.output
-        assert "Waiting for dashboard approval" in result.output
-        assert opened == ["http://localhost:3001/dashboard/settings/license?pair=ABC-123"]
-        assert post.call_args.kwargs["json"]["machine_label"] == f"AgentLint CLI ({tmp_path.name})"
-        assert get.call_args.args[0] == "http://localhost:8000/v1/dashboard/cli-pairing/pair_123"
-        assert "AGENTCHUTE_LICENSE_KEY=ac_team_from_pairing" in profile.read_text()
-
-    def test_login_pairing_expired_falls_back_to_manual(self, tmp_path, monkeypatch) -> None:
-        profile = tmp_path / ".zshrc"
-        monkeypatch.setenv("AGENTLINT_SHELL_PROFILE", str(profile))
-        opened: list[str] = []
-        monkeypatch.setattr("webbrowser.open", lambda url: opened.append(url) or True)
-
-        class Response:
-            def __init__(self, body: dict):
-                self.body = body
-
-            def raise_for_status(self) -> None:
-                return None
-
-            def json(self) -> dict:
-                return self.body
-
-        with (
-            patch(
-                "requests.post",
-                return_value=Response(
-                    {
-                        "pairing_id": "pair_123",
-                        "user_code": "ABC-123",
-                        "verification_url": "http://localhost:3001/pair",
-                    }
-                ),
-            ),
-            patch(
-                "requests.get",
-                return_value=Response({"status": "expired"}),
-            ),
-        ):
-            result = CliRunner().invoke(
-                main,
-                [
-                    "login",
-                    "--project-dir",
-                    str(tmp_path),
-                    "--api-url",
-                    "http://localhost:8000/v1",
-                ],
-                input="ac_team_manual_after_expiry\n",
-            )
-
-        assert result.exit_code == 0
-        assert "Dashboard pairing unavailable" in result.output
-        assert "AGENTCHUTE_LICENSE_KEY=ac_team_manual_after_expiry" in profile.read_text()
-
-    def test_login_pairing_timeout_falls_back_to_manual(self, tmp_path, monkeypatch) -> None:
-        profile = tmp_path / ".zshrc"
-        monkeypatch.setenv("AGENTLINT_SHELL_PROFILE", str(profile))
-        monkeypatch.setattr("webbrowser.open", lambda _url: True)
-        monkeypatch.setattr("time.sleep", lambda _seconds: None)
-
-        class Response:
-            def __init__(self, body: dict):
-                self.body = body
-
-            def raise_for_status(self) -> None:
-                return None
-
-            def json(self) -> dict:
-                return self.body
-
-        times = iter([0, 1, 601])
-        monkeypatch.setattr("time.time", lambda: next(times))
-        with (
-            patch(
-                "requests.post",
-                return_value=Response({"pairing_id": "pair_123", "user_code": "ABC-123"}),
-            ),
-            patch(
-                "requests.get",
-                return_value=Response({"status": "pending"}),
-            ),
-        ):
-            result = CliRunner().invoke(
-                main,
-                [
-                    "login",
-                    "--project-dir",
-                    str(tmp_path),
-                    "--api-url",
-                    "http://localhost:8000/v1",
-                ],
-                input="ac_team_manual_after_timeout\n",
-            )
-
-        assert result.exit_code == 0
-        assert "Pairing timed out" in result.output
-        assert "AGENTCHUTE_LICENSE_KEY=ac_team_manual_after_timeout" in profile.read_text()
-
     def test_queue_status_and_inspect(self, tmp_path, monkeypatch) -> None:
         monkeypatch.setenv("AGENTLINT_AGENTCHUTE_QUEUE_DIR", str(tmp_path / "queue"))
         monkeypatch.setenv("AGENTCHUTE_LICENSE_KEY", "ac_team_test_secret")
-        from agentlint.agentchute.queue import enqueue_event
-
-        enqueue_event(
-            {
-                "event": "AgentLintTest",
-                "tool_name": "agentlint",
-                "violations": [{"rule_id": "no-secrets"}],
-            },
-            session_key="session-1",
-            config=type("Cfg", (), {"agentchute": {"enabled": True}})(),
+        queue = tmp_path / "queue"
+        queue.mkdir()
+        event = {
+            "event": "AgentLintTest",
+            "tool_name": "agentlint",
+            "violations": [{"rule_id": "no-secrets"}],
+        }
+        (queue / "queue.jsonl").write_text(
+            json.dumps({"event": event, "session_key": "session-1"}) + "\n"
         )
         runner = CliRunner()
 
@@ -1593,32 +1127,6 @@ class TestMagicalUxCommands:
         poison = runner.invoke(main, ["queue", "inspect"])
         assert poison.exit_code == 0
         assert "poison line: invalid JSON" in poison.output
-
-    def test_queue_flush_command_delegates_to_flush_helper(self, monkeypatch) -> None:
-        import agentlint.cli
-
-        calls: list[dict] = []
-        monkeypatch.setattr(
-            agentlint.cli,
-            "_flush_agentchute_queue",
-            lambda **kwargs: calls.append(kwargs),
-        )
-
-        result = CliRunner().invoke(
-            main,
-            ["queue", "flush", "--max-events", "7", "--batch-size", "3", "--time-budget", "1.5"],
-        )
-
-        assert result.exit_code == 0
-        assert calls == [
-            {
-                "max_events": 7,
-                "batch_size": 3,
-                "time_budget": 1.5,
-                "dry_run": False,
-                "background": False,
-            }
-        ]
 
     def test_queue_discard_pending_advances_cursor(self, tmp_path, monkeypatch) -> None:
         queue_dir = tmp_path / "queue"
@@ -1661,22 +1169,7 @@ class TestMagicalUxCommands:
         assert result.exit_code == 0
         assert "AgentChute queue: no pending events." in result.output
 
-    def test_queue_baseline_failure_is_non_fatal(self, monkeypatch) -> None:
-        import agentlint.agentchute.queue
-        import agentlint.cli
-
-        def fail_baseline() -> int:
-            raise OSError("queue locked")
-
-        monkeypatch.setattr(
-            agentlint.agentchute.queue,
-            "mark_existing_events_delivered",
-            fail_baseline,
-        )
-
-        assert agentlint.cli._baseline_agentchute_queue_if_new_key("old-key", "new-key") == 0
-
-    def test_status_reports_cached_policy_retry_and_error(self, tmp_path, monkeypatch) -> None:
+    def test_status_reports_retained_policy_without_retrying(self, tmp_path, monkeypatch):
         monkeypatch.setenv("AGENTCHUTE_ENABLED", "true")
         monkeypatch.setenv("AGENTCHUTE_LICENSE_KEY", "ac_team_test_secret")
         monkeypatch.setattr(
@@ -1690,50 +1183,22 @@ class TestMagicalUxCommands:
                 "next_attempt_at": 123.0,
             },
         )
-        monkeypatch.setattr(
-            "agentlint.agentchute.policy.policy_status",
-            lambda: {
-                "cached": True,
-                "version": 12,
-                "updated_at": None,
-                "error": "stale cache",
-            },
-        )
+        monkeypatch.setenv("AGENTLINT_AGENTCHUTE_POLICY_DIR", str(tmp_path))
+        (tmp_path / "policy.json").write_text(json.dumps({"version": 12}))
+        (tmp_path / "policy-meta.json").write_text(json.dumps({"error": "stale cache"}))
         (tmp_path / "agentlint.yml").write_text("packs:\n  - universal\n")
 
-        result = CliRunner().invoke(main, ["status", "--project-dir", str(tmp_path)])
-
+        result = CliRunner().invoke(
+            main, ["status", "--project-dir", str(tmp_path), "--diagnostics"]
+        )
         assert result.exit_code == 0
-        assert "Delivery: 1 consecutive failure(s), retry due now" in result.output
-        assert "Cloud policy: v12 updated unknown (error: stale cache)" in result.output
-        assert "AgentChute: degraded" in result.output
-        assert "last policy refresh failed: stale cache" in result.output
+        assert "retry due" not in result.output and "delivery enabled" not in result.output
+        assert "Cached policy: v12 updated unknown (error: stale cache)" in result.output
+        assert "AgentChute: off" in result.output
+        assert "Cached policy needs attention" in result.output
 
-    def test_policy_refresh_reports_failure(self, monkeypatch) -> None:
-        from agentlint.agentchute.policy import PolicyRefreshResult
-
-        monkeypatch.setattr(
-            "agentlint.agentchute.policy.refresh_policy",
-            lambda: PolicyRefreshResult(ok=False, error="offline"),
-        )
-
-        result = CliRunner().invoke(main, ["policy", "refresh"])
-
-        assert result.exit_code == 2
-        assert "Policy refresh failed: offline" in result.output
-
-    def test_policy_refresh_success_and_explain_cache_error(self, tmp_path, monkeypatch) -> None:
-        from agentlint.agentchute.policy import PolicyRefreshResult
-
+    def test_policy_cache_error(self, tmp_path, monkeypatch):
         monkeypatch.setenv("AGENTLINT_AGENTCHUTE_POLICY_DIR", str(tmp_path / "policy"))
-        monkeypatch.setattr(
-            "agentlint.agentchute.policy.refresh_policy",
-            lambda: PolicyRefreshResult(ok=True, version=12),
-        )
-        refresh = CliRunner().invoke(main, ["policy", "refresh"])
-        assert refresh.exit_code == 0
-        assert "Policy cached: version 12" in refresh.output
-
         policy_dir = tmp_path / "policy"
         policy_dir.mkdir(exist_ok=True)
         (policy_dir / "policy-meta.json").write_text(json.dumps({"error": "invalid cache"}))
@@ -1766,27 +1231,14 @@ class TestDoctorCommand:
         self, tmp_path, monkeypatch
     ) -> None:
         import agentlint.cli
-        from agentlint.agentchute import queue
-        from agentlint.agentchute.policy import PolicyRefreshResult
 
         monkeypatch.setenv("CODEX_SESSION_ID", "session")
         monkeypatch.setenv("AGENTCHUTE_LICENSE_KEY", "ac_team_test_secret")
         monkeypatch.setattr(agentlint.cli, "resolve_command", lambda: "/new/path/agentlint")
         monkeypatch.setattr(agentlint.cli, "_enable_codex_hooks", lambda: None)
-        monkeypatch.setattr(
-            "agentlint.agentchute.policy.refresh_policy",
-            lambda: PolicyRefreshResult(ok=True, version=99),
-        )
+        Path(os.environ["AGENTLINT_CACHE_DIR"]).mkdir(exist_ok=True)
         monkeypatch.setattr(os, "access", lambda _path, _mode: False)
 
-        class BadQueueRoot:
-            def mkdir(self, parents=False, exist_ok=False):
-                raise OSError("readonly")
-
-            def __str__(self) -> str:
-                return "/readonly/agentchute"
-
-        monkeypatch.setattr(queue, "_queue_root", lambda: BadQueueRoot())
         stale_hook = tmp_path / ".claude" / "settings.json"
         stale_hook.parent.mkdir()
         stale_hook.write_text('{"command": "/old/path/agentlint check"}')
@@ -1798,10 +1250,9 @@ class TestDoctorCommand:
         assert "Fix: reinstalled claude hooks" in result.output
         assert "Fix: installed codex hooks" in result.output
         assert "Fix: Codex hooks feature enabled" in result.output
-        assert "Cloud policy: refreshed v99" in result.output
+        assert "refreshed" not in result.output
         assert "Session cache:" in result.output
         assert "is not writable" in result.output
-        assert "AgentChute queue: /readonly/agentchute is not writable" in result.output
 
     def test_doctor_warns_missing_config(self, tmp_path) -> None:
         runner = CliRunner()
@@ -1841,7 +1292,8 @@ class TestDoctorCommand:
         result = CliRunner().invoke(main, ["doctor", "--project-dir", str(tmp_path)])
 
         assert result.exit_code == 0
-        assert "AgentChute env: AGENTCHUTE_LICENSE_KEY not set" in result.output
+        assert "Legacy delivery settings are inactive" in result.output
+        assert "no cached organization policy" in result.output
 
     def test_doctor_checks_python_version(self, tmp_path) -> None:
         runner = CliRunner()

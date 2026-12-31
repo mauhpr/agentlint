@@ -17,7 +17,7 @@ def register_queue_commands(main: Any) -> None:
 
     @main.group("queue")
     def queue_group() -> None:
-        """Inspect and flush the local AgentChute queue."""
+        """Inspect or retire legacy AgentChute queue data locally."""
 
     @queue_group.command("status")
     def queue_status_command() -> None:
@@ -25,33 +25,13 @@ def register_queue_commands(main: Any) -> None:
         from agentlint.agentchute.queue import queue_status
 
         status_data = queue_status()
+        if status_data.get("error"):
+            raise click.ClickException(status_data["error"])
         click.echo(f"Queue: {status_data['queue_path']}")
         click.echo(f"Pending: {status_data['pending']}")
         click.echo(f"Queued total: {status_data['queued']}")
         click.echo(f"Delivered cursor: {status_data['delivered_cursor']}")
         click.echo(f"Failures: {status_data['failures']}")
-
-    @queue_group.command("flush")
-    @click.option("--max-events", default=None, type=int, help="Maximum events to flush")
-    @click.option("--batch-size", default=50, type=int, help="Maximum events per API batch")
-    @click.option(
-        "--time-budget", default=3.0, type=float, help="Maximum seconds to spend flushing"
-    )
-    def queue_flush_command(
-        max_events: int | None,
-        batch_size: int,
-        time_budget: float,
-    ) -> None:
-        """Flush queued AgentChute events now."""
-        from agentlint.cli import _flush_agentchute_queue
-
-        _flush_agentchute_queue(
-            max_events=max_events,
-            batch_size=batch_size,
-            time_budget=time_budget,
-            dry_run=False,
-            background=False,
-        )
 
     @queue_group.command("discard-pending")
     @click.option("--yes", is_flag=True, help="Skip confirmation")
@@ -60,6 +40,8 @@ def register_queue_commands(main: Any) -> None:
         from agentlint.agentchute.queue import mark_existing_events_delivered, queue_status
 
         status_data = queue_status()
+        if status_data.get("error"):
+            raise click.ClickException(status_data["error"])
         pending = int(status_data.get("pending", 0) or 0)
         if pending <= 0:
             click.echo("AgentChute queue: no pending events.")
@@ -70,11 +52,13 @@ def register_queue_commands(main: Any) -> None:
         ):
             click.echo("AgentChute queue unchanged.")
             return
-        skipped = mark_existing_events_delivered()
-        click.echo(
-            f"AgentChute queue: discarded {skipped} pending event(s); "
-            "future events will upload normally"
-        )
+        try:
+            skipped = mark_existing_events_delivered()
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
+        except OSError as exc:
+            raise click.ClickException("Cannot update the legacy queue.") from exc
+        click.echo(f"AgentChute queue: discarded {skipped} pending event(s) locally.")
 
     @queue_group.command("inspect")
     @click.option("--last", "last_n", default=5, type=int, help="Show the last N queued events")
@@ -82,7 +66,10 @@ def register_queue_commands(main: Any) -> None:
         """Show privacy-safe queued event summaries."""
         from agentlint.agentchute.queue import _queue_path, _read_lines
 
-        lines = _read_lines()
+        try:
+            lines = _read_lines()
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
         if not lines:
             click.echo("Queue is empty.")
             return

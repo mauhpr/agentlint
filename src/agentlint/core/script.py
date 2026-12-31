@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterator
-
-from tree_sitter import Node
+from typing import TYPE_CHECKING
 
 from agentlint.utils.syntax import expression, operator
+
+if TYPE_CHECKING:
+    from tree_sitter import Node
 
 FUNCTIONS = {
     "arrow_function",

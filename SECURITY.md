@@ -2,13 +2,8 @@
 
 ## Supported versions
 
-| Version | Supported |
-|---------|-----------|
-| 2.10.x  | Yes       |
-| < 2.10  | No        |
-
-Security fixes are released as patch versions of the latest minor release.
-Upgrade with `agentlint update`.
+Security fixes ship on the latest minor release. Run `agentlint update` for
+installer instructions and review the [migration guide](docs/agentchute.md).
 
 ## Reporting a vulnerability
 
@@ -46,8 +41,9 @@ their hook systems. Examples of what we treat as vulnerabilities:
   workspace rule or locked organization rule, or an agent creating or widening
   an approval.
 - **Credential leakage**: secrets or file contents written to logs, session
-  state, local recordings, diagnostic bundles, or AgentChute events beyond the
-  documented privacy-safe summaries.
+  state, local recordings or diagnostic bundles outside their documented scope.
+- **Unexpected transmission** by the engine or plugin, or an external check
+  started without the required network restrictions.
 - **Code execution from hook input**: a hook payload, config file or hook file
   that makes AgentLint execute code or commands it should not.
 - **Unsafe hook installation**: `setup`, `onboard` or `doctor --fix` writing

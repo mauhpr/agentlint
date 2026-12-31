@@ -138,11 +138,7 @@ class NoMaliciousUrlFetch(Rule):
     """
 
     id = "no-malicious-url-fetch"
-    description = (
-        "Blocks `curl/wget/fetch/http` to URLs on the AgentChute "
-        "cloud-curated URLhaus deny-list. Self-degrades to no-op "
-        "when AgentChute is not configured."
-    )
+    description = "Blocks URL requests that match the locally cached URLhaus list."
     severity = Severity.ERROR
     events = [HookEvent.PRE_TOOL_USE]
     pack = "security"

@@ -196,11 +196,7 @@ class NoVulnerableVersionInstall(Rule):
     """
 
     id = "no-vulnerable-version-install"
-    description = (
-        "Blocks install of a specific package version when GHSA reports "
-        "it as vulnerable. Pinned installs only (e.g. `npm i foo@1.2.3`); "
-        "unpinned installs are handled by `dependency-hygiene`."
-    )
+    description = "Blocks pinned versions in a locally cached GHSA advisory."
     severity = Severity.ERROR
     events = [HookEvent.PRE_TOOL_USE]
     pack = "universal"

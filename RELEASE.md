@@ -5,9 +5,8 @@ Do not publish from a local machine.
 
 ## Release owner checklist
 
-1. Merge all required product/API/dashboard dependencies first.
-   - If the release depends on AgentChute server behavior, merge and deploy
-     AgentChute before publishing AgentLint.
+1. Check the local execution boundary, cached policy compatibility and migration notes.
+   The Python package and plugin must work without a server or model.
 
 2. Prepare a release PR from a branch like `release/vX.Y.Z-description`.
    Update these files together:

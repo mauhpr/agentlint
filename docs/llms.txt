@@ -35,7 +35,7 @@
 - [Diagnostics](https://mauhpr.github.io/agentlint/diagnostics/)
 - [CI](https://mauhpr.github.io/agentlint/ci/)
 - [CLI](https://mauhpr.github.io/agentlint/cli/)
-- [Optional cloud and privacy](https://mauhpr.github.io/agentlint/agentchute/)
+- [Local execution, privacy and migration](https://mauhpr.github.io/agentlint/agentchute/)
 
 ## Extending AgentLint
 - [Custom rules](https://mauhpr.github.io/agentlint/custom-rules/)

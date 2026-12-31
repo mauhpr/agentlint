@@ -6,9 +6,10 @@ import re
 from collections import defaultdict
 
 from agentlint.config import get_rule_setting
+from agentlint.core.markup import inline_style
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.frontend._helpers import _WRITE_TOOLS, is_frontend_file
-from agentlint.packs.frontend.markup import Markup, _style
+from agentlint.packs.frontend.markup import Markup
 from agentlint.utils.syntax import operator, required_tests
 
 
@@ -57,7 +58,7 @@ class _Headings(Markup):
             and "open" not in attrs
             or attrs.get("aria-hidden", "").lower() == "true"
             or super().hidden(tag, attrs)
-            or _style(attrs).get("visibility") == "hidden"
+            or inline_style(attrs).get("visibility") == "hidden"
         )
 
     def visit(self, tag, attrs, line, node, scope):

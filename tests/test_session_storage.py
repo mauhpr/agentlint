@@ -10,6 +10,7 @@ from click.testing import CliRunner
 
 from agentlint import cli, session
 from agentlint.engine import Engine
+from agentlint.utils import storage
 
 
 def disk_full(*args, **kwargs):
@@ -26,18 +27,18 @@ def test_writer_never_damages_previous_snapshot_or_leaves_a_partial_file(
     path = session._session_path()
     old = path.read_bytes()
     if fault == "create":
-        monkeypatch.setattr(session.tempfile, "NamedTemporaryFile", disk_full)
+        monkeypatch.setattr(storage.tempfile, "NamedTemporaryFile", disk_full)
     elif fault in {"write", "flush"}:
-        original = session.tempfile.NamedTemporaryFile
+        original = storage.tempfile.NamedTemporaryFile
 
         def inject(*args, **kwargs):
             stream = original(*args, **kwargs)
             setattr(stream, fault, disk_full)
             return stream
 
-        monkeypatch.setattr(session.tempfile, "NamedTemporaryFile", inject)
+        monkeypatch.setattr(storage.tempfile, "NamedTemporaryFile", inject)
     else:
-        monkeypatch.setattr(session.os, "fsync" if fault == "sync" else "replace", disk_full)
+        monkeypatch.setattr(storage.os, "fsync" if fault == "sync" else "replace", disk_full)
     with pytest.raises(OSError, match="private OS detail"):
         session.save_session({"last": "partial"})
     assert path.read_bytes() == old

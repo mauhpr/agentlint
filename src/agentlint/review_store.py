@@ -33,22 +33,25 @@ def update(root: str, *, before: bool):
     """Serialize updates for sibling agents. Capture dirty paths once per session."""
     key = digest(root), digest(_session_key())
     now = time.time()
+    # On first use, collect Git state before opening the database so its schema
+    # and first review commit together. A sibling may still win the race below.
+    initial = None if _path().exists() else baseline(root, before=before)
     with _writer() as db:
         query = "SELECT data FROM reviews WHERE workspace=? AND session=? AND updated>?"
         args = (*key, now - _RETENTION)
         row = db.execute(query, args).fetchone()
-        if not row:
+        if not row and initial is None:
             # Git status can be slow. Release the writer while it runs, then
             # preserve any baseline and edits a sibling stored in the meantime.
             db.commit()
             initial = baseline(root, before=before)
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(query, args).fetchone()
-            if not row:
-                db.execute("DELETE FROM reviews WHERE updated<=?", (now - _RETENTION,))
-                db.execute(
-                    "INSERT INTO reviews VALUES (?,?,?,?,?)", (*key, now, json.dumps(initial), "{}")
-                )
+        if not row:
+            db.execute("DELETE FROM reviews WHERE updated<=?", (now - _RETENTION,))
+            db.execute(
+                "INSERT INTO reviews VALUES (?,?,?,?,?)", (*key, now, json.dumps(initial), "{}")
+            )
         data = json.loads(row[0]) if row else {}
         yield data
         db.execute(

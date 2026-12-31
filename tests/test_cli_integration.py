@@ -45,8 +45,7 @@ class TestCliIntegrationNoConfig:
 class TestCliIntegrationSubprocess:
     def test_command_zero_exit_no_violation(self, monkeypatch):
         monkeypatch.setattr(
-            subprocess,
-            "run",
+            "agentlint.offline.run_offline",
             lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout="ok", stderr=""),
         )
         rule = CliIntegration()
@@ -61,8 +60,7 @@ class TestCliIntegrationSubprocess:
 
     def test_command_nonzero_exit_creates_violation(self, monkeypatch):
         monkeypatch.setattr(
-            subprocess,
-            "run",
+            "agentlint.offline.run_offline",
             lambda *a, **kw: subprocess.CompletedProcess(
                 a[0], 1, stdout="error on line 5", stderr=""
             ),
@@ -87,8 +85,7 @@ class TestCliIntegrationSubprocess:
 
     def test_command_uses_stderr_when_stdout_empty(self, monkeypatch):
         monkeypatch.setattr(
-            subprocess,
-            "run",
+            "agentlint.offline.run_offline",
             lambda *a, **kw: subprocess.CompletedProcess(a[0], 1, stdout="", stderr="fatal error"),
         )
         rule = CliIntegration()
@@ -107,7 +104,7 @@ class TestCliIntegrationSubprocess:
         def _timeout(*a, **kw):
             raise subprocess.TimeoutExpired(cmd="slow", timeout=10)
 
-        monkeypatch.setattr(subprocess, "run", _timeout)
+        monkeypatch.setattr("agentlint.offline.run_offline", _timeout)
 
         rule = CliIntegration()
         ctx = _make_context(
@@ -129,7 +126,7 @@ class TestCliIntegrationSubprocess:
         def _not_found(*a, **kw):
             raise FileNotFoundError("No such file")
 
-        monkeypatch.setattr(subprocess, "run", _not_found)
+        monkeypatch.setattr("agentlint.offline.run_offline", _not_found)
 
         rule = CliIntegration()
         ctx = _make_context(
@@ -149,8 +146,7 @@ class TestCliIntegrationSubprocess:
     def test_exit_zero_with_stderr_still_passes(self, monkeypatch):
         """Some tools write warnings to stderr even on success."""
         monkeypatch.setattr(
-            subprocess,
-            "run",
+            "agentlint.offline.run_offline",
             lambda *a, **kw: subprocess.CompletedProcess(
                 a[0], 0, stdout="", stderr="warning: something"
             ),
@@ -168,8 +164,7 @@ class TestCliIntegrationSubprocess:
     def test_command_output_truncated(self, monkeypatch):
         long_output = "x" * 1000
         monkeypatch.setattr(
-            subprocess,
-            "run",
+            "agentlint.offline.run_offline",
             lambda *a, **kw: subprocess.CompletedProcess(a[0], 1, stdout=long_output, stderr=""),
         )
         rule = CliIntegration()
@@ -189,8 +184,7 @@ class TestCliIntegrationSubprocess:
 class TestCliIntegrationFilters:
     def _pass_subprocess(self, monkeypatch):
         monkeypatch.setattr(
-            subprocess,
-            "run",
+            "agentlint.offline.run_offline",
             lambda *a, **kw: subprocess.CompletedProcess(a[0], 1, stdout="fail", stderr=""),
         )
 
@@ -303,8 +297,7 @@ class TestCliIntegrationFilters:
 class TestCliIntegrationConfig:
     def _fail_subprocess(self, monkeypatch):
         monkeypatch.setattr(
-            subprocess,
-            "run",
+            "agentlint.offline.run_offline",
             lambda *a, **kw: subprocess.CompletedProcess(a[0], 1, stdout="err", stderr=""),
         )
 
@@ -366,7 +359,7 @@ class TestCliIntegrationConfig:
             captured_kwargs.update(kw)
             return subprocess.CompletedProcess(a[0], 0, stdout="", stderr="")
 
-        monkeypatch.setattr(subprocess, "run", _capture)
+        monkeypatch.setattr("agentlint.offline.run_offline", _capture)
 
         rule = CliIntegration()
         ctx = _make_context(
@@ -386,7 +379,7 @@ class TestCliIntegrationConfig:
             captured_kwargs.update(kw)
             return subprocess.CompletedProcess(a[0], 0, stdout="", stderr="")
 
-        monkeypatch.setattr(subprocess, "run", _capture)
+        monkeypatch.setattr("agentlint.offline.run_offline", _capture)
 
         rule = CliIntegration()
         ctx = _make_context(
@@ -413,7 +406,7 @@ class TestCliIntegrationConfig:
             call_count += 1
             return subprocess.CompletedProcess(a[0], 1, stdout=f"fail {call_count}", stderr="")
 
-        monkeypatch.setattr(subprocess, "run", _counting)
+        monkeypatch.setattr("agentlint.offline.run_offline", _counting)
 
         rule = CliIntegration()
         ctx = _make_context(
@@ -470,7 +463,7 @@ class TestCliIntegrationSecurity:
             captured_commands.append(a[0])
             return subprocess.CompletedProcess(a[0], 0, stdout="", stderr="")
 
-        monkeypatch.setattr(subprocess, "run", _capture)
+        monkeypatch.setattr("agentlint.offline.run_offline", _capture)
 
         rule = CliIntegration()
         ctx = _make_context(
@@ -501,7 +494,7 @@ class TestCliIntegrationSecurity:
             captured_kwargs.update(kw)
             return subprocess.CompletedProcess(a[0], 0, stdout="", stderr="")
 
-        monkeypatch.setattr(subprocess, "run", _capture)
+        monkeypatch.setattr("agentlint.offline.run_offline", _capture)
 
         rule = CliIntegration()
         ctx = _make_context(
@@ -524,7 +517,7 @@ class TestCliIntegrationGlobalDefaults:
             captured_kwargs.update(kw)
             return subprocess.CompletedProcess(a[0], 0, stdout="", stderr="")
 
-        monkeypatch.setattr(subprocess, "run", _capture)
+        monkeypatch.setattr("agentlint.offline.run_offline", _capture)
 
         rule = CliIntegration()
         config = {
@@ -544,7 +537,7 @@ class TestCliIntegrationGlobalDefaults:
             captured_kwargs.update(kw)
             return subprocess.CompletedProcess(a[0], 0, stdout="", stderr="")
 
-        monkeypatch.setattr(subprocess, "run", _capture)
+        monkeypatch.setattr("agentlint.offline.run_offline", _capture)
 
         rule = CliIntegration()
         config = {
@@ -559,8 +552,7 @@ class TestCliIntegrationGlobalDefaults:
 
     def test_global_diff_only_applied(self, monkeypatch):
         monkeypatch.setattr(
-            subprocess,
-            "run",
+            "agentlint.offline.run_offline",
             lambda *a, **kw: subprocess.CompletedProcess(
                 a[0], 1, stdout="app.py:5: E501", stderr=""
             ),
@@ -579,8 +571,7 @@ class TestCliIntegrationGlobalDefaults:
 
     def test_global_severity_applied(self, monkeypatch):
         monkeypatch.setattr(
-            subprocess,
-            "run",
+            "agentlint.offline.run_offline",
             lambda *a, **kw: subprocess.CompletedProcess(a[0], 1, stdout="err", stderr=""),
         )
         rule = CliIntegration()
@@ -596,8 +587,7 @@ class TestCliIntegrationGlobalDefaults:
 
     def test_global_max_output_applied(self, monkeypatch):
         monkeypatch.setattr(
-            subprocess,
-            "run",
+            "agentlint.offline.run_offline",
             lambda *a, **kw: subprocess.CompletedProcess(a[0], 1, stdout="x" * 200, stderr=""),
         )
         rule = CliIntegration()
@@ -634,8 +624,7 @@ class TestFilterDiffViolations:
 
     def test_stderr_tool_error_survives_filtered_stdout(self, monkeypatch):
         monkeypatch.setattr(
-            subprocess,
-            "run",
+            "agentlint.offline.run_offline",
             lambda *a, **kw: subprocess.CompletedProcess(
                 a[0],
                 2,
@@ -687,8 +676,7 @@ class TestFilterDiffViolations:
     def test_diff_only_false_shows_all(self, monkeypatch):
         """When diff_only is False, all output is shown."""
         monkeypatch.setattr(
-            subprocess,
-            "run",
+            "agentlint.offline.run_offline",
             lambda *a, **kw: subprocess.CompletedProcess(
                 a[0], 1, stdout="app.py:1: E501", stderr=""
             ),
@@ -732,8 +720,7 @@ class TestCliIntegrationAutoFix:
     def test_auto_fix_success_no_violation(self, monkeypatch):
         """auto-fix mode with exit 0 produces no violation."""
         monkeypatch.setattr(
-            subprocess,
-            "run",
+            "agentlint.offline.run_offline",
             lambda *a, **kw: subprocess.CompletedProcess(
                 a[0], 0, stdout="1 file reformatted", stderr=""
             ),
@@ -757,8 +744,7 @@ class TestCliIntegrationAutoFix:
     def test_auto_fix_failure_creates_violation(self, monkeypatch):
         """auto-fix mode with non-zero exit creates a violation."""
         monkeypatch.setattr(
-            subprocess,
-            "run",
+            "agentlint.offline.run_offline",
             lambda *a, **kw: subprocess.CompletedProcess(
                 a[0], 1, stdout="error: invalid syntax", stderr=""
             ),
@@ -788,7 +774,7 @@ class TestCliIntegrationAutoFix:
         def _timeout(*a, **kw):
             raise subprocess.TimeoutExpired(cmd="slow", timeout=10)
 
-        monkeypatch.setattr(subprocess, "run", _timeout)
+        monkeypatch.setattr("agentlint.offline.run_offline", _timeout)
 
         rule = CliIntegration()
         ctx = _make_context(
@@ -809,8 +795,7 @@ class TestCliIntegrationAutoFix:
     def test_default_mode_is_check(self, monkeypatch):
         """Without mode specified, behavior is normal check (not auto-fix)."""
         monkeypatch.setattr(
-            subprocess,
-            "run",
+            "agentlint.offline.run_offline",
             lambda *a, **kw: subprocess.CompletedProcess(a[0], 1, stdout="err", stderr=""),
         )
         rule = CliIntegration()
@@ -829,8 +814,7 @@ class TestCliIntegrationAutoFix:
         """auto-fix mode truncates long error output."""
         long_output = "x" * 1000
         monkeypatch.setattr(
-            subprocess,
-            "run",
+            "agentlint.offline.run_offline",
             lambda *a, **kw: subprocess.CompletedProcess(a[0], 1, stdout=long_output, stderr=""),
         )
         rule = CliIntegration()
@@ -851,8 +835,7 @@ class TestCliIntegrationDiffOnlyFiltering:
     def test_diff_only_suppresses_preexisting_violations(self, monkeypatch):
         """diff_only=True with no changed lines suppresses all violations."""
         monkeypatch.setattr(
-            subprocess,
-            "run",
+            "agentlint.offline.run_offline",
             lambda *a, **kw: subprocess.CompletedProcess(
                 a[0], 1, stdout="app.py:1: E501\napp.py:2: E502", stderr=""
             ),

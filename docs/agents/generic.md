@@ -73,7 +73,7 @@ With the default universal rules, you should see `{"blocked": true, "violations"
 - Exit 1 when any finding has `severity: "error"` (your integration should refuse the action); exit 0 for warnings and info only.
 - Exit 2 with a message on stderr for an invalid `agentlint.yml`.
 
-Each call updates the session state, recordings and (if enabled) the [AgentChute](../agentchute.md) queue, exactly like an agent hook. Run `agentlint report --adapter generic` at the end of a session for the summary.
+Each call updates the local session state and any enabled recordings, exactly like an agent hook. Run `agentlint report --adapter generic` at the end of a session for the summary.
 
 ## Python embedding
 
@@ -104,7 +104,7 @@ if result.is_blocking:
         print(v.to_dict())
 ```
 
-This path does not record heartbeats, sessions or AgentChute events. Load the config and rules once and reuse the engine across calls.
+This path does not record heartbeats or sessions. Load the config and rules once and reuse the engine across calls.
 
 ## Configuration notes
 

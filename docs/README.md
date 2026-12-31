@@ -128,7 +128,7 @@ Use project policy without turning normal development into a series of exception
 | `security` pack | Opt-in restrictions for shell file writes and network exfiltration patterns |
 | `autopilot` pack | Opt-in, experimental infrastructure and production checks |
 
-AgentLint includes 77 built-in rules in 8 packs. Some checks happen after edits or at session end; they cannot undo work. Feed-backed rules use optional cloud data. See the [rule reference](rules.md) for events, severities, examples, and options.
+AgentLint includes 77 built-in rules in 8 packs. Some checks happen after edits or at session end; they cannot undo work. Feed-backed rules require local snapshots. See the [rule reference](rules.md) for events, severities, examples, and options.
 
 ## Agents
 
@@ -161,7 +161,7 @@ AgentLint includes 77 built-in rules in 8 packs. Some checks happen after edits 
 - [Diagnostics](diagnostics.md) — check observation and investigate a finding
 - [CI](ci.md) — check file changes on pull requests
 - [MCP server](mcp.md) — check content, patches, and events on demand
-- [AgentChute](agentchute.md) — optional cloud features and what is sent
+- [Local execution and migration](agentchute.md) — offline requirements, legacy caches and queues
 - [CLI reference](cli.md) — generated command and option reference
 
 ## Extending AgentLint

@@ -88,4 +88,4 @@ See [monorepo configuration](../configuration.md#monorepos).
 
 Workspace policies depend on local configuration and hooks; they are not a tamper-proof sandbox.
 Use [CI checks](../ci.md) for repository changes and server-side branch protection for Git operations.
-For centrally distributed organization policy and team visibility, see [optional AgentChute](../agentchute.md).
+For previously distributed organization policies, see [local cache migration](../agentchute.md).

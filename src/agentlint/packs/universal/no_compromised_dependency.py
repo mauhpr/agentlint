@@ -1,34 +1,4 @@
-"""Rule: block install of dependencies on the compromised-packages deny list.
-
-Hybrid rule — first of the new architectural class introduced in Phase 17.
-The rule logic is fully open-source (you can read it right here) but the
-DATA it consults is a cloud-curated deny list of known-compromised
-packages, refreshed every 24 hours from AgentChute's API.
-
-Self-degrading: if AgentChute is not configured, the rule is a
-silent no-op. The OSS user gets the existing ``dependency-hygiene``
-warning either way; only AgentChute-licensed teams get the deny-list
-augmentation.
-
-Sourcing of the deny list:
-    The AgentChute team maintains a curated registry of NPM, PyPI, and
-    RubyGems packages that have been compromised by recent supply-chain
-    attacks (Sha1-Hulud, Checkmarx wave, etc.) — sourced from public
-    advisories, the security-research community, and the AgentChute
-    incident DB. The list is republished hourly.
-
-Why this is a hybrid rule instead of pure-OSS:
-    A static "list of bad packages" hard-coded in OSS would be stale
-    within hours of the next supply-chain attack. The deny list MUST
-    update faster than monthly OSS releases. Continuous freshness is the
-    moat — see Phase 17 of the strategy plan.
-
-Why this is a hybrid rule instead of pure-cloud:
-    Static rules at lint time are 10ms. A round-trip API call would add
-    50–500ms to every Bash invocation, breaking the ergonomic contract
-    of AgentLint OSS. Local cache-with-stale-fallback gives us 10ms hot
-    path AND fresh data within 24h of upstream changes.
-"""
+"""Check package installations against the last local deny list."""
 
 from __future__ import annotations
 
@@ -71,19 +41,11 @@ def _extract_packages(command: str) -> list[str]:
 
 
 class NoCompromisedDependency(Rule):
-    """Block install of dependencies on the AgentChute deny list.
-
-    Cloud-augmented: requires AGENTCHUTE_LICENSE_KEY to be set for
-    the deny list to be consulted. Without it, this rule is a no-op
-    (the existing ``dependency-hygiene`` rule still warns about ad-hoc
-    installs separately).
-    """
+    """The dependency-hygiene rule still applies when no feed is available."""
 
     id = "no-compromised-dependency"
     description = (
-        "Blocks install of packages on the AgentChute cloud-curated "
-        "compromised-packages deny list. Self-degrades to no-op when "
-        "AgentChute is not configured."
+        "Blocks installation of packages listed in the local compromised-packages snapshot."
     )
     severity = Severity.ERROR
     events = [HookEvent.PRE_TOOL_USE]

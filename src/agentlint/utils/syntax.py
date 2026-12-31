@@ -1,14 +1,20 @@
 """Tree-sitter languages shared by syntax-aware rules. Parsers stay local to each scan."""
 
+from __future__ import annotations
+
 import re
 from collections.abc import Iterator
 from functools import cache
+from typing import TYPE_CHECKING
 
-from tree_sitter import Language, Node, Parser
+if TYPE_CHECKING:
+    from tree_sitter import Language, Node
 
 
 @cache
 def language(suffix: str) -> Language:
+    from tree_sitter import Language
+
     if suffix == ".kt":
         import tree_sitter_kotlin as kotlin
 
@@ -27,6 +33,8 @@ def language(suffix: str) -> Language:
 
 
 def parse(content: str, suffix: str) -> Node:
+    from tree_sitter import Parser
+
     parser = Parser(language(suffix))
     source = content.encode()
     root = parser.parse(source).root_node

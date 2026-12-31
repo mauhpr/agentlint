@@ -67,6 +67,45 @@ def canonical_tool_call(adapter, tool_name: str, tool_input: dict) -> tuple[str,
     return canonical, translated
 
 
+def exit_status(tool_response: object) -> int | None:
+    """Extract an exit status from a hook payload's tool response, if present."""
+    if not isinstance(tool_response, dict):
+        return None
+    for key in ("exit_code", "exitCode", "returncode", "return_code", "exit_status"):
+        value = tool_response.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return None
+
+
+def outcome(*, failed_event: bool, tool_response: object) -> str:
+    """Report observed completion or an explicit pending/unknown host state."""
+    if failed_event:
+        return "failed"
+    status = exit_status(tool_response)
+    if status is not None and status != 0:
+        return "failed"
+    if isinstance(tool_response, dict):
+        host_status = tool_response.get("status")
+        if (
+            host_status in ("failed", "cancelled", "declined", "interrupted", "timed_out")
+            or tool_response.get("error")
+            or tool_response.get("isError") is True
+            or tool_response.get("is_error") is True
+            or tool_response.get("success") is False
+            or tool_response.get("interrupted") is True
+            or tool_response.get("timed_out") is True
+        ):
+            return "failed"
+        if host_status in ("awaiting_approval", "running", "unknown"):
+            return host_status
+    if status is None:
+        if isinstance(tool_response, dict) and tool_response.get("session_id") is not None:
+            return "running"
+        return "completed"
+    return "passed"
+
+
 def activity_payload(
     adapter,
     raw: dict,

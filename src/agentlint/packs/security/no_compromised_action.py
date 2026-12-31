@@ -146,9 +146,7 @@ class NoCompromisedAction(Rule):
 
     id = "no-compromised-action"
     description = (
-        "Blocks GitHub Actions `uses: <owner/repo>@<ref>` in workflow "
-        "files when the action has open GHSA advisories. Self-degrades "
-        "to no-op when AgentChute is not configured."
+        "Checks GitHub Actions workflow references against locally cached GHSA advisories."
     )
     severity = Severity.ERROR
     events = [HookEvent.PRE_TOOL_USE]

@@ -7,6 +7,8 @@ import os
 import subprocess
 import tempfile
 import tomllib
+import zipfile
+from email.parser import BytesParser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,6 +22,18 @@ def main() -> None:
     version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
     if not wheel.is_file() or wheel.name != f"agentlint-{version}-py3-none-any.whl":
         parser.error(f"Expected the AgentLint {version} wheel")
+
+    with zipfile.ZipFile(wheel) as package:
+        for name in package.namelist():
+            if name.startswith("integrations/") or name in {
+                "agentlint/agentchute/client.py",
+                "agentlint/agentchute/sync.py",
+            }:
+                raise SystemExit(f"Unexpected connected integration in wheel: {name}")
+        metadata = BytesParser().parsebytes(package.read(f"agentlint-{version}.dist-info/METADATA"))
+        for requirement in metadata.get_all("Requires-Dist", []):
+            if requirement.startswith(("requests", "httpx")) and "extra ==" not in requirement:
+                raise SystemExit("Unexpected mandatory HTTP client in wheel")
 
     with tempfile.TemporaryDirectory(prefix="agentlint-wheel-") as directory:
         environment = Path(directory) / "venv"
@@ -114,6 +128,10 @@ def main() -> None:
                 "tests/test_adapter_parity.py",
                 "tests/test_embedded_calls.py",
                 "tests/test_scope_regressions.py",
+                "tests/test_offline.py",
+                "tests/test_offline_hooks.py",
+                "tests/test_extension_runtime.py",
+                "tests/test_local_git.py",
                 "tests/test_patch_sizes.py",
                 "tests/test_shell_inputs.py",
                 "tests/test_diagnostic_samples.py",

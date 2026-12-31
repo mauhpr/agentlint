@@ -18,6 +18,39 @@ from tests.test_reliable_evaluation import scan
 
 
 class TestExternalInputs(GitRepo):
+    @pytest.mark.parametrize("required", [True, False])
+    def test_no_unrestricted_fallback_when_offline_launcher_fails(
+        self, tmp_path, required, monkeypatch
+    ):
+        from agentlint.offline import OfflineUnavailable
+
+        spec = {
+            "name": "local-policy",
+            "command": "python3 checker.py",
+            "glob": "input.txt",
+            "required": required,
+        }
+        self._run_ci(
+            tmp_path,
+            files={"checker.py": "from pathlib import Path\nPath('ran').touch()\n"},
+            config=json.dumps(
+                {"packs": ["universal"], "rules": {"cli-integration": {"commands": [spec]}}}
+            ),
+        )
+        (tmp_path / "input.txt").write_text("offline")
+        self.git(tmp_path, "add", "input.txt")
+
+        def unavailable(*args, **kwargs):
+            raise OfflineUnavailable("Offline execution unavailable on this host")
+
+        monkeypatch.setattr("agentlint.offline.run_offline", unavailable)
+        data = scan(tmp_path, "--staged", exit_code=int(required))
+        assert data["status"] == "incomplete"
+        [check] = data["external_checks"]
+        assert check["status"] == "error" and check["network"] == "unavailable"
+        assert "Offline execution unavailable" in check["reason"]
+        assert not (tmp_path / "ran").exists()
+
     def test_policy_sources_list_layers_without_their_contents(self, tmp_path, monkeypatch):
         repo = tmp_path / "repo"
         repo.mkdir()
@@ -84,6 +117,7 @@ rules:
             "file_path": name,
             "input": source,
             "status": "passed",
+            "network": "denied",
             "required": False,
         }
         assert both["input"] == f"{source}+checkout"
@@ -251,7 +285,7 @@ def test_unavailable_snapshot_never_falls_back_to_checkout(tmp_path, monkeypatch
         assert inputs[0].read_bytes() == b"staged" and inputs[0].stat().st_mode & 0o222 == 0
         raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
 
-    monkeypatch.setattr(subprocess, "run", timeout)
+    monkeypatch.setattr("agentlint.offline.run_offline", timeout)
     [issue] = CliIntegration().evaluate(context)
     assert issue.severity.is_blocking
     [report] = scan.external_checks
@@ -485,3 +519,23 @@ rules:
     repo.git(tmp_path, "rm", "cache/item")
     data = scan(tmp_path, "--staged", "--require-complete")
     assert data["files_deleted"] == 1 and not data["external_checks"]
+
+
+def test_optional_live_command_reports_missing_isolation(tmp_path, monkeypatch):
+    from agentlint.offline import OfflineUnavailable
+
+    def unavailable(*args, **kwargs):
+        raise OfflineUnavailable("Offline execution unavailable on this host")
+
+    monkeypatch.setattr("agentlint.offline.run_offline", unavailable)
+    checker = {"name": "local", "command": "python checker.py {file.path}"}
+    context = RuleContext(
+        HookEvent.POST_TOOL_USE,
+        "Write",
+        {"file_path": str(tmp_path / "item.py"), "content": "pass"},
+        str(tmp_path),
+        config={"cli-integration": {"commands": [checker]}},
+    )
+    [notice] = CliIntegration().evaluate(context)
+    assert notice.rule_id == "cli-integration/local"
+    assert "Offline execution unavailable" in notice.message

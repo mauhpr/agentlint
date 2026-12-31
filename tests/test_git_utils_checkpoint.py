@@ -54,7 +54,7 @@ class TestGitHasChanges:
 
 
 class TestGitStashPush:
-    @patch("agentlint.utils.git.subprocess.run")
+    @patch("agentlint.utils.git.run_offline")
     def test_returns_true_on_success(self, mock_run):
         mock_run.return_value = MagicMock(returncode=0, stdout="Saved working directory\n")
         assert git_stash_push("/tmp/project", "test-msg") is True
@@ -63,27 +63,27 @@ class TestGitStashPush:
         assert "stash" in args
         assert "test-msg" in args
 
-    @patch("agentlint.utils.git.subprocess.run")
+    @patch("agentlint.utils.git.run_offline")
     def test_returns_false_on_no_changes(self, mock_run):
         mock_run.return_value = MagicMock(returncode=0, stdout="No local changes to save\n")
         assert git_stash_push("/tmp/project", "test-msg") is False
 
-    @patch("agentlint.utils.git.subprocess.run")
+    @patch("agentlint.utils.git.run_offline")
     def test_returns_false_on_failure(self, mock_run):
         mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="error")
         assert git_stash_push("/tmp/project", "test-msg") is False
 
-    @patch("agentlint.utils.git.subprocess.run", side_effect=FileNotFoundError)
+    @patch("agentlint.utils.git.run_offline", side_effect=FileNotFoundError)
     def test_returns_false_when_git_not_installed(self, mock_run):
         assert git_stash_push("/tmp/project", "test-msg") is False
 
-    @patch("agentlint.utils.git.subprocess.run", side_effect=subprocess.TimeoutExpired("git", 5))
+    @patch("agentlint.utils.git.run_offline", side_effect=subprocess.TimeoutExpired("git", 5))
     def test_returns_false_on_timeout(self, mock_run):
         assert git_stash_push("/tmp/project", "test-msg") is False
 
 
 class TestGitCleanStashes:
-    @patch("agentlint.utils.git.subprocess.run")
+    @patch("agentlint.utils.git.run_offline")
     def test_removes_old_stashes(self, mock_run):
         import time
 
@@ -105,7 +105,7 @@ class TestGitCleanStashes:
         result = git_clean_stashes("/tmp/project", "agentlint-checkpoint", 24)
         assert result == 1
 
-    @patch("agentlint.utils.git.subprocess.run")
+    @patch("agentlint.utils.git.run_offline")
     def test_keeps_recent_stashes(self, mock_run):
         import time
 
@@ -125,7 +125,7 @@ class TestGitCleanStashes:
         result = git_clean_stashes("/tmp/project", "agentlint-checkpoint", 24)
         assert result == 0
 
-    @patch("agentlint.utils.git.subprocess.run")
+    @patch("agentlint.utils.git.run_offline")
     def test_returns_zero_on_no_matching_stashes(self, mock_run):
         mock_run.return_value = MagicMock(
             returncode=0,
@@ -134,24 +134,24 @@ class TestGitCleanStashes:
         result = git_clean_stashes("/tmp/project", "agentlint-checkpoint", 24)
         assert result == 0
 
-    @patch("agentlint.utils.git.subprocess.run")
+    @patch("agentlint.utils.git.run_offline")
     def test_returns_zero_on_empty_stash_list(self, mock_run):
         mock_run.return_value = MagicMock(returncode=0, stdout="")
         result = git_clean_stashes("/tmp/project", "agentlint-checkpoint", 24)
         assert result == 0
 
-    @patch("agentlint.utils.git.subprocess.run")
+    @patch("agentlint.utils.git.run_offline")
     def test_returns_zero_on_git_error(self, mock_run):
         mock_run.return_value = MagicMock(returncode=128, stdout="")
         result = git_clean_stashes("/tmp/project", "agentlint-checkpoint", 24)
         assert result == 0
 
-    @patch("agentlint.utils.git.subprocess.run", side_effect=FileNotFoundError)
+    @patch("agentlint.utils.git.run_offline", side_effect=FileNotFoundError)
     def test_returns_zero_when_git_not_installed(self, mock_run):
         result = git_clean_stashes("/tmp/project", "agentlint-checkpoint", 24)
         assert result == 0
 
-    @patch("agentlint.utils.git.subprocess.run")
+    @patch("agentlint.utils.git.run_offline")
     def test_skips_malformed_stash_lines(self, mock_run):
         """Malformed stash line (no index) should be skipped gracefully."""
 
@@ -167,7 +167,7 @@ class TestGitCleanStashes:
         result = git_clean_stashes("/tmp/project", "agentlint-checkpoint", 24)
         assert result == 0
 
-    @patch("agentlint.utils.git.subprocess.run")
+    @patch("agentlint.utils.git.run_offline")
     def test_skips_stash_when_log_fails(self, mock_run):
         """If git log for a stash timestamp returns non-zero, skip that stash."""
 
@@ -185,7 +185,7 @@ class TestGitCleanStashes:
         result = git_clean_stashes("/tmp/project", "agentlint-checkpoint", 24)
         assert result == 0
 
-    @patch("agentlint.utils.git.subprocess.run")
+    @patch("agentlint.utils.git.run_offline")
     def test_handles_timeout_during_stash_cleanup(self, mock_run):
         """Timeout during per-stash git log should be caught gracefully."""
         call_count = 0
@@ -281,3 +281,16 @@ class TestGitCheckpointIntegration:
 
     def test_is_git_repo_on_non_git_dir(self, tmp_path):
         assert is_git_repo(str(tmp_path)) is False
+
+
+def test_retention_never_retries_without_the_offline_boundary(tmp_path):
+    import pytest
+
+    from agentlint.offline import OfflineUnavailable
+
+    recent = subprocess.CompletedProcess([], 0, "stash@{0}: On main: fixture\n")
+    for replies in ([OfflineUnavailable()], [recent, OfflineUnavailable()]):
+        with patch("agentlint.utils.git.run_offline", side_effect=replies) as launcher:
+            with pytest.raises(OfflineUnavailable):
+                git_clean_stashes(str(tmp_path), "fixture", 2)
+            assert launcher.call_count == len(replies)

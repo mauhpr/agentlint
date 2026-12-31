@@ -72,6 +72,8 @@ class TestStatusField:
         assert len(violations) == 1
         assert violations[0].severity.value == "error"
         assert "exceeded" in violations[0].message.lower()
+        assert "cached" in violations[0].message.lower()
+        assert "will be billed" not in violations[0].message.lower()
         assert "app.agentchute.com" in violations[0].suggestion
 
     def test_status_warning_fires_warning(self):

@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import re
 
-from agentlint.models import Violation
+from agentlint.core.analysis import Certainty
+from agentlint.models import Severity, Violation
 
 _IGNORE_FILE_RE = re.compile(r"#\s*agentlint:ignore-file")
 # Match ``# agentlint:ignore <rule-id>`` with an OPTIONAL trailing
@@ -75,10 +76,17 @@ def filter_inline_ignores(
     if not file_content or not violations:
         return violations
 
-    protected = [v for v in violations if v.rule_id in (required_rules or [])]
+    # A source directive cannot certify an incomplete check.
+    required = set(required_rules or ())
+    required.update(
+        v.rule_id
+        for v in violations
+        if v.severity == Severity.ERROR and v.certainty is Certainty.UNKNOWN
+    )
+    protected = [v for v in violations if v.rule_id in required]
     if protected:
         return protected + filter_inline_ignores(
-            [v for v in violations if v.rule_id not in (required_rules or [])],
+            [v for v in violations if v.rule_id not in required],
             file_content,
             file_path,
             session_state,

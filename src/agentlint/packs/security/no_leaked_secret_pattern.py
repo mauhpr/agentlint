@@ -73,11 +73,7 @@ class NoLeakedSecretPattern(Rule):
     """
 
     id = "no-leaked-secret-pattern"
-    description = (
-        "Blocks writes that contain leaked-secret patterns from the "
-        "AgentChute cloud-curated gitleaks ruleset. Self-degrades to "
-        "no-op when AgentChute is not configured."
-    )
+    description = "Blocks writes matching locally cached gitleaks patterns."
     severity = Severity.ERROR
     events = [HookEvent.PRE_TOOL_USE]
     pack = "security"

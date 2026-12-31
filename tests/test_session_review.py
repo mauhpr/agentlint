@@ -354,6 +354,24 @@ def test_report_does_not_create_a_database_and_errors_are_explicit(repo, monkeyp
     assert "deny" in hook(repo, "PreToolUse", "Bash", dict(command="cp source.py output.py"))
 
 
+def test_first_baseline_and_review_are_committed_once(repo, monkeypatch):
+    statements = []
+    connect = review_store.sqlite3.connect
+
+    def trace(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        db.set_trace_callback(statements.append)
+        return db
+
+    monkeypatch.setattr(review_store.sqlite3, "connect", trace)
+    monkeypatch.setenv("AGENTLINT_SESSION_ID", "first")
+    with review_store.update(str(repo), before=True) as data:
+        data["hooks"] = 1
+    assert statements.count("COMMIT") == 1
+    scope, saved = review_store.read(str(repo), session_id="first")
+    assert scope.status == "complete" and saved == {"hooks": 1}
+
+
 def test_overlapping_writers_serialize_and_baseline_once(repo, monkeypatch):
     monkeypatch.setenv("AGENTLINT_SESSION_ID", "shared")
 

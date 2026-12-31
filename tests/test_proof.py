@@ -59,6 +59,20 @@ def explain(repo, command=CHECK, *args):
     return next(s for s in data["suites"] if s["command"] == command)
 
 
+def test_verify_runs_with_direct_network_access_denied(repo):
+    (repo / "api" / "test.py").write_text(
+        "import socket\n"
+        "try:\n"
+        "    with socket.socket() as s: s.bind(('127.0.0.1', 0))\n"
+        "except PermissionError:\n"
+        "    print('1 passed in 0.2s')\n"
+        "else:\n"
+        "    raise SystemExit(9)\n"
+    )
+    assert "Verified" in verify(repo)
+    assert explain(repo)["status"] == "verified"
+
+
 def test_plain_terminal_entry_and_input_binding(repo):
     assert explain(repo)["reason"] == "unobserved"
     assert "passed" in verify(repo)
@@ -263,14 +277,11 @@ def test_failed_launch_and_an_unobserved_partial_run(repo, monkeypatch):
     verify(repo)
     import agentlint.verification as verification
 
-    real = verification.subprocess.Popen
-
     def unavailable(args, *a, **kw):
-        if tuple(args) == tuple(shlex.split(CHECK)):
-            raise FileNotFoundError
-        return real(args, *a, **kw)
+        assert tuple(args) == tuple(shlex.split(CHECK))
+        raise FileNotFoundError
 
-    monkeypatch.setattr(verification.subprocess, "Popen", unavailable)
+    monkeypatch.setattr(verification.offline, "popen_offline", unavailable)
     verify(repo, code=1)
     assert explain(repo)["reason"] == "unknown"
     assert not find_receipts(str(repo))

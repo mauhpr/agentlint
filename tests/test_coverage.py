@@ -205,10 +205,8 @@ def test_formatter_shows_file_and_line():
     assert "  File: a.py:3" in lines and "  File: b.py" in lines
 
 
-def test_degraded_cloud_is_unmistakable_in_status_and_doctor(tmp_path, monkeypatch):
+def test_old_queue_history_and_enforced_guards_are_separate(tmp_path, monkeypatch):
     import time
-
-    from agentlint.agentchute import queue
 
     monkeypatch.setenv("AGENTCHUTE_ENABLED", "true")
     monkeypatch.setenv("AGENTCHUTE_LICENSE_KEY", "ac_team_test_x")
@@ -221,25 +219,17 @@ def test_degraded_cloud_is_unmistakable_in_status_and_doctor(tmp_path, monkeypat
             for i in range(5)
         )
     )
-    queue._record_failure(outcome="rate_limited", http_status=429, retry_after=900)
+    (qdir / "health.json").write_text('{"last_http_status":429,"failures":1}')
     ws = tmp_path / "agentlint.yml"
     ws.write_text("workspace:\n  required_rules: [no-secrets]\npacks: [universal]\n")
     monkeypatch.setenv("AGENTLINT_WORKSPACE_CONFIG", str(ws))
 
-    from agentlint.agentchute.policy import PolicyRefreshResult
-
-    refresh = []
-
-    def fake_refresh():
-        refresh.append(1)
-        return PolicyRefreshResult(ok=False, error="HTTP 429")
-
-    monkeypatch.setattr("agentlint.agentchute.policy.refresh_policy", fake_refresh)
-    out = CliRunner().invoke(main, ["status", "--project-dir", str(tmp_path)]).output
-    assert "AgentChute: degraded" in out
+    out = (
+        CliRunner().invoke(main, ["status", "--diagnostics", "--project-dir", str(tmp_path)]).output
+    )
+    assert "AgentChute: off" in out
     assert "Events queued: 5 pending / 5 total, oldest 3d old" in out
-    assert "next attempt in 1" in out  # ~15m
-    assert "delivery failing (rate_limited, HTTP 429)" in out
+    assert "next attempt" not in out and "delivery failing" not in out
     assert "no cached organization policy" in out
     assert "Still enforced locally:" in out
     assert "required workspace rules: no-secrets" in out
@@ -247,13 +237,11 @@ def test_degraded_cloud_is_unmistakable_in_status_and_doctor(tmp_path, monkeypat
     assert f"Workspace layer: {ws}" in out
 
     doc = CliRunner().invoke(main, ["doctor", "--project-dir", str(tmp_path)]).output
-    assert "!!  AgentChute: degraded (5 pending, oldest 3d" in doc
+    assert "5 undelivered event(s)" in doc
     assert "Still enforced locally:" in doc
-    assert refresh == []  # doctor is read-only without --online/--fix
     online = CliRunner().invoke(main, ["doctor", "--online", "--project-dir", str(tmp_path)])
-    assert online.exit_code == 0, online.output
-    assert refresh == [1]
-    assert "Cloud policy: HTTP 429" in online.output
+    assert online.exit_code == 2 and "local-only" in online.output
+    assert len((qdir / "queue.jsonl").read_text().splitlines()) == 5
 
 
 def test_check_patch_reports_config_errors(tmp_path):
@@ -266,18 +254,15 @@ def test_check_patch_reports_config_errors(tmp_path):
 
 
 def test_disabled_cloud_backlog_is_a_note_not_degraded(tmp_path, monkeypatch):
-    from agentlint.agentchute import queue
-
     qdir = Path(os.environ["AGENTLINT_AGENTCHUTE_QUEUE_DIR"])
     qdir.mkdir(parents=True)
     (qdir / "queue.jsonl").write_text(
         json.dumps({"event_id": "1", "queued_at": 1.0, "event": {}}) + "\n"
     )
-    queue._record_failure(outcome="rate_limited", http_status=429)
     out = CliRunner().invoke(main, ["status", "--project-dir", str(tmp_path)]).output
     assert "AgentChute: off" in out
     assert "degraded" not in out and "consecutive failure" not in out
-    assert "1 retained undelivered event(s)" in out and "not being sent" in out
+    assert "1 retained undelivered event(s)" in out and "No uploads" in out
     doc = CliRunner().invoke(main, ["doctor", "--project-dir", str(tmp_path)]).output
     assert "..  AgentChute: 1 undelivered event(s) remain" in doc
 

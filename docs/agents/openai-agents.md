@@ -111,7 +111,7 @@ Tool guardrails only run for function tools and local MCP server tools. Hosted t
 ## Configuration notes
 
 - Project directory: the `project_dir` argument, then `AGENTLINT_PROJECT_DIR`, then `OPENAI_PROJECT_DIR`, then the current directory.
-- `evaluate_tool_call` loads config and rules on every call and does not keep session state, record events or upload to [AgentChute](../agentchute.md).
+- `evaluate_tool_call` loads config and rules on every call and does not keep session state or record events.
 - For a lower-level API, see the Python embedding example in [Generic integration](generic.md#python-embedding).
 
 ## Uninstall
