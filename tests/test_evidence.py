@@ -121,8 +121,9 @@ def test_pipefail_test_log_produces_receipt(tmp_path):
         ({"exitCode": 1}, False, "failed"),
         ({"returncode": 2}, False, "failed"),
         ({"stdout": "ok"}, False, "completed"),
+        ({"exit_code": None, "session_id": 42}, False, "running"),
         (None, False, "completed"),
-        ({"exit_code": True}, False, "completed"),
+        ({"exit_code": True}, False, "unknown"),
         ({"exit_code": 0}, True, "failed"),
     ],
 )

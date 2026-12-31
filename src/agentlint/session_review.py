@@ -45,6 +45,7 @@ def _file_updates(data, root, context, checks, rules, actor, call, blocked):
                 continue
             if key in writes or len(writes) < MAX_PATHS:
                 writes[key] = stamp
+                data.setdefault("write_actors", {})[key] = actor
             else:
                 data["paths_truncated"] = True
             if preview and prior and prior["preview"] == preview:
@@ -181,3 +182,71 @@ def summarize(scope: Scope, data: dict) -> dict:
         estimated_seconds=round(measured / 1000 + sum(seconds), 3),
         events=events,
     )
+
+
+def attribution(
+    root: str,
+    session: str,
+    paths: list[str],
+    *,
+    platform: str | None = None,
+    agent: str | None = None,
+    aligned: bool = True,
+    committed: bool = False,
+) -> dict:
+    """Describe observed completions for these paths, never infer authorship or proof."""
+    from pathlib import Path
+
+    from agentlint.review_store import read
+
+    review = read(root, session_id=session, platform=platform)
+    groups = {
+        name: []
+        for name in ("observed", "other_agent", "unknown_agent", "preexisting", "unattributed")
+    }
+    summary = dict(status="unavailable", paths=groups, agent_selected=bool(agent))
+    if not review:
+        groups["unattributed"] = paths
+        return summary
+
+    scope, data = review
+    selected = digest(agent) if agent else None
+    unknown = digest("")
+    actors = data.get("write_actors", {})
+    for name in paths:
+        absolute = Path(root, name)
+        key = digest(str(absolute))
+        if not aligned:
+            label = "unattributed"
+        elif committed:
+            # A clean commit drops the file from Git status. Never attribute a
+            # historical absence using a matching "missing" sentinel alone.
+            stamp = scope.writes.get(key)
+            label = (
+                "session"
+                if stamp and stamp != "missing" and stamp == file_stamp(absolute)
+                else "unattributed"
+            )
+        else:
+            label = scope.label(name)
+        if label == "session":
+            actor = actors.get(key)
+            if selected and actor in (None, unknown):
+                label = "unknown_agent"
+            elif selected and actor != selected:
+                label = "other_agent"
+            else:
+                label = "observed"
+        groups[label].append(name)
+
+    stats = summarize(scope, data)
+    summary.update(
+        status="available" if aligned else "snapshot_mismatch",
+        baseline=scope.status,
+        truncated=stats["files"]["writes_truncated"],
+        interventions=stats["interventions"],
+        outcomes=stats["outcomes"],
+        no_longer_reported=stats["no_longer_reported"],
+        tests=stats["tests"],
+    )
+    return summary

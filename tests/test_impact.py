@@ -254,12 +254,20 @@ def test_multi_agent_ownership_and_unavailable_trees(repo, monkeypatch):
 
 def test_no_verification_suggestion_on_wrong_checkout(repo):
     earlier = commit(repo)
+    hook(repo, CHECK, event="PreToolUse")
+    hook(repo, CHECK)
     commit(repo, value="newer")
     flags = ["--diff", f"{earlier}~...{earlier}"]
     reviewed = impact(repo, *flags)
     assert not reviewed["checkout_matches"] and reviewed["next_command"] is None
     assert "Checkout differs" in invoke(repo, "impact", *flags)
-    assert reviewed["requirements"][0]["checks"][0]["reason"] == "other_revision"
+    check = reviewed["requirements"][0]["checks"][0]
+    assert check["reason"] == "other_revision" and check["proof"] is None
+    assert check["observation"]["revision"] == earlier
+    assert check["observation"]["result"] == "passed"
+    assert reviewed["readiness"]["local_evidence"] == "incomplete"
+    other = impact(repo, *flags, "--session-id", "elsewhere")
+    assert not other["readiness"]["observations"]
 
 
 def test_ordered_stack_forecasts_use_both_sides_of_a_rename(repo):
@@ -350,3 +358,245 @@ def test_works_with_manual_checks_alone_and_no_project_map(repo):
     assert data["missing"] == ["review"] and not data["next_command"]
     assert data["components"] == ["."]
     assert "No exact suites" in invoke(repo, "evidence", "--explain")
+
+
+def test_impact_groups_origins_and_counts_reused_job_successes(repo):
+    from tests.test_history import job, page
+
+    base = git(repo, "rev-parse", "HEAD")
+    mid = commit(repo, value="".join(f"x{i} = {i}\n" for i in range(400)))
+    tip = commit(repo, value="".join(f"x{i} = {i}\n" for i in range(620)))
+    flags = ["--diff", f"{base}...HEAD", "--stack-parent", mid]
+    scan = repo.parent / "ci.json"
+    scan.write_text(invoke(repo, "ci", "--format", "json", *flags))
+    jobs = repo.parent / "records.json"
+    prior = job(head_sha=tip)
+    jobs.write_text(json.dumps(page(prior, dict(prior, id=2, run_attempt=2))))
+    args = [*flags, "--ci-report", str(scan), "--jobs", str(jobs)]
+    output = invoke(repo, "impact", *args)
+    assert "Review 2" in output and "combined 620" in output
+    assert "carried from job 1 · 0s additional" in output
+    assert "billing unknown" in output
+    data = impact(repo, *args)
+    assert (
+        data["ci"]["finding_origins"]
+        == json.loads(scan.read_text())["review_scope"]["stack"]["finding_origins"]
+    )
+    assert "#1 " in invoke(repo, "ci", *flags)
+
+
+def test_estimates_add_runner_time_without_implying_billing(repo):
+    base = git(repo, "rev-parse", "HEAD")
+    mid = commit(repo)
+    tip = commit(repo, value="x = 2")
+    data = forecast(base, tip, ["api/a.py"])
+    data["jobs"][0]["estimate"] = dict(runner_seconds=[3, 6], currency="USD", minor_units=[1, 2])
+    data["jobs"][1]["estimate"] = dict(runner_seconds=[8, 9], currency="USD", minor_units=[4, 8])
+    plan = repo.parent / "plan.json"
+    args = ["--diff", base + "...HEAD", "--forecast", str(plan)]
+    plan.write_text(json.dumps(data))
+    sizes = impact(repo, *args)["forecast"]["estimates"]
+    assert sizes["ready"] == dict(runner_seconds=[11, 15], currency="USD", minor_units=[5, 10])
+    assert sizes["draft"] == data["jobs"][0]["estimate"]
+    text = invoke(repo, "impact", *args)
+    assert "11–15 runner seconds" in text and "5–10 USD minor units" in text
+    data["jobs"][1]["estimate"]["currency"] = "EUR"
+    plan.write_text(json.dumps(data))
+    assert impact(repo, *args)["forecast"]["estimates"]["ready"] == {"runner_seconds": [11, 15]}
+    del data["jobs"][1]["estimate"]
+    plan.write_text(json.dumps([dict(data, tip=mid), dict(data, base=mid)]))
+    multi = [*args, "--stack-parent", mid]
+    impact_plan = impact(repo, *multi)["forecast"]
+    assert not impact_plan["estimates"]["ready"]
+    assert impact_plan["estimates"]["draft"]["runner_seconds"] == [6, 12]
+    assert "price unknown" in invoke(repo, "impact", *multi)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        {},
+        "cheap",
+        {"minor_units": [1, 2]},
+        {"currency": "USD"},
+        {"runner_seconds": [1, 0]},
+        {"runner_seconds": [True, 4]},
+        {"minor_units": [-1, 2], "currency": "USD"},
+        {"minor_units": [1.5, 2], "currency": "USD"},
+        {"minor_units": [1, 2], "currency": "usd"},
+        {"runner_seconds": [3]},
+        {"unknown": "ignored"},
+        {"runner_seconds": "0"},
+    ],
+)
+def test_invalid_estimates_never_silently_become_free(value):
+    from agentlint.forecast import forecast as validate
+
+    data = forecast("base", "tip", ["path"])
+    data["jobs"][0]["estimate"] = value
+    with pytest.raises(ValueError, match="forecast"):
+        validate(data, "base", "tip", ["path"])
+
+
+def test_required_command_takes_priority_and_repeated_receipts_count_once(repo):
+    policy = yaml.safe_load((repo / "agentlint.yml").read_text())
+    policy["evidence"]["suites"].reverse()
+    rule = policy["evidence"]["requirements"][0]
+    rule.update(critical=True)
+    policy["evidence"]["requirements"].append(dict(rule, name="second"))
+    (repo / "agentlint.yml").write_text(yaml.safe_dump(policy))
+    commit(repo)
+    flags = ["--diff", "HEAD~...HEAD"]
+    pending = impact(repo, *flags)
+    assert pending["next_command"] == CHECK
+    assert pending["readiness"]["missing_critical"] == ["recovery", "second"]
+    assert "Critical evidence outstanding" in invoke(repo, "impact", *flags)
+    verify(repo)
+    summary = impact(repo, *flags)["readiness"]
+    assert (
+        summary["required_suites"] == summary["verified_suites"] == summary["observed_suites"] == 1
+    )
+    assert summary["relevant_suites"] == 2
+    assert summary["observations"][0]["required"]
+    assert summary["local_evidence"] == "incomplete"  # agentlint.yml is unmapped
+    assert {"unmapped_paths", "scan_unavailable", "job_history_unavailable"} <= set(
+        summary["risks"]
+    )
+
+
+def test_session_matches_test_evidence_and_rejects_a_different_adapter(repo):
+    assert impact(repo)["readiness"]["local_evidence"] == "no_changes"
+    (repo / "api/test.py").write_text("test = 1")
+    hook(repo, CHECK, event="PreToolUse")
+    hook(repo, CHECK)
+    named = ["--session-id", "active", "--adapter"]
+    summary = impact(repo, *named, "claude")["readiness"]
+    assert summary["local_evidence"] == "matched"
+    assert summary["observations"][0]["result"] == "passed"
+    assert "observed passed" in invoke(repo, "impact", *named, "claude")
+    other = impact(repo, *named, "codex")
+    assert other["requirements"][0]["checks"][0]["reason"] == "other_session"
+    assert not other["readiness"]["observations"]
+    assert "session_unavailable" in other["readiness"]["risks"]
+    hook(repo, CHECK, report={"status": "timed_out"})
+    revised = impact(repo, *named, "claude")["readiness"]
+    assert revised["local_evidence"] == "incomplete"
+    assert revised["observations"][0]["result"] == "timed_out"
+    assert revised["observations"][0]["status"] == "unverified"
+
+
+def test_adapter_cannot_claim_an_ambient_integration_key(repo, monkeypatch):
+    monkeypatch.setenv("AGENTLINT_SESSION_ID", "custom")
+    (repo / "api/test.py").write_text("test = 1")
+    hook(repo, CHECK, event="PreToolUse")
+    hook(repo, CHECK)
+    selected = ["--session-id", "custom"]
+    scoped = impact(repo, *selected, "--adapter", "codex")
+    assert scoped["session"]["status"] == "unavailable"
+    assert scoped["readiness"]["local_evidence"] == "incomplete"
+    assert scoped["readiness"]["observations"] == []
+    monkeypatch.delenv("AGENTLINT_SESSION_ID")
+    plain = impact(repo, *selected)
+    assert plain["session"]["status"] == "available"
+    assert plain["readiness"]["local_evidence"] == "matched"
+
+
+def test_imported_check_cannot_lose_checkout_mismatch_when_checkout_is_restored(repo):
+    cfg = repo / "agentlint.yml"
+    policy = yaml.safe_load(cfg.read_text())
+    policy["rules"] = {
+        "cli-integration": {
+            "commands": [{"name": "audit", "scope": "project", "command": "python3 -I api/test.py"}]
+        }
+    }
+    cfg.write_text(yaml.safe_dump(policy))
+    commit(repo)
+    args = ["--diff", "HEAD~...HEAD"]
+    path = repo / "api/a.py"
+    original = path.read_text()
+    path.write_text("local = True\n")
+    ci = repo.parent / "scan.json"
+    ci.write_text(invoke(repo, "ci", "--review-scope", "--format", "json", *args))
+    [check] = json.loads(ci.read_text())["external_checks"]
+    assert check["input_status"] == "mismatch" and check["status"] == "passed"
+    path.write_text(original)
+    flags = [*args, "--ci-report", str(ci)]
+    result = impact(repo, *flags)
+    assert result["checkout_matches"] is True
+    assert result["ci"]["external_checks"] == {"unverified": 1}
+    assert result["ci"]["external_input_issues"] == {"mismatch": 1}
+    assert "unverified_external_inputs" in result["readiness"]["risks"]
+    assert "1 mismatch" in invoke(repo, "impact", *flags)
+
+
+@pytest.mark.parametrize("cache", ["missing", "different_adapter"])
+def test_no_cross_host_proof_when_review_rows_are_missing_or_partial(repo, monkeypatch, cache):
+    from agentlint import review_store
+    from agentlint.evidence import receipts_dir
+    from agentlint.session import native_key
+
+    (repo / "api/test.py").write_text("test = 1")
+    hook(repo, CHECK, event="PreToolUse")
+    hook(repo, CHECK)
+    [path] = receipts_dir().glob("*.json")
+    current = json.loads(path.read_text())
+    alternate = dict(current, session_id=native_key("codex", "active"), command=UNIT)
+    if cache == "missing":
+        monkeypatch.setattr(review_store, "_path", lambda: repo.parent / "absent")
+        (receipts_dir() / "second.json").write_text(json.dumps(alternate))
+    else:
+        path.write_text(json.dumps(alternate))
+    selected = ["--session-id", "active"]
+    for cmd in (["impact"], ["evidence", "--explain"]):
+        assert "Ambiguous" in invoke(repo, *cmd, *selected, exit_code=1)
+    flags = [*selected, "--adapter", "codex"]
+    detail = impact(repo, *flags)["readiness"]
+    assert detail["local_evidence"] == "incomplete" and detail["observed_suites"] == 1
+    data = json.loads(invoke(repo, "evidence", "--explain", "--json", *flags))
+    [receipt] = data["receipts"]
+    assert receipt["session_id"] == alternate["session_id"]
+    assert data["suites"][0]["status"] == "unverified"
+
+
+def test_evidence_adapter_requires_session(repo):
+    for args in (["--adapter", "codex"], ["--session-id", "  "]):
+        assert "session" in invoke(repo, "evidence", "--explain", *args, exit_code=2)
+
+
+def test_external_status_and_suite_proof_are_independent(repo):
+    commit(repo)
+    flags = ["--diff", "HEAD~...HEAD"]
+    report = json.loads(invoke(repo, "ci", "--review-scope", "--format", "json", *flags))
+    ci = repo.parent / "scan.json"
+
+    def summary(result):
+        ci.write_text(json.dumps(dict(report, external_checks=[dict(status=result)])))
+        return impact(repo, *flags, "--ci-report", str(ci))["readiness"]
+
+    passed = summary("passed")
+    assert passed["local_evidence"] == "incomplete" and not passed["verified_suites"]
+    assert "failed_external_checks" not in passed["risks"]
+    hook(repo, CHECK, event="PreToolUse")
+    hook(repo, CHECK)
+    failed = summary("failed")
+    assert failed["local_evidence"] == "matched" and failed["verified_suites"] == 1
+    assert "failed_external_checks" in failed["risks"]
+
+
+def test_selecting_a_different_worker_changes_attribution_only(repo):
+    path = "api/test.py"
+    hook(repo, path=path, event="PreToolUse", agent="author", call="edit")
+    (repo / path).write_text("test = 1")
+    hook(repo, path=path, agent="author", call="edit")
+    hook(repo, CHECK, event="PreToolUse", agent="tester")
+    hook(repo, CHECK, agent="tester")
+    selected = ["--session-id", "active", "--adapter", "claude", "--agent-id"]
+    author = impact(repo, *selected, "author")
+    tester = impact(repo, *selected, "tester")
+    assert author["session"]["paths"]["observed"] == [path]
+    assert tester["session"]["paths"]["other_agent"] == [path]
+    assert (
+        author["readiness"]["local_evidence"] == tester["readiness"]["local_evidence"] == "matched"
+    )
+    assert author["readiness"]["observations"] == tester["readiness"]["observations"]

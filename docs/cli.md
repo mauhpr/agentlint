@@ -303,12 +303,15 @@ Usage: agentlint evidence [OPTIONS]
   Show verification evidence (test runs, reviews, verified deploys) for this repo.
 
 Options:
-  --project-dir TEXT  Repository to show evidence for
-  --json              Emit JSON
-  --session-id TEXT   Include test outcomes from this session
-  --command TEXT      With --explain, inspect a test command without running it.
-  --explain           Explain each exact suite, including on a clean commit.
-  --help              Show this message and exit.
+  --project-dir TEXT              Repository to show evidence for
+  --json                          Emit JSON
+  --session-id TEXT               Limit outcomes and receipts to this session
+  --adapter [claude|cursor|kimi|grok|gemini|codex|continue|openai|mcp|generic]
+                                  Select the adapter for --session-id.
+  --command TEXT                  With --explain, inspect a test command without running
+                                  it.
+  --explain                       Explain each exact suite, including on a clean commit.
+  --help                          Show this message and exit.
 ```
 
 ## agentlint feedback
@@ -337,20 +340,24 @@ Usage: agentlint impact [OPTIONS]
   Preview changed components, remaining proof and expected CI without starting jobs.
 
 Options:
-  --project-dir TEXT         Repository root.
-  --diff TEXT                Committed PR comparison BASE...TIP. Defaults to local
-                             edits.
-  --staged                   Use only the Git index.
-  --stack-parent TEXT        Intermediate commit, oldest first.
-  --forecast FILENAME        Repository selector JSON or - for stdin.
-  --ci-report FILENAME       AgentLint ci --review-scope JSON.
-  --jobs FILENAME            Completed workflow jobs JSON including all attempts.
-  --draft                    Compare the imported jobs with the draft selection.
-  --diagnosed INTEGER RANGE  Timed-out job ID investigated before retrying.  [x>=1]
-  --session-id TEXT          Restrict proof and agent attribution to this session.
-  --worktrees                Look for overlapping edits in linked worktrees.
+  --project-dir TEXT              Repository root.
+  --diff TEXT                     Committed PR comparison BASE...TIP. Defaults to local
+                                  edits.
+  --staged                        Use only the Git index.
+  --stack-parent TEXT             Intermediate commit, oldest first.
+  --forecast FILENAME             Repository selector JSON or - for stdin.
+  --ci-report FILENAME            AgentLint ci --review-scope JSON.
+  --jobs FILENAME                 Completed workflow jobs JSON including all attempts.
+  --draft                         Compare the imported jobs with the draft selection.
+  --diagnosed INTEGER RANGE       Timed-out job ID investigated before retrying.  [x>=1]
+  --session-id TEXT               Restrict proof and agent attribution to this session.
+  --adapter [claude|cursor|kimi|grok|gemini|codex|continue|openai|mcp|generic]
+                                  Select the adapter for --session-id.
+  --agent-id TEXT                 Identify this agent's observed edits. Proof remains
+                                  session-wide.
+  --worktrees                     Look for overlapping edits in linked worktrees.
   --json
-  --help                     Show this message and exit.
+  --help                          Show this message and exit.
 ```
 
 ## agentlint import-agents-md

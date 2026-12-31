@@ -274,14 +274,22 @@ def observe_run(context, call_id: str | None = None) -> ScopedRun | None:
                 )
         return None
 
+    if previous and ("remaining" in previous or previous.get("invocation") != invocation):
+        if not stale and previous.get("remaining", 1) > 1:
+            previous["remaining"] -= 1
+            pending[key] = previous
+        return ScopedRun(assessment, projects, None, {}, "Ambiguous test invocation")
     if stale:
-        return ScopedRun(assessment, projects, git_head(root), {}, "Test input capture expired")
-    if previous and previous.get("remaining", 1) > 1:
-        previous["remaining"] -= 1
-        pending[key] = previous
+        return ScopedRun(assessment, projects, previous["head"], {}, "Test input capture expired")
     if assessment.result != "passed" or not projects:
+        started = previous and previous.get("snapshots")
         return ScopedRun(
-            assessment, projects, git_head(root), {}, None if projects else "Unknown project scope"
+            assessment,
+            projects,
+            previous["head"] if previous else git_head(root),
+            {},
+            None if projects else "Unknown project scope",
+            "start-only" if started else "completion",
         )
     head, fingerprints, stamp = _capture_run(root, settings, projects, assessment.command)
     reason = None
@@ -289,9 +297,7 @@ def observe_run(context, call_id: str | None = None) -> ScopedRun | None:
         fingerprints = {
             name: value
             for name, value in fingerprints.items()
-            if previous.get("invocation") == invocation
-            and previous["head"] == head
-            and previous["snapshots"].get(name) == value
+            if previous["head"] == head and previous["snapshots"].get(name) == value
         }
         if len(fingerprints) < len(projects):
             reason = "Project contents changed during the run or could not be compared"
@@ -304,7 +310,7 @@ def observe_run(context, call_id: str | None = None) -> ScopedRun | None:
     return ScopedRun(
         assessment,
         projects,
-        head,
+        previous["head"] if previous else head,
         fingerprints,
         reason,
         "start-and-completion" if previous else "completion",
@@ -355,7 +361,7 @@ def execute_suite(
     )
     run = observe_run(ctx)
     if not run:
-        observe_gap(root, configured, "unknown", ctx.agent_id, git_head(root))
+        observe_gap(root, configured, "unknown", ctx.agent_id, git_head(root), exit_code=status)
         return 1, "Unknown test scope. No proof recorded."
     verdict = run.assessment
     if (
@@ -364,7 +370,17 @@ def execute_suite(
         or run.capture != "start-and-completion"
         or not run.snapshots
     ):
-        observe_gap(root, configured, run.gap, ctx.agent_id, run.revision, run.projects)
+        observe_gap(
+            root,
+            configured,
+            run.gap,
+            ctx.agent_id,
+            run.revision,
+            run.projects,
+            exit_code=status,
+            capture=run.capture,
+            observed_result=verdict.result,
+        )
         detail = run.reason or verdict.reason or verdict.result
         return status if status > 0 else 1, f"Unverified · {detail}"
     write_receipt(

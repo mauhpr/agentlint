@@ -486,3 +486,64 @@ def test_active_write_after_commit_and_exact_paths_without_git(repo):
     )
     hook(repo, "SessionStart", session="no-edits")
     assert summary(repo)["files"]["observed_writes"] == 0
+
+
+def test_impact_separates_prior_edits_completion_and_agent_without_naming_actors(repo):
+    (repo / "start.py").write_text("private = 1\n")
+    hook(repo, "SessionStart")
+    write(repo, "value = 1\n", actor="first-worker", call="A")
+    write(repo, "value = 2\n", actor="peer-worker", call="B", filename="peer.py")
+    write(repo, "value = 3\n", call="C", filename="unknown.py")
+    write(
+        repo,
+        "value = 4\n",
+        actor="first-worker",
+        call="D",
+        filename="rejected.py",
+        response={"exit_code": 1},
+    )
+    args = ["impact", "--session-id", "host-session", "--agent-id", "first-worker"]
+    report = json.loads(cli(repo, *args, "--json"))
+    assert report["session"]["paths"] == dict(
+        observed=["module.py"],
+        other_agent=["peer.py"],
+        preexisting=["start.py"],
+        unknown_agent=["unknown.py"],
+        unattributed=["rejected.py"],
+    )
+    assert "first-worker" not in json.dumps(report)
+    assert "peer-worker" not in json.dumps(report) and "host-session" not in json.dumps(report)
+    assert "selected agent" in cli(repo, *args)
+    # A write from outside the hook after the completion removes attribution.
+    (repo / "module.py").write_text("someone_else = True")
+    after = json.loads(cli(repo, *args, "--json"))
+    assert after["session"]["paths"]["unattributed"] == ["module.py", "rejected.py"]
+    git(repo, "add", "peer.py")
+    (repo / "peer.py").write_text("later = 42")
+    staged = json.loads(cli(repo, *args, "--staged", "--json"))
+    assert staged["session"]["status"] == "snapshot_mismatch"
+    assert staged["session"]["paths"]["unattributed"] == ["peer.py"]
+    assert not staged["session"]["paths"]["other_agent"]
+
+
+def test_impact_committed_write_and_adapter_isolation(repo):
+    hook(repo, "SessionStart")
+    write(repo, "value = 1\n", actor="first-worker")
+    git(repo, "add", "module.py")
+    git(repo, "commit", "-qm", "observed")
+    hook(repo, "SessionStart", platform="claude")
+    args = ["impact", "--diff", "HEAD~...HEAD", "--session-id", "host-session", "--json"]
+    assert "Ambiguous" in cli(repo, *args, code=1)
+    current = json.loads(cli(repo, *args, "--adapter", "codex"))
+    assert current["session"]["paths"]["observed"] == ["module.py"]
+    other = json.loads(cli(repo, *args, "--adapter", "claude"))
+    assert other["session"]["paths"]["unattributed"] == ["module.py"]
+    assert other["paths"] == current["paths"]
+    assert "session" not in json.loads(cli(repo, "impact", "--json"))
+    for flags in (
+        ["--agent-id", "name"],
+        ["--adapter", "codex"],
+        ["--session-id", " "],
+        ["--session-id", "current", "--agent-id", ""],
+    ):
+        assert "session" in cli(repo, "impact", *flags, code=1)

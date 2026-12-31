@@ -207,14 +207,17 @@ def operation_workspace(context, test_command: str | None = None) -> str | None:
     return root
 
 
-def session_keys(session_id: str | None, platform: str | None = None) -> set[str]:
-    """Resolve the keys for a selected host session."""
-    keys = {_session_key()}
-    if session_id:
-        keys = {session_id} if session_id == _session_key() else set()
-        keys.update(
-            native_key(p, session_id) for p in ([platform] if platform else ["claude", "codex"])
-        )
+def session_keys(
+    session_id: str | None, platform: str | None = None, *, stored: bool = False
+) -> set[str]:
+    """Resolve a host selection. Only compare arbitrary raw IDs in records, never paths."""
+    if not session_id:
+        return {_session_key()}
+    if platform:
+        return {native_key(platform, session_id)}
+    keys = {native_key(p, session_id) for p in ("claude", "codex")}
+    if stored or session_id == _session_key():
+        keys.add(session_id)
     return keys
 
 
@@ -238,9 +241,17 @@ def test_description(last: dict) -> str:
     return detail
 
 
-def drift_diagnostics(project_dir: str, session_id: str | None, platform: str | None) -> list[dict]:
+def drift_diagnostics(
+    project_dir: str,
+    session_id: str | None,
+    platform: str | None,
+    *,
+    allowed: set[str] | None = None,
+) -> list[dict]:
     """Read only the selected session and worktree. Never enumerate unrelated sessions."""
     keys = session_keys(session_id, platform)
+    if allowed is not None:
+        keys.intersection_update(allowed)
     groups = []
     root = workspace_dir(project_dir)
     keys.update(child.stem for key in tuple(keys) for child in _drift_files(key))

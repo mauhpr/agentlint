@@ -34,7 +34,7 @@ from agentlint.agents_md import (
     merge_with_existing,
     parse_agents_md,
 )
-from agentlint.ci_changes import CIScan, changes, record_rule_coverage
+from agentlint.ci_changes import UNFINISHED_CHECKS, CIScan, changes, record_rule_coverage
 from agentlint.cli_queue import register_queue_commands
 from agentlint.config import load_config
 from agentlint.core.analysis import Certainty, FileAnalysis
@@ -389,6 +389,14 @@ def _record_test_evidence(context):
         command, result = assessment.command, assessment.result
         repo = operation_workspace(context, command)
         if repo and (gap := superseding_gap(context, assessment, run)):
+            response = context.tool_response
+            if isinstance(response, dict):
+                if response.get("status") == "canceled":
+                    gap = "cancelled"
+                elif response.get("status") in ("cancelled", "timed_out", "declined"):
+                    gap = response["status"]
+                elif response.get("timed_out") is True:
+                    gap = "timed_out"
             observe_gap(
                 repo,
                 command,
@@ -396,6 +404,8 @@ def _record_test_evidence(context):
                 context.agent_id,
                 run.revision if run else git_head(repo),
                 run.projects if run else (),
+                exit_code=exit_status(response),
+                capture=run.capture if run else None,
             )
         elif repo and result == "passed":
             write_receipt(
@@ -974,6 +984,12 @@ def _print_provenance(metadata: dict) -> None:
     help="Timed-out job ID investigated before retrying.",
 )
 @click.option("--session-id", help="Restrict proof and agent attribution to this session.")
+@click.option(
+    "--adapter", type=click.Choice(_SUPPORTED_ADAPTERS), help="Select the adapter for --session-id."
+)
+@click.option(
+    "--agent-id", help="Identify this agent's observed edits. Proof remains session-wide."
+)
 @click.option("--worktrees", is_flag=True, help="Look for overlapping edits in linked worktrees.")
 @click.option("--json", "as_json", is_flag=True)
 def impact_command(
@@ -987,6 +1003,8 @@ def impact_command(
     draft,
     diagnosed,
     session_id,
+    adapter,
+    agent_id,
     worktrees,
     as_json,
 ):
@@ -1012,6 +1030,8 @@ def impact_command(
             staged=staged,
             parents=stack_parent,
             session=session_id,
+            adapter=adapter,
+            agent=agent_id,
             worktrees=worktrees,
             forecast=document(forecast, "forecast"),
         )
@@ -1026,7 +1046,7 @@ def impact_command(
         raise click.ClickException(
             "Cannot read Git comparison. Check the base and tip. No jobs started."
         ) from exc
-    except (ValueError, OSError, RecursionError, yaml.YAMLError) as exc:
+    except (ValueError, OSError, sqlite3.Error, RecursionError, yaml.YAMLError) as exc:
         raise click.ClickException(str(exc)) from exc
     if as_json:
         click.echo(json.dumps({**_provenance(config), **report}, indent=2))
@@ -1038,7 +1058,10 @@ def impact_command(
 @main.command()
 @click.option("--project-dir", default=None, help="Repository to show evidence for")
 @click.option("--json", "as_json", is_flag=True, help="Emit JSON")
-@click.option("--session-id", default=None, help="Include test outcomes from this session")
+@click.option("--session-id", default=None, help="Limit outcomes and receipts to this session")
+@click.option(
+    "--adapter", type=click.Choice(_SUPPORTED_ADAPTERS), help="Select the adapter for --session-id."
+)
 @click.option(
     "--command", "proposed", help="With --explain, inspect a test command without running it."
 )
@@ -1049,15 +1072,18 @@ def evidence(
     project_dir: str | None,
     as_json: bool,
     session_id: str | None,
+    adapter: str | None,
     explain: bool,
     proposed: str | None,
 ):
     """Show verification evidence (test runs, reviews, verified deploys) for this repo."""
     from agentlint.evidence import LEVEL_LABELS, describe, find_receipts, git_head
     from agentlint.receipt_stores import evidence_sources
-    from agentlint.session import drift_diagnostics, session_keys
+    from agentlint.session import drift_diagnostics
     from agentlint.verification import ProjectChanges
 
+    if adapter and not session_id or session_id is not None and not session_id.strip():
+        raise click.UsageError("Supply a nonempty --session-id when selecting an adapter.")
     if proposed is not None and not explain:
         raise click.UsageError("--command requires --explain.")
     project_dir = os.path.realpath(_resolve_project_dir(project_dir))
@@ -1065,12 +1091,27 @@ def evidence(
         config = load_config(project_dir, strict=True)
     except (ValueError, OSError, yaml.YAMLError) as exc:
         raise click.ClickException(f"Cannot load evidence policy: {exc}") from exc
+    history = None
+    projects = ProjectChanges(project_dir, config.hook_rules.get("_evidence", {}))
+    proof = None
+    if session_id or explain:
+        from agentlint.proof import Proof
+
+        try:
+            proof = Proof(projects, git_head(project_dir), session_id, platform=adapter)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            raise click.ClickException(str(exc)) from exc
+        # Invalidate older passes only within the selected history.
+        history = filter(proof.matches_session, proof.history)
     receipts = find_receipts(
         project_dir,
         extra_dirs=config.evidence.get("receipts_dirs") or [],
         max_age=config.evidence.get("max_age"),
+        history=history,
     )
-    groups = drift_diagnostics(project_dir, session_id, None)
+    groups = drift_diagnostics(
+        project_dir, session_id, adapter, allowed=proof.keys if session_id else None
+    )
     metadata = _provenance(config)
     metadata["session_last_tests"] = [
         dict(group["last_test"], worktree=group["worktree"], agent_id=group["agent_id"])
@@ -1082,17 +1123,12 @@ def evidence(
     if explain:
         metadata["suites"] = []
     if config.projects or config.evidence.get("suites"):
-        keys = session_keys(session_id)
-        selected = [row for row in receipts if not session_id or row.get("session_id") in keys]
-        projects = ProjectChanges(project_dir, config.hook_rules["_evidence"])
         metadata["project_verification"] = []
         try:
             projects.checkout()
-            metadata["project_verification"] = projects.report(config, selected)
+            metadata["project_verification"] = projects.report(config, receipts)
             if explain:
-                from agentlint.proof import Proof
-
-                metadata["suites"] = Proof(projects, git_head(project_dir), session_id).suites()
+                metadata["suites"] = proof.suites()
         except (ValueError, OSError, subprocess.SubprocessError):
             metadata["project_verification_error"] = "Cannot read changes in this worktree."
         metadata["session_project_tests"] = [
@@ -1150,6 +1186,10 @@ def evidence(
         for suite in metadata["suites"]:
             store = f" · {suite['receipt_source']}" if suite["receipt_source"] else ""
             click.echo(f"  {suite['status']} · {suite['command']} · {suite['explanation']}{store}")
+            if observed := suite.get("observation"):
+                from agentlint.proof import describe_observation
+
+                click.echo("    " + describe_observation(observed, suite["proof"]))
         if any(s["status"] != "verified" for s in metadata["suites"]):
             click.echo(
                 "Check the receipt store and worktree. In a trusted checkout, use agentlint verify -- COMMAND for an exact suite."
@@ -1548,7 +1588,6 @@ def ci(
     previous_paths = {}
     coverage = {}
     verified = []
-    unfinished_statuses = {"timeout", "error", "skipped", "incomplete"}
     engine = Engine(config=config, rules=rules)
     # A removed path can select a project command without being a file to
     # analyze. Use the engine so path exclusions and pack selection still apply.
@@ -1634,7 +1673,7 @@ def ci(
                 record_rule_coverage(coverage, file_path, analysis)
                 verified.extend(asdict(fact) for fact in analysis.verified)
             if analysis.diagnostics or any(
-                row["file_path"] and row["status"] in unfinished_statuses
+                row["file_path"] and row["status"] in UNFINISHED_CHECKS
                 for row in scan.external_checks[first_check:]
             ):
                 counts["files_incomplete"] += 1
@@ -1646,8 +1685,6 @@ def ci(
     if rule_coverage:
         metadata["rule_coverage"] = dict(sorted(coverage.items()))
         metadata["verified_facts"] = verified
-    if review:
-        metadata["review_scope"] = review.report(all_violations)
     if projects:
         from agentlint.evidence import find_receipts
         from agentlint.receipt_stores import evidence_sources
@@ -1675,6 +1712,8 @@ def ci(
     for v in current:
         v.status = "current"
     all_violations = new + current + existing
+    if review:
+        metadata["review_scope"] = review.report(all_violations)
     if session_scope:
         metadata["session_scope"] = session_scope.counts()
     metadata.update(
@@ -1684,7 +1723,7 @@ def ci(
         current_findings=len(current),
     )
     has_errors = any(v.severity == Severity.ERROR for v in all_violations)
-    unfinished = [check for check in scan.external_checks if check["status"] in unfinished_statuses]
+    unfinished = [check for check in scan.external_checks if check["status"] in UNFINISHED_CHECKS]
     incomplete = bool(unfinished or diagnostics or counts["files_unreadable"])
     metadata["status"] = "incomplete" if incomplete else "failed" if has_errors else "passed"
     if incomplete and (
@@ -1806,6 +1845,10 @@ def ci(
                         + (f" · {sample}" if sample else "")
                         + (" …" if row["file_count"] > 3 else "")
                     )
+                from agentlint.review_origins import render_origins
+
+                for detail in render_origins(stack.get("finding_origins", [])):
+                    click.echo(f"  {detail}")
                 if stack["status"] == "complete":
                     shared = stack["shared_files"]
                     click.echo(
@@ -1853,10 +1896,13 @@ def ci(
                 ("Current findings without a baseline", current),
                 ("Existing findings", existing),
             ]
+            numbers = {id(v): i for i, v in enumerate(all_violations, 1)} if stack_parent else {}
             collapsed = 0
             for heading, group in groups:
                 _print_ci_findings(
-                    heading + " · errors", [v for v in group if v.severity == Severity.ERROR]
+                    heading + " · errors",
+                    [v for v in group if v.severity == Severity.ERROR],
+                    numbers=numbers,
                 )
             for heading, group in groups:
                 visible = []
@@ -1872,7 +1918,7 @@ def ci(
                         collapsed += 1
                     else:
                         visible.append(v)
-                _print_ci_findings(heading, visible, expand=show_all)
+                _print_ci_findings(heading, visible, expand=show_all, numbers=numbers)
             if collapsed:
                 click.echo(
                     f"{collapsed} unchanged finding(s) collapsed. "
@@ -1887,7 +1933,16 @@ def ci(
     sys.exit(1 if has_errors else 0)
 
 
-def _print_ci_findings(heading: str, findings: list[Violation], *, expand: bool = False) -> None:
+def _print_ci_findings(
+    heading: str,
+    findings: list[Violation],
+    *,
+    expand: bool = False,
+    numbers: dict[int, int] | None = None,
+) -> None:
+    def label(v):
+        return f"#{numbers[id(v)]} " if numbers else ""
+
     if not findings:
         return
     click.echo(f"{heading} ({len(findings)})")
@@ -1895,7 +1950,7 @@ def _print_ci_findings(heading: str, findings: list[Violation], *, expand: bool 
         for name in ("no-large-diff", "max-file-size"):
             repeated = [v for v in findings if v.rule_id == name and v.severity != Severity.ERROR]
             if len(repeated) > 5:
-                examples = ", ".join(repr(v.file_path) for v in repeated[:3])
+                examples = ", ".join(label(v) + repr(v.file_path) for v in repeated[:3])
                 click.echo(
                     f"  [{name}] {repeated[0].severity.value.upper()} × {len(repeated)} · {examples} …"
                 )
@@ -1910,7 +1965,7 @@ def _print_ci_findings(heading: str, findings: list[Violation], *, expand: bool 
             loc = f"{v.file_path}" if v.file_path else "?"
             if v.line is not None:
                 loc = f"{loc}:{v.line}"
-            click.echo(f"{loc}  [{v.rule_id}] {sev}  {v.message} ({v.certainty.value})")
+            click.echo(f"{label(v)}{loc}  [{v.rule_id}] {sev}  {v.message} ({v.certainty.value})")
             if v.rule_id == "no-secrets" and v.operation:
                 click.echo(f"  {v.operation}")
             if v.suggestion:
@@ -1925,7 +1980,7 @@ def _print_ci_findings(heading: str, findings: list[Violation], *, expand: bool 
         suggestions = sorted({v.suggestion for v in group if v.suggestion})
         for v in group:
             line = f"line {v.line}: " if v.line is not None else ""
-            click.echo(f"  - {line}{v.message} ({v.certainty.value})")
+            click.echo(f"  - {label(v)}{line}{v.message} ({v.certainty.value})")
             if v.rule_id == "no-secrets" and v.operation:
                 click.echo(f"    {v.operation}")
             if len(suggestions) > 1 and v.review_sites and v.suggestion:

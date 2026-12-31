@@ -7,6 +7,7 @@ from pathlib import PurePath
 
 from agentlint.config import get_rule_setting
 from agentlint.core.analysis import Certainty
+from agentlint.core.models import SizeMeasurement
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.file_patterns import exempt_test_file
 
@@ -74,6 +75,7 @@ class MaxFileSize(Rule):
                 Violation(
                     rule_id=self.id,
                     message=f"File has {line_count} lines (limit: {limit}, +{over} over)",
+                    size=SizeMeasurement("lines", line_count, limit),
                     certainty=Certainty.CONFIRMED,
                     severity=self.severity,
                     file_path=context.file_path,

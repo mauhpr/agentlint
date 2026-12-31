@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v2.21.0 (2026-12-30) — Verification and review by change
+
+- Use `agentlint impact --session-id SESSION` to see which edits the session observed, which paths were already dirty, and which checks still apply. Narrow write attribution with `--agent-id` and `--adapter`.
+- Check the latest observed test outcome separately from proof for the selected snapshot. See the reason for stale or partial evidence and the next outstanding check in repository order.
+- Pass `--stack-parent` boundaries to CI and impact to locate the first size threshold crossing. Compare the immediate parent and full range, including findings with uncertain origins. External check totals stay separate from suite evidence.
+- See the [impact guide](https://mauhpr.github.io/agentlint/impact/) for an example. This local report is advisory and starts no tests or hosted jobs.
+
 ## v2.20.0 (2026-12-30) — Local execution and faster observations
 
 - Keep hooks, the CLI, MCP and the plugin local. Legacy AgentChute settings no longer deliver events or refresh policy. Existing cached policies and unsent data remain on disk.

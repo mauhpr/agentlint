@@ -15,6 +15,33 @@ checkout's policy. It runs no suites, external checks, selectors or hosted jobs.
 A successful preview means the report was built. Existing CI and approval
 rules still apply.
 
+## Read the verification summary
+
+Use `agentlint impact --session-id SESSION --adapter claude --agent-id WORKER`
+to separate the latest observed edits by one agent from other activity in the
+same checkout. Omit the adapter for an unambiguous session. The agent selection
+affects write attribution only. Suite results still cover the selected session.
+The summary includes counts of earlier interventions and their human labels.
+
+Use the same selection with `agentlint evidence --explain --session-id SESSION
+--adapter claude`. The session filters both passing receipts and later attempts.
+An explicit adapter selects only its native session. If an integration supplied
+its own `AGENTLINT_SESSION_ID`, omit the adapter to look up that key. When
+receipts or local edit history identify multiple hosts, choose the adapter.
+A missing edit history does not make two hosts' receipts interchangeable.
+
+A matching completion means a hook saw an edit finish and the file's current
+metadata still matches. It cannot establish sole authorship. Preexisting paths
+were already dirty at session start. A missing baseline, failed operation,
+different snapshot or later edit can leave a path unattributed. The full Git
+comparison and every verification requirement stay in scope.
+
+In JSON, `readiness.local_evidence` is `no_changes`, `incomplete` or `matched`.
+A match covers configured requirements and at least one suite for each changed
+project. Optional alternatives can still be missing. Look at `readiness.risks`
+for scan coverage, job history and overlapping edits. An absent report stays
+unknown. Every field is advisory. Reviewers still decide whether to merge.
+
 ## Declare the checks
 
 Suppose a compiler shares a grammar with a documentation generator.
@@ -73,7 +100,11 @@ agentlint verify -- pytest -q compiler/tests
 agentlint evidence --explain
 ```
 
-The first command inspects an invocation. The second runs exactly the supplied
+The first command inspects an invocation. When a wrapper cannot be attributed
+to one suite, the explanation identifies the shell construct without echoing
+arguments. Inspecting an invocation never runs it or changes the evidence.
+
+The second command runs exactly the supplied
 arguments from the project root without a shell. It refuses implicit commands
 and extra arguments. Use it only where you would run the suite yourself.
 It streams output, keeps up to 8 MiB for assessment and leaves truncated
@@ -99,8 +130,30 @@ Compare the receipt store names, IDs and availability in `impact` and
 `evidence --explain`. JSON `evidence_sources` identifies the default store,
 an `AGENTLINT_RECEIPTS_DIR` override and any additional configured stores.
 The ID is a short digest of the directory path. A different ID can explain
-why a run disappeared. A suite's `receipt_source` identifies its observation
-when available. Check the worktree and store before rerunning an expensive suite.
+why a run disappeared. Check the worktree and store before rerunning an
+expensive suite.
+
+In `evidence --explain --json`, each configured suite separates its latest
+visible `observation` from the qualifying `proof`. For example, a filtered run
+can follow a full pass. The latest run's `scope_reason` explains why the
+earlier receipt still supplies the proof. Each record names its own
+`receipt_source`. An exact rerun that fails, stops or skips tests leaves
+the suite unverified. A runner can pass while its inputs change. In that
+case the observation says `passed`, the reason is `changed_inputs` and
+`proof` is null.
+
+When an observation matches, the CLI shows the runner, checkout, revision,
+UTC time, freshness, exit status and captured inputs. A stopped run may have
+only the starting inputs. Missing details stay unknown. Conflicting exit
+fields cannot prove success, even when the output includes a passing summary.
+A host cancellation, denial or skip takes precedence over a zero exit code.
+A known test selector
+such as `-k` can be shown without the filter argument. External receipt text
+and raw output stay out of this summary. A previous pass can appear alongside
+a reason it no longer verifies the selected snapshot. Repeated requirements
+share one suite observation. If an outstanding requirement already covers
+the project, the suggested next command prioritizes that requirement. Order
+the suites by local preference within a priority.
 
 The hooks can recognize a single logged group such as
 `(pytest -q compiler/tests) > /tmp/test.log 2>&1`. One status shared by
@@ -129,7 +182,8 @@ and tip. Include all changed paths, even paths that select no jobs.
   "paths": ["grammar/number.txt"],
   "fallback": [],
   "jobs": [
-    {"name": "lint", "runner": "linux", "draft": true, "paths": [], "reason": "Every PR"},
+    {"name": "lint", "runner": "linux", "draft": true, "paths": [], "reason": "Every PR",
+     "estimate": {"runner_seconds": [15, 30], "currency": "USD", "minor_units": [1, 2]}},
     {"name": "compat", "runner": "gpu", "draft": false, "paths": ["grammar/number.txt"], "reason": "Grammar changed"}
   ]
 }
@@ -141,6 +195,13 @@ List paths that triggered a conservative full build under `fallback`.
 An unknown base, a stale tip or a mismatched path list cannot justify a
 smaller forecast. Fetch the missing commits and regenerate the plan.
 AgentLint checks the inputs. The repository owns selection correctness.
+
+Each job can include an optional `estimate` from the repository's own selector.
+Use ordered pairs of nonnegative integers for runner seconds and price in
+minor currency units. Supply a three-letter currency code with every price.
+The example estimates 1 to 2 US cents for lint. Draft totals and ready totals
+are independent. A missing value leaves that total unknown. AgentLint never
+combines prices in different currencies, fetches prices or changes the job list.
 
 For a stack, repeat `--stack-parent REF` from oldest to newest between
 the target and tip. Pass one forecast per range as a JSON array in that
@@ -168,6 +229,19 @@ and the next local check. Each finding has a short ID and a one-based number
 in the original CI JSON. The private scorecard keeps the ID. To investigate,
 look up that number in the original report.
 
+Supply the same ordered `--stack-parent` values to both commands. Size findings
+show the first reviewed boundary above the limit, that review's own change
+against its parent, and the combined total. Cumulative counts use the original
+base so a replacement or revert does not count twice. A first crossing can
+later be reversed. A single touch is only a possible origin for other new
+findings. If Git disagrees on a rename or a comparison is unavailable, inspect
+the full finding. `review_scope.stack.finding_origins` in CI and
+`ci.finding_origins` in impact use the same finding numbers. External check
+counts are shown separately and cannot verify a project suite. If a checkout
+differed from the selected inputs or the comparison was inconclusive, the
+report counts the issue in `ci.external_input_issues` even after the checkout
+changes. Such a pass is unverified. A reported failure remains visible.
+
 After one workflow run finishes, export its jobs including all attempts.
 The example uses GitHub CLI separately. AgentLint reads files offline.
 
@@ -184,11 +258,15 @@ If the provider reports a synthetic merge commit, leave the comparison
 unknown. Reconcile each PR separately.
 
 The report counts canceled executions and retries. A carried-forward job with
-the same name and exact execution window counts once. A cancellation alone
+the same name and exact execution window counts once. Skips have no execution
+window and are never counted as reused executions. A cancellation alone
 cannot establish a timeout. Repeat `--diagnosed JOB_ID` for timeouts a human
 investigated **before** retrying. A failed step number helps locate the log.
-Runner seconds sum parallel work and include canceled time. These figures
-cannot establish charges or savings.
+Inspect `history.attempts` for each job ID and the prior execution it reused.
+A carried result adds zero new runner seconds. Runner seconds sum parallel
+work and include canceled time. The span from first start to last finish
+includes gaps between attempts and excludes time queued before the first
+start. These figures cannot establish charges or savings.
 
 ## Measure the next ten PRs
 

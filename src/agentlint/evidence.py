@@ -15,7 +15,7 @@ import re
 import shlex
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -118,6 +118,8 @@ def assess_test_run(context) -> TestAssessment | None:
     )
     if status == "failed":
         return TestAssessment(recognized, "failed")
+    if status == "skipped":
+        return TestAssessment(recognized, "skipped", "Host skipped the run")
     if status not in {"completed", "passed"}:
         return TestAssessment(recognized, "unknown", f"Host reported {status}")
     if sum(bool(r) for r in runners) > 1:
@@ -286,6 +288,10 @@ def observe_gap(
     agent_id: str | None,
     revision: str | None,
     projects: tuple[str, ...] = (),
+    *,
+    exit_code: int | None = None,
+    capture: str | None = None,
+    observed_result: str | None = None,
 ) -> None:
     """Store digests and a fixed verdict. A gap is never a passing receipt."""
     from agentlint.session import _session_key
@@ -300,6 +306,9 @@ def observe_gap(
             command_id=digest,
             scope_id=scope_id(digest, projects),
             result=result,
+            observed_result=observed_result,
+            exit_code=exit_code,
+            capture=capture,
             session_id=_session_key(),
             agent_id=agent_id,
             git_sha=revision,
@@ -356,7 +365,10 @@ def records(extra_dirs: list[str] | None = None) -> Iterator[dict]:
                     continue
                 if data.get("kind") not in kinds:
                     continue
-                created = datetime.fromisoformat(data["created_at"]).timestamp()
+                when = datetime.fromisoformat(data["created_at"])
+                if when.tzinfo is None:
+                    continue
+                created = when.astimezone(UTC).timestamp()
             except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
                 continue
             yield {**data, "_created_ts": created, "_path": str(path), "_source": source}
@@ -370,6 +382,7 @@ def find_receipts(
     extra_dirs: list[str] | None = None,
     max_age: object = None,
     now: float | None = None,
+    history: Iterable[dict] | None = None,
     session_id: str | None = None,
     agent_id: str | None = None,
 ) -> list[dict]:
@@ -380,7 +393,9 @@ def find_receipts(
     head = git_head(repo)
     found: list[dict] = []
     invalidated: dict[str, float] = {}
-    for data in records(extra_dirs):
+    if history is None:
+        history = records(extra_dirs)
+    for data in history:
         created = data["_created_ts"]
         if (
             data.get("repo") != repo_path

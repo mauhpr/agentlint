@@ -253,6 +253,15 @@ _PLATFORM_TOOL_MAPS: dict[str, dict[str, NormalizedTool]] = {
 }
 
 
+@dataclass(frozen=True)
+class SizeMeasurement:
+    """The actual count and effective policy limit used by a size rule."""
+
+    metric: Literal["lines", "added", "removed"]
+    total: int
+    limit: int
+
+
 @dataclass
 class Violation:
     """A single rule violation."""
@@ -272,6 +281,7 @@ class Violation:
     # Additional source locations are review hints only. They never change a decision.
     review_sites: list[dict] = field(default_factory=list, compare=False)
     certainty: Certainty = field(default=Certainty.POSSIBLE, compare=False)
+    size: SizeMeasurement | None = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> dict:
         result = {
