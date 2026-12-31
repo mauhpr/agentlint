@@ -316,6 +316,10 @@ runs it automatically. If the interpreter matches, check the source syntax.
 
 ### External commands
 
+Install tools and dependencies before scanning. External checks run with
+[network access denied](agentchute.md#running-project-code). A host unable
+to enforce this restriction cannot provide a complete external result.
+
 A command with `severity: error` requires completion by default. Other commands
 are advisory by default. Set `required: true` or `required: false` on the rule or
 one command to choose explicitly. The command setting takes precedence. This
@@ -424,8 +428,7 @@ structured findings rather than terminal output.
 
 ## Smoke tests
 
-- `agentlint test` runs a safe end-to-end check of the local installation (and
-  AgentChute, if enabled).
+- `agentlint test` runs a safe smoke check of the local installation.
 - `agentlint test-policy <template>` simulates an organization-policy template
   without running anything risky. Templates: `block-company-domain`,
   `block-curl-sh`, `block-secrets-in-writes`,

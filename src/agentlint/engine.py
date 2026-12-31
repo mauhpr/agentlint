@@ -14,6 +14,7 @@ from agentlint.core.analysis import AnalysisDiagnostic, Certainty
 from agentlint.exceptions import applies as exception_applies
 from agentlint.exceptions import audit_use
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
+from agentlint.offline import OfflineUnavailable
 from agentlint.recorder import safe_command_summary
 from agentlint.utils.shell import Operation, active_operations, mutation_command
 
@@ -150,18 +151,10 @@ class Engine:
                 )
         protected = required | {rule.id for rule in self.rules if getattr(rule, "locked", False)}
         protected.add("approval-self-grant")
-        if protected:
-            cb = {
-                **self.config.circuit_breaker,
-                **context.config.get("_circuit_breaker_global", {}),
-            }
-            cb["never_degrade"] = list(set(cb.get("never_degrade", [])) | protected)
-            context = replace(context, config={**context.config, "_circuit_breaker_global": cb})
 
         for rule in self.rules:
-            if rule.pack not in active_packs and rule.id not in required:
-                continue
-            if not getattr(rule, "locked", False) and not self.config.is_rule_enabled(rule.id):
+            locked = getattr(rule, "locked", False)
+            if not self.config.selects_rule(rule, active_packs):
                 continue
             if not rule.matches_event(context.event) and not (
                 context.deferred_edit
@@ -175,8 +168,8 @@ class Engine:
             ):
                 continue
 
-            # Global ignore_paths — skip all rules for matching files
-            if context.file_path and context.config and rule.id not in required:
+            # Project path exemptions cannot switch off locked organization rules.
+            if context.file_path and context.config and rule.id not in required and not locked:
                 ignore_paths = context.config.get("ignore_paths", [])
                 if isinstance(ignore_paths, list) and ignore_paths:
                     basename = os.path.basename(context.file_path)
@@ -189,7 +182,7 @@ class Engine:
                         continue
 
             # Per-rule allow_paths — skip this specific rule for matching files
-            if context.file_path and context.config:
+            if context.file_path and context.config and not locked:
                 rule_config = context.config.get(rule.id, {})
                 rule_allow = (
                     rule_config.get("allow_paths", [])
@@ -298,12 +291,16 @@ class Engine:
                             rule.id, context.file_path, "after", "skipped", type(exc).__name__
                         )
                     )
-                if rule.id in required:
+                if rule.id in required or isinstance(exc, OfflineUnavailable):
+                    # A failed check cannot earn a less restrictive decision by retrying.
+                    protected.add(rule.id)
                     result.violations.append(
                         Violation(
                             rule_id=rule.id,
                             severity=Severity.ERROR,
-                            message="Required workspace rule could not complete its check",
+                            message=str(exc)
+                            if isinstance(exc, OfflineUnavailable)
+                            else "Required workspace rule could not complete its check",
                             certainty=Certainty.UNKNOWN,
                         )
                     )
@@ -389,11 +386,15 @@ class Engine:
         if context.ci_scan is not None:
             return result
 
-        # Apply circuit breaker degradation
+        cb = {
+            **self.config.circuit_breaker,
+            **context.config.get("_circuit_breaker_global", {}),
+        }
+        cb["never_degrade"] = sorted(set(cb.get("never_degrade", [])) | protected)
         result.violations = apply_circuit_breaker(
             result.violations,
             context.session_state,
-            context.config,
+            {**context.config, "_circuit_breaker_global": cb},
         )
 
         # Suppress acknowledged rules (ERRORs are never suppressed)

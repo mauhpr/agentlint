@@ -37,7 +37,12 @@ def test_load_installed_rules_accepts_single_and_iterable_and_skips_bad(monkeypa
     ]
     monkeypatch.setattr(packs, "entry_points", lambda group: eps)
 
-    rules = packs.load_installed_rules()
+    failures = []
+    rules = packs._installed_rules(failures)
+    assert failures == [
+        "entry point 'raises-on-load' (RuntimeError)",
+        "entry point 'raises-on-call' (RuntimeError)",
+    ]
 
     assert [rule.id for rule in rules] == ["dummy-rule", "dummy-rule"]
 
@@ -94,7 +99,7 @@ class CustomRule(Rule):
         encoding="utf-8",
     )
     monkeypatch.setattr(packs, "load_rules", lambda active: [DummyRule()])
-    monkeypatch.setattr(packs, "load_installed_rules", lambda: [DummyRule()])
+    monkeypatch.setattr(packs, "load_installed_rules", lambda **_: [DummyRule()])
 
     cfg = AgentLintConfig(packs=["universal"], custom_rules_dir="rules")
     assert [
@@ -118,7 +123,7 @@ def test_load_project_rules_ignores_policy_loader_failures(monkeypatch):
     from agentlint import packs
 
     monkeypatch.setattr(packs, "load_rules", lambda active: [])
-    monkeypatch.setattr(packs, "load_installed_rules", lambda: [])
+    monkeypatch.setattr(packs, "load_installed_rules", lambda **_: [])
     import agentlint.agentchute.policy as policy
 
     monkeypatch.setattr(
@@ -126,3 +131,35 @@ def test_load_project_rules_ignores_policy_loader_failures(monkeypatch):
     )
 
     assert packs.load_project_rules(AgentLintConfig(packs=["universal"]), "/tmp/project") == []
+
+
+def test_io_denial_at_import_never_becomes_an_empty_pack(tmp_path, monkeypatch):
+    import pytest
+
+    from agentlint import packs
+
+    class Denied:
+        def load(self):
+            raise PermissionError
+
+    monkeypatch.setattr(packs, "entry_points", lambda **_: [Denied()])
+    with pytest.raises(PermissionError):
+        packs._installed_rules([])
+
+    (tmp_path / "denied.py").write_text("raise PermissionError")
+    with pytest.raises(PermissionError):
+        packs._custom_rules(str(tmp_path), [])
+
+
+def test_standalone_react_pack_does_not_load_the_frontend_pack():
+    import subprocess
+    import sys
+
+    probe = """
+import sys
+from agentlint.packs import load_rules
+assert 'react-empty-state' in {rule.id for rule in load_rules(['react'])}
+assert 'agentlint.packs.frontend' not in sys.modules
+assert 'a11y-form-labels' in {rule.id for rule in load_rules(['frontend'])}
+"""
+    subprocess.run([sys.executable, "-I", "-c", probe], check=True, timeout=15)

@@ -8,7 +8,7 @@ import time
 from collections import Counter
 from uuid import uuid4
 
-from agentlint.evidence import outcome
+from agentlint.adapters.normalize import outcome
 from agentlint.models import HookEvent, Severity
 from agentlint.review_store import update
 from agentlint.session import workspace_dir

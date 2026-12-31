@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
-from tree_sitter import Node
+from typing import TYPE_CHECKING
 
 from agentlint.core.analysis import Certainty, VerifiedFact
+from agentlint.core.markup import jsx_attributes, statically_hidden
 from agentlint.core.script import FUNCTIONS, ScriptFacts, reference
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
-from agentlint.packs.frontend.markup import jsx_attributes, statically_hidden
 from agentlint.packs.react.list_props import local_arguments
 from agentlint.utils.syntax import expression, operator, required_tests
+
+if TYPE_CHECKING:
+    from tree_sitter import Node
 
 
 def _length_test(node: Node, length: bytes) -> bool | None:

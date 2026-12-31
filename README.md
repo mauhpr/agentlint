@@ -162,7 +162,7 @@ Before pushing, run `agentlint impact --diff origin/main...HEAD --worktrees`. De
 
 ## Local by default
 
-Hook checks run locally. You do not need an account or a network connection for the offline rules. Optional [AgentChute](https://mauhpr.github.io/agentlint/agentchute/) adds threat feeds, team policy, and visibility; feed-backed rules need that data. Cloud event delivery is opt-in and sends redacted summaries rather than file contents or full commands.
+AgentLint runs locally with no model, network service or telemetry. Project commands and Python extensions require operating system support for offline execution. Review them before use because they retain local file access. See [offline requirements and migration](https://mauhpr.github.io/agentlint/agentchute/) for supported systems, cached policies and old queues.
 
 AgentLint uses rules and heuristics. It can miss risky behavior, flag legitimate work, and be bypassed by a process with broad access. Keep code review, tests, CI, and least-privilege credentials in place. [Security model](https://mauhpr.github.io/agentlint/coverage/#security-boundary) · [Report a vulnerability](https://github.com/mauhpr/agentlint/security/advisories/new)
 

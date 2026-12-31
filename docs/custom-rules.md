@@ -5,8 +5,20 @@ description: Write, activate, and test a Python rule for your repository's conve
 # Custom rules
 
 You can add project-specific rules written in Python. Custom rules use the same
-`Rule` interface as the built-in rules and run in the same engine, for every
-supported agent.
+`Rule` interface as the built-in rules for every supported agent. AgentLint loads installed entry
+points and repository rule modules in a [network-restricted process](agentchute.md#running-project-code).
+Use trusted rules only. A worker is reused for the lifetime of its loaded rules.
+Keep configuration, session state and results JSON-serializable. Workers receive
+file content and edit metadata. Diagnostics and verified facts from
+`context.analysis` return to the engine. Use the rule's own ID and source-free
+messages. Parser objects and CI coordination state stay private to each process.
+A live hook shares a three-second extension
+budget across worker startup, imports and evaluation. A built-in check consumes
+host time separately. Other extension requests time out after ten seconds.
+Install rules in the same environment as AgentLint. The isolated interpreter
+ignores `PYTHONPATH` and the working directory. A difference in the entry points
+it discovers makes verification incomplete.
+Standard output from a rule is discarded. Report issues as violations.
 
 Use a custom rule for a convention specific to your repository, such as keeping database imports out of route handlers. First check whether a [built-in rule](rules.md) with different [configuration](configuration.md) already covers it. If an existing linter can perform the check, [run that linter after edits](guides/run-linters.md) instead of reimplementing it.
 
@@ -111,9 +123,10 @@ A `Violation` has `rule_id`, `message` and `severity`, plus optional
 its class default for an individual violation.
 
 The project `severity` setting (`strict` / `relaxed`) and the circuit breaker
-apply to custom rules the same way as to built-in rules. If `evaluate()` raises
-an exception, the error is logged and the rule is skipped for that call, unless
-the rule is required (see below).
+apply to findings from custom rules. If a worker cannot complete `evaluate()`,
+AgentLint reports an error with the exception type and omits the exception
+message. Repeating an incomplete check cannot downgrade the error. Pre-tool
+errors deny the operation. Post-tool errors cannot undo completed work.
 
 ## A blocking rule
 
@@ -330,7 +343,8 @@ echo '{"tool_name": "Bash", "tool_input": {"command": "PROD_DATABASE_URL=x alemb
   is instantiated with no arguments.
 - `custom_rules_dir` is relative to the project root (or to the policy file
   that sets it, for workspace policies).
-- A file that fails to import is logged and skipped; other rules still load.
+- If a module fails to import, project checks report the failure. Rule
+  discovery can still list other modules for diagnosis.
 
 ### Distributing rules as a package
 
@@ -367,8 +381,8 @@ If a rule does not run:
    `severity`, `events` and `pack`.
 4. Check that `pack` is listed in `packs:`. `agentlint doctor` reports orphaned
    packs.
-5. Run with debug logging to see import errors:
-   `AGENTLINT_LOG_LEVEL=DEBUG agentlint list-rules`.
+5. Check the module name and error type in `agentlint list-rules`.
+   Worker output and exception messages stay private.
 6. Capture a sanitized record of a real hook call with
    `agentlint check --diagnostic-bundle <file>`. See
    [diagnostics.md](diagnostics.md).

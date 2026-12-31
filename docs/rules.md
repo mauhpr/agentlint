@@ -55,7 +55,7 @@ Core safety and hygiene rules for any stack. Always active.
 | [`file-scope`](#file-scope) | ERROR | PreToolUse | Restricts file access based on allow/deny glob patterns |
 | [`git-checkpoint`](#git-checkpoint) | INFO | PreToolUse, Stop | Creates a git safety checkpoint before destructive operations |
 | [`max-file-size`](#max-file-size) | WARNING | PreToolUse, PostToolUse | Warns before Write/Edit exceeds a line-count limit, with post-write fallback |
-| [`no-compromised-dependency`](#no-compromised-dependency) | ERROR | PreToolUse | Blocks install of packages on the AgentChute cloud-curated compromised-packages deny list. Self-degrades to no-op when AgentChute is not configured |
+| [`no-compromised-dependency`](#no-compromised-dependency) | ERROR | PreToolUse | Blocks installation of packages listed in the local compromised-packages snapshot |
 | [`no-debug-artifacts`](#no-debug-artifacts) | WARNING | Stop | Detects leftover debug statements (console.log, print, debugger, breakpoint) |
 | [`no-destructive-commands`](#no-destructive-commands) | WARNING | PreToolUse | Warns on destructive commands like rm -rf, DROP TABLE, git reset --hard |
 | [`no-env-commit`](#no-env-commit) | ERROR | PreToolUse | Prevents writing to .env files that may contain secrets |
@@ -66,12 +66,12 @@ Core safety and hygiene rules for any stack. Always active.
 | [`no-skip-hooks`](#no-skip-hooks) | WARNING | PreToolUse | Warns on git commit --no-verify or --no-gpg-sign |
 | [`no-test-weakening`](#no-test-weakening) | WARNING | PreToolUse | Warns when tests are skipped, trivialized, or commented out |
 | [`no-todo-left`](#no-todo-left) | INFO | Stop | Detects leftover TODO/FIXME/HACK/XXX comments in changed files |
-| [`no-vulnerable-import`](#no-vulnerable-import) | WARNING | PreToolUse | Warns when source code imports a package that has open GHSA advisories. Verify your locked version is past the fix |
-| [`no-vulnerable-version-install`](#no-vulnerable-version-install) | ERROR | PreToolUse | Blocks install of a specific package version when GHSA reports it as vulnerable. Pinned installs only (e.g. `npm i foo@1.2.3`); unpinned installs are handled by `dependency-hygiene` |
+| [`no-vulnerable-import`](#no-vulnerable-import) | WARNING | PreToolUse | Warns about imports covered by a locally cached GHSA advisory. Check the locked version |
+| [`no-vulnerable-version-install`](#no-vulnerable-version-install) | ERROR | PreToolUse | Blocks pinned versions in a locally cached GHSA advisory |
 | [`package-publish-guard`](#package-publish-guard) | ERROR | PreToolUse | Blocks npm publish, twine upload, gem push, cargo publish, and similar registry pushes |
 | [`test-with-changes`](#test-with-changes) | WARNING | Stop | Warns when source files are changed but no test files were updated |
 | [`token-budget`](#token-budget) | WARNING | PostToolUse, Stop | Tracks session activity and warns on excessive tool invocations |
-| [`token-burn-against-team-budget`](#token-burn-against-team-budget) | WARNING | PostToolUse, Stop | Warns or blocks token-heavy AI operations when the team's cloud-aggregated monthly spend has hit warning or budget-cap thresholds. Self-degrades to no-op when AgentChute is not configured |
+| [`token-burn-against-team-budget`](#token-burn-against-team-budget) | WARNING | PostToolUse, Stop | Reports budget thresholds from the last local team budget snapshot |
 <!-- END GENERATED: pack-universal -->
 
 ### `cicd-pipeline-guard`
@@ -287,7 +287,7 @@ The action proceeds in standard mode. Split a distinct responsibility into anoth
 
 Blocks `npm`/`pip`/`gem`-style installs of packages on a curated list of known-compromised packages (supply-chain attacks). The universal `dependency-hygiene` warning still applies either way.
 
-Uses cached data from the optional [AgentChute](agentchute.md) feeds. Without AgentChute configured, this rule does nothing.
+Requires a [local snapshot](agentchute.md) and legacy credentials. AgentLint never refreshes this data.
 
 ### `no-debug-artifacts`
 
@@ -382,7 +382,7 @@ This is command-pattern inspection, not a query of Git's upstream configuration.
 
 Blocks explicit pinned installs (npm/yarn/pnpm, pip, cargo, apt) and container image pulls that exactly match a critical NVD CVE record's CPE data.
 
-Uses cached data from the optional [AgentChute](agentchute.md) feeds. Without AgentChute configured, this rule does nothing.
+Requires a [local snapshot](agentchute.md) and legacy credentials. AgentLint never refreshes this data.
 
 ### `no-push-to-main`
 
@@ -474,13 +474,13 @@ At session end, reports any `TODO`, `FIXME`, `HACK`, or `XXX` comments found in 
 
 Warns when new code imports or requires a package that currently has open GHSA advisories (JS/TS `import`/`require`, Python `import`/`from`). Imports carry no version, so this is a prompt to check your locked version, not proof of exposure.
 
-Uses cached data from the optional [AgentChute](agentchute.md) feeds. Without AgentChute configured, this rule does nothing.
+Requires a [local snapshot](agentchute.md) and legacy credentials. AgentLint never refreshes this data.
 
 ### `no-vulnerable-version-install`
 
 Blocks pinned installs (`pkg@1.2.3`, `pkg==1.2.3`) of versions that fall inside a GitHub Security Advisory (GHSA) vulnerable range.
 
-Uses cached data from the optional [AgentChute](agentchute.md) feeds. Without AgentChute configured, this rule does nothing.
+Requires a [local snapshot](agentchute.md) and legacy credentials. AgentLint never refreshes this data.
 
 ### `package-publish-guard`
 
@@ -512,9 +512,9 @@ work (tests, git, CI checks) is not nudged to stop early.
 
 ### `token-burn-against-team-budget`
 
-Warns (PostToolUse and Stop) when your team's AgentChute budget status reports pressure: WARNING at 80% used, ERROR at 100%.
+Warns (PostToolUse and Stop) when your cached team budget reports pressure: WARNING at 80% used, ERROR at 100%.
 
-Uses cached data from the optional [AgentChute](agentchute.md) feeds. Without AgentChute configured, this rule does nothing. For a local, per-session limit see [`token-budget`](#token-budget).
+Requires a [local snapshot](agentchute.md) and legacy credentials. AgentLint never refreshes this data. For a local, per-session limit see [`token-budget`](#token-budget).
 
 ## Quality
 
@@ -961,10 +961,10 @@ Opt-in. Closes the common escape hatch of writing files or sending data through 
 |------|----------|--------|--------------|
 | [`env-credential-reference`](#env-credential-reference) | WARNING | PreToolUse | Warns when *_FILE env vars reference local paths (credential leakage risk) |
 | [`no-bash-file-write`](#no-bash-file-write) | ERROR | PreToolUse | Blocks file writes via Bash (cat >, tee, sed -i, cp, heredocs, etc.) |
-| [`no-blocked-domain-fetch`](#no-blocked-domain-fetch) | WARNING | PreToolUse | Warns when `curl/wget/fetch/http` targets a domain on the AgentChute cloud-curated StevenBlack/hosts deny-list (ads/trackers/malware/etc). Self-degrades to no-op when AgentChute is not configured |
-| [`no-compromised-action`](#no-compromised-action) | ERROR | PreToolUse | Blocks GitHub Actions `uses: <owner/repo>@<ref>` in workflow files when the action has open GHSA advisories. Self-degrades to no-op when AgentChute is not configured |
-| [`no-leaked-secret-pattern`](#no-leaked-secret-pattern) | ERROR | PreToolUse | Blocks writes that contain leaked-secret patterns from the AgentChute cloud-curated gitleaks ruleset. Self-degrades to no-op when AgentChute is not configured |
-| [`no-malicious-url-fetch`](#no-malicious-url-fetch) | ERROR | PreToolUse | Blocks `curl/wget/fetch/http` to URLs on the AgentChute cloud-curated URLhaus deny-list. Self-degrades to no-op when AgentChute is not configured |
+| [`no-blocked-domain-fetch`](#no-blocked-domain-fetch) | WARNING | PreToolUse | Warns about requests to domains in the local StevenBlack/hosts snapshot |
+| [`no-compromised-action`](#no-compromised-action) | ERROR | PreToolUse | Checks GitHub Actions workflow references against locally cached GHSA advisories |
+| [`no-leaked-secret-pattern`](#no-leaked-secret-pattern) | ERROR | PreToolUse | Blocks writes matching locally cached gitleaks patterns |
+| [`no-malicious-url-fetch`](#no-malicious-url-fetch) | ERROR | PreToolUse | Blocks URL requests that match the locally cached URLhaus list |
 | [`no-network-exfil`](#no-network-exfil) | ERROR | PreToolUse | Blocks potential data exfiltration via curl, nc, scp, etc |
 <!-- END GENERATED: pack-security -->
 
@@ -1094,25 +1094,25 @@ are also recognized so their `cp`/`mv` subcommands don't fire.
 
 Warns on fetches from domains in the StevenBlack hosts deny-list (malware, ads, trackers). Broader and noisier than [`no-malicious-url-fetch`](#no-malicious-url-fetch), hence WARNING.
 
-Uses cached data from the optional [AgentChute](agentchute.md) feeds. Without AgentChute configured, this rule does nothing.
+Requires a [local snapshot](agentchute.md) and legacy credentials. AgentLint never refreshes this data.
 
 ### `no-compromised-action`
 
 Blocks edits to GitHub Actions workflows that reference (`uses: owner/repo@ref`) an action with a GHSA advisory covering that ref. SHA-pinned refs produce a warning because the SHA alone can't be checked against the advisory range.
 
-Uses cached data from the optional [AgentChute](agentchute.md) feeds. Without AgentChute configured, this rule does nothing.
+Requires a [local snapshot](agentchute.md) and legacy credentials. AgentLint never refreshes this data.
 
 ### `no-leaked-secret-pattern`
 
 Runs the cloud-curated gitleaks pattern set (about 220 vendor-specific secret formats) against new file content. Complements the offline [`no-secrets`](#no-secrets) prefixes.
 
-Uses cached data from the optional [AgentChute](agentchute.md) feeds. Without AgentChute configured, this rule does nothing.
+Requires a [local snapshot](agentchute.md) and legacy credentials. AgentLint never refreshes this data.
 
 ### `no-malicious-url-fetch`
 
 Blocks `curl`/`wget`/similar fetches of URLs listed as malicious by URLhaus (prefix match, so appended query strings don't evade it).
 
-Uses cached data from the optional [AgentChute](agentchute.md) feeds. Without AgentChute configured, this rule does nothing.
+Requires a [local snapshot](agentchute.md) and legacy credentials. AgentLint never refreshes this data.
 
 ### `no-network-exfil`
 

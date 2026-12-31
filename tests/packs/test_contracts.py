@@ -267,7 +267,7 @@ def _stub_inputs(monkeypatch, positive):
         assert "example-check" in " ".join(argv)
         return subprocess.CompletedProcess(argv, int(positive), stdout="", stderr="")
 
-    monkeypatch.setattr(subprocess, "run", local_check)
+    monkeypatch.setattr("agentlint.offline.run_offline", local_check)
 
 
 def _example(rule_id, root, positive):

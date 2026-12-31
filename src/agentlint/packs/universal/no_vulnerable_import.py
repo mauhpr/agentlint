@@ -199,8 +199,7 @@ class NoVulnerableImport(Rule):
 
     id = "no-vulnerable-import"
     description = (
-        "Warns when source code imports a package that has open GHSA "
-        "advisories. Verify your locked version is past the fix."
+        "Warns about imports covered by a locally cached GHSA advisory. Check the locked version."
     )
     severity = Severity.WARNING
     events = [HookEvent.PRE_TOOL_USE]

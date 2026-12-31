@@ -3,12 +3,160 @@
 from __future__ import annotations
 
 import logging
+import os
+import re
+import stat
 import subprocess
 import time
 from difflib import SequenceMatcher
 from pathlib import Path
 
+from agentlint.offline import OfflineUnavailable, run_offline
+
 logger = logging.getLogger("agentlint")
+
+
+def _git_metadata(path: Path) -> bytes:
+    """Only inspect bounded, regular config and worktree pointer files."""
+    if path == Path(os.devnull):
+        return b""
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
+        raise OSError("Cannot inspect Git configuration safely")
+    with path.open("rb") as stream:
+        data = stream.read(65537)
+    if len(data) != info.st_size:
+        raise OSError("Git configuration changed during inspection")
+    return data
+
+
+def _config_files(root: Path, env: dict[str, str]):
+    """Locate Git's configuration in an ordinary checkout or linked worktree."""
+    if env.get("GIT_CONFIG_SYSTEM") and env.get("GIT_CONFIG_NOSYSTEM") != "1":
+        yield Path(env["GIT_CONFIG_SYSTEM"])
+    if "GIT_CONFIG_GLOBAL" in env:
+        yield Path(env["GIT_CONFIG_GLOBAL"])
+    else:
+        home = Path.home()
+        yield Path(env.get("XDG_CONFIG_HOME") or home / ".config") / "git/config"
+        yield home / ".gitconfig"
+
+    for directory in (root, *root.parents):
+        git = directory / ".git"
+        if git.is_file():
+            pointer = _git_metadata(git).rstrip(b"\r\n")
+            if not pointer.startswith(b"gitdir: "):
+                raise OSError("Unknown Git directory layout")
+            git = directory / os.fsdecode(pointer[8:])
+        if git.is_dir():
+            yield git / "config.worktree"
+            common = git / "commondir"
+            if common.is_file():
+                git = git / os.fsdecode(_git_metadata(common).rstrip(b"\r\n"))
+            yield git / "config"
+            return
+        if (directory / "HEAD").is_file() and (directory / "objects").is_dir():
+            raise OSError("Unknown Git worktree layout")
+
+
+def _may_run_filters(root: str, env: dict[str, str]) -> bool:
+    """Avoid another process on ordinary reads. Never guess at includes or filters.
+
+    Even status or a name-only diff can run a clean/process filter for a
+    same-size edit. Preserve Git's conversions inside the offline boundary.
+    """
+    overrides = ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_CONFIG_PARAMETERS")
+    if any(env.get(key) for key in overrides) or env.get("GIT_CONFIG_COUNT") not in (None, "", "0"):
+        return True
+    try:
+        directory = Path(root).resolve()
+        for path in _config_files(directory, env):
+            try:
+                data = _git_metadata(directory / path)
+            except FileNotFoundError:
+                continue
+            if re.search(rb"\[\s*(filter|include)", data, re.I):
+                return True
+    except (OSError, RuntimeError, ValueError):
+        return True
+    return False
+
+
+def _compares_checkout(operation: str, options: list[str]) -> bool:
+    if operation != "diff":
+        return operation == "status"
+    # Keep literal paths out of option detection. Unusual revision expressions
+    # take the conservative path, even when they might describe two trees.
+    before_paths = options[: options.index("--")] if "--" in options else options
+    return "--cached" not in before_paths and not any(
+        re.fullmatch(r"[\w./@~^-]+\.{2,3}[\w./@~^-]+", arg) for arg in before_paths
+    )
+
+
+def local_git(
+    root: str,
+    *args: str,
+    timeout: int,
+    text: bool = False,
+    check: bool = False,
+) -> subprocess.CompletedProcess:
+    """Read local Git data without prompting or resolving missing objects remotely."""
+    env = dict(
+        os.environ,
+        GIT_NO_LAZY_FETCH="1",
+        GIT_ALLOW_PROTOCOL="",
+        GIT_TERMINAL_PROMPT="0",
+        GIT_ASKPASS="",
+        SSH_ASKPASS="",
+        GIT_OPTIONAL_LOCKS="0",
+    )
+    env.pop("GIT_EXTERNAL_DIFF", None)
+    command = ["git", "--no-pager"]
+    for setting in (
+        "core.fsmonitor=false",
+        f"core.hooksPath={os.devnull}",
+        "core.askPass=",
+        "credential.helper=",
+        "submodule.recurse=false",
+        "status.submoduleSummary=false",
+        "log.showSignature=false",
+    ):
+        command.extend(["-c", setting])
+    # Some readers use Git's global --literal-pathspecs or -c options.
+    while args[0].startswith("-"):
+        count = 2 if args[0] == "-c" else 1
+        command.extend(args[:count])
+        args = args[count:]
+    operation, *options = args
+    command.append(operation)
+    if operation in {"diff", "status"}:
+        # Keep changes to the gitlink itself, never inspect a nested worktree.
+        command.append("--ignore-submodules=dirty")
+    if operation == "diff":
+        command.extend(["--no-ext-diff", "--no-textconv", "--submodule=short"])
+    command.extend(options)
+    # Checkpoints modify the worktree. Even their cleanup must stay local.
+    isolated = operation in {"stash", "log"}
+    if _compares_checkout(operation, options):
+        # Pin the system file on the fast path. Git otherwise uses an implicit
+        # build-specific prefix whose filters we cannot detect without a probe.
+        config = env.copy()
+        config.setdefault("GIT_CONFIG_SYSTEM", "/etc/gitconfig")
+        if _may_run_filters(root, config):
+            isolated = True
+        else:
+            env = config
+    run = run_offline if isolated else subprocess.run
+    return run(
+        command,
+        cwd=root,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=timeout,
+        check=check,
+        text=text,
+    )
 
 
 def snapshot_counts(before: str | None, after: str) -> tuple[int, int]:
@@ -63,15 +211,9 @@ def ignored_output(project_dir: str, path: str | Path, directories: set[str]) ->
         # disappear from the index, so check that case separately.
         for args in (
             ("check-ignore", "--quiet", "--", "./" + path),
-            ("--literal-pathspecs", "diff", "--cached", "--quiet", "--no-ext-diff", "--", path),
+            ("--literal-pathspecs", "diff", "--cached", "--quiet", "--", path),
         ):
-            result = subprocess.run(
-                ["git", *args],
-                cwd=project_dir,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=1,
-            )
+            result = local_git(project_dir, *args, timeout=1)
             if result.returncode:
                 return False
     except (OSError, subprocess.SubprocessError):
@@ -84,33 +226,16 @@ def get_changed_files(project_dir: str) -> list[str]:
     root = Path(project_dir)
     files: set[str] = set()
 
-    # Staged + unstaged changes vs HEAD.
-    try:
-        result = subprocess.run(
-            ["git", "diff", "--name-only", "HEAD"],
-            cwd=project_dir,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        if result.returncode == 0:
-            files.update(str(root / f) for f in result.stdout.strip().split("\n") if f)
-    except (subprocess.TimeoutExpired, FileNotFoundError):
-        pass
-
-    # Untracked files (new files not yet committed).
-    try:
-        result = subprocess.run(
-            ["git", "ls-files", "--others", "--exclude-standard"],
-            cwd=project_dir,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        if result.returncode == 0:
-            files.update(str(root / f) for f in result.stdout.strip().split("\n") if f)
-    except (subprocess.TimeoutExpired, FileNotFoundError):
-        pass
+    for args in (
+        ("diff", "--name-only", "-z", "HEAD", "--"),
+        ("ls-files", "--others", "--exclude-standard", "-z", "--"),
+    ):
+        try:
+            output = local_git(project_dir, *args, timeout=10, check=True).stdout
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning("Local Git %s unavailable (%s)", args[0], type(exc).__name__)
+            continue
+        files.update(str(root / os.fsdecode(f)) for f in output.split(b"\0") if f)
 
     return sorted(files)
 
@@ -120,33 +245,22 @@ def get_diff_files(project_dir: str, diff_range: str | None = None) -> list[str]
     if not diff_range:
         return get_changed_files(project_dir)
 
-    root = Path(project_dir)
+    if diff_range.startswith("-"):
+        raise ValueError("Expected a Git revision or range")
     try:
-        result = subprocess.run(
-            ["git", "diff", "--name-only", diff_range],
-            cwd=project_dir,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        if result.returncode == 0:
-            return sorted(str(root / f) for f in result.stdout.strip().split("\n") if f)
-        logger.warning("git diff failed (exit %d): %s", result.returncode, result.stderr.strip())
-    except (subprocess.TimeoutExpired, FileNotFoundError):
-        pass
+        output = local_git(
+            project_dir, "diff", "--name-only", "-z", diff_range, "--", timeout=10, check=True
+        ).stdout
+        return sorted(os.path.join(project_dir, os.fsdecode(f)) for f in output.split(b"\0") if f)
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("Local Git comparison unavailable (%s)", type(exc).__name__)
     return []
 
 
 def is_git_repo(project_dir: str) -> bool:
     """Check if the directory is inside a git repository."""
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--is-inside-work-tree"],
-            cwd=project_dir,
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
+        result = local_git(project_dir, "rev-parse", "--is-inside-work-tree", timeout=5)
         return result.returncode == 0
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
         return False
@@ -155,14 +269,10 @@ def is_git_repo(project_dir: str) -> bool:
 def git_has_changes(project_dir: str) -> bool:
     """Check if the working tree has uncommitted changes (staged or unstaged)."""
     try:
-        result = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=project_dir,
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
+        result = local_git(project_dir, "status", "--porcelain", timeout=5)
         return result.returncode == 0 and bool(result.stdout.strip())
+    except OfflineUnavailable:
+        raise
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
         return False
 
@@ -170,14 +280,10 @@ def git_has_changes(project_dir: str) -> bool:
 def git_stash_push(project_dir: str, message: str) -> bool:
     """Create a git stash with the given message. Returns True if stash was created."""
     try:
-        result = subprocess.run(
-            ["git", "stash", "push", "-m", message],
-            cwd=project_dir,
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
+        result = local_git(project_dir, "stash", "push", "-m", message, text=True, timeout=5)
         return result.returncode == 0 and "No local changes" not in result.stdout
+    except OfflineUnavailable:
+        raise
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
         logger.debug("git stash push failed", exc_info=True)
         return False
@@ -186,15 +292,11 @@ def git_stash_push(project_dir: str, message: str) -> bool:
 def git_clean_stashes(project_dir: str, prefix: str, max_age_hours: int) -> int:
     """Remove stashes matching prefix older than max_age_hours. Returns count removed."""
     try:
-        result = subprocess.run(
-            ["git", "stash", "list"],
-            cwd=project_dir,
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
+        result = local_git(project_dir, "stash", "list", text=True, timeout=5)
         if result.returncode != 0:
             return 0
+    except OfflineUnavailable:
+        raise
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
         return 0
 
@@ -220,26 +322,20 @@ def git_clean_stashes(project_dir: str, prefix: str, max_age_hours: int) -> int:
     # Get stash creation times and drop old ones.
     for idx in sorted(stash_indices, reverse=True):
         try:
-            ts_result = subprocess.run(
-                ["git", "log", "-1", "--format=%ct", f"stash@{{{idx}}}"],
-                cwd=project_dir,
-                capture_output=True,
-                text=True,
-                timeout=5,
+            ts_result = local_git(
+                project_dir, "log", "-1", "--format=%ct", f"stash@{{{idx}}}", text=True, timeout=5
             )
             if ts_result.returncode != 0:
                 continue
             stash_time = int(ts_result.stdout.strip())
             if stash_time < cutoff:
-                drop_result = subprocess.run(
-                    ["git", "stash", "drop", f"stash@{{{idx}}}"],
-                    cwd=project_dir,
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
+                drop_result = local_git(
+                    project_dir, "stash", "drop", f"stash@{{{idx}}}", text=True, timeout=5
                 )
                 if drop_result.returncode == 0:
                     removed += 1
+        except OfflineUnavailable:
+            raise
         except (subprocess.TimeoutExpired, FileNotFoundError, OSError, ValueError):
             continue
 

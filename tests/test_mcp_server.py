@@ -262,11 +262,11 @@ def test_run_starts_fastmcp(monkeypatch):
     from agentlint import mcp_server
 
     calls = []
-    monkeypatch.setattr(mcp_server.mcp, "run", lambda: calls.append(True))
+    monkeypatch.setattr(mcp_server.mcp, "run", lambda **kwargs: calls.append(kwargs))
 
     mcp_server.run()
 
-    assert calls == [True]
+    assert calls == [{"transport": "stdio", "show_banner": False}]
 
 
 class TestViolationSchemaContract:

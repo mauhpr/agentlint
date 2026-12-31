@@ -73,4 +73,4 @@ Only AgentLint entries are removed.
 ## Troubleshooting
 
 - **Hooks not firing:** confirm `.gemini/settings.json` has a `hooks` key with `agentlint` commands and start a new session. Gemini uses `BeforeTool`/`AfterTool`, not `PreToolUse`/`PostToolUse`.
-- General issues: [Diagnostics](../diagnostics.md). Cloud upload and policy: [AgentChute](../agentchute.md).
+- See [diagnostics](../diagnostics.md) and [offline requirements](../agentchute.md).

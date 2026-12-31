@@ -15,7 +15,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-from agentlint.evidence import exit_status
+from agentlint.adapters.normalize import exit_status
 from agentlint.recorder import safe_command_summary
 from agentlint.session import _cache_dir, workspace_dir
 from agentlint.utils.cache_db import cache_writer

@@ -11,6 +11,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from agentlint import offline
 from agentlint.ci_changes import Change, CIScan, _git, changes
 from agentlint.evidence import (
     TestAssessment,
@@ -334,7 +335,9 @@ def execute_suite(
     output = bytearray()
     limit = 8 * 1024 * 1024
     try:
-        process = subprocess.Popen(argv, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        process = offline.popen_offline(
+            argv, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+        )
     except OSError:
         observe_gap(root, configured, "unknown", ctx.agent_id, git_head(root))
         raise

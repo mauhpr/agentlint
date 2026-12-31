@@ -13,8 +13,9 @@ import hashlib
 import json
 import os
 import sqlite3
-import tempfile
 from pathlib import Path
+
+from agentlint.utils.storage import write_atomic
 
 
 def _cache_dir() -> Path:
@@ -77,23 +78,7 @@ def load_session(key: str | None = None, *, strict: bool = False) -> dict:
 def save_session(state: dict, key: str | None = None) -> None:
     """Persist session state to disk."""
     path = _session_path(key)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = json.dumps(state)
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent, delete=False
-        ) as stream:
-            temporary = stream.name
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    except BaseException:
-        if temporary:
-            with contextlib.suppress(OSError):
-                os.unlink(temporary)
-        raise
+    write_atomic(path, json.dumps(state))
 
 
 def storage_full(exc: BaseException) -> bool:

@@ -62,4 +62,4 @@ Only AgentLint entries are removed.
 ## Troubleshooting
 
 - **Hooks not firing:** confirm `.continue/settings.json` has a `hooks` key with `agentlint` commands. Check whether `.claude/settings.json` also has AgentLint hooks.
-- General issues: [Diagnostics](../diagnostics.md). Cloud upload and policy: [AgentChute](../agentchute.md).
+- See [diagnostics](../diagnostics.md) and [offline requirements](../agentchute.md).

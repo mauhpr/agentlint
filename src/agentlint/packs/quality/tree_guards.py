@@ -6,13 +6,15 @@ import re
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-
-from tree_sitter import Node
+from typing import TYPE_CHECKING
 
 from agentlint.core.analysis import AnalysisDiagnostic, FileAnalysis
 from agentlint.packs.file_patterns import NATIVE_HANDLERS
 from agentlint.packs.quality.guard_sites import EmptyClause, match_sites
 from agentlint.utils.syntax import expression
+
+if TYPE_CHECKING:
+    from tree_sitter import Node
 
 _OWNERS = {
     "class",

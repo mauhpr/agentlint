@@ -132,7 +132,7 @@ def test_nested_projects_do_not_leak_packs_or_repeat_rules(tmp_path, monkeypatch
     extra = NoWildcardImport()
     extra.pack = "extra"
     extra.id = "extra-rule"
-    monkeypatch.setattr("agentlint.packs.load_installed_rules", lambda: [extra])
+    monkeypatch.setattr("agentlint.packs.load_installed_rules", lambda **_: [extra])
     rules = load_project_rules(config, str(tmp_path))
     engine = Engine(config, rules)
     for path, ids in [
@@ -256,14 +256,11 @@ def test_external_timeouts_have_consistent_completion_policy(
     repo._run_ci(tmp_path, config=json.dumps(cfg))
     (tmp_path / "input.txt").write_text("hello")
     repo.git(tmp_path, "add", "input.txt")
-    real_run = subprocess.run
 
     def timeout(argv, **kwargs):
-        if argv[0] == "git":
-            return real_run(argv, **kwargs)
         raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
 
-    monkeypatch.setattr(subprocess, "run", timeout)
+    monkeypatch.setattr("agentlint.offline.run_offline", timeout)
     data = scan(tmp_path, "--staged", exit_code=code)
     [row] = data["external_checks"]
     assert row["status"] == "timeout" and row["required"] is bool(code)

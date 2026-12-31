@@ -12,6 +12,7 @@ from pathlib import Path
 
 from agentlint.core.analysis import AnalysisDiagnostic, FileAnalysis
 from agentlint.core.models import Rule, RuleContext, Violation
+from agentlint.utils.git import local_git
 
 
 def record_rule_coverage(report: dict, path: str, analysis: FileAnalysis) -> None:
@@ -164,9 +165,7 @@ class CIScan:
     def unstaged_count(self) -> int | None:
         """A single diagnostic snapshot on the first mismatch, never evidence of a match."""
         try:
-            paths = _git(
-                self.root, "diff", "--name-only", "--no-ext-diff", "--no-textconv", "-z", "--", "."
-            )
+            paths = _git(self.root, "diff", "--name-only", "-z", "--", ".")
         except (OSError, subprocess.SubprocessError):
             return None
         return paths.count(b"\0")
@@ -194,7 +193,7 @@ class CIScan:
     def _project_matches(self) -> bool | None:
         # Commands without a file argument may inspect a *different* tracked
         # path, even when their first matching file is identical.
-        args = ["diff", "--quiet", "--no-ext-diff", "--no-textconv"]
+        args = ["diff", "--quiet"]
         if self.diff:
             tip = self._selected_tip
             if tip.startswith("-"):
@@ -234,14 +233,7 @@ class CIScan:
 
 
 def _git(root: str, *args: str) -> bytes:
-    return subprocess.run(
-        ["git", *args],
-        cwd=root,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        check=True,
-        timeout=30,
-    ).stdout
+    return local_git(root, *args, check=True, timeout=30).stdout
 
 
 def _read(root: str, change: Change, old: str | None, new: str | None) -> Change:
@@ -284,8 +276,6 @@ def changes(
         "-z",
         "--no-abbrev",
         "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
         "--relative",
     ]
     # Directory names come from project policy. Never treat them as glob patterns.
@@ -299,16 +289,14 @@ def changes(
         args.append("--cached")
     elif diff:
         args.append(diff)
-    elif (
-        subprocess.run(
-            ["git", "rev-parse", "--verify", "HEAD"], cwd=root, capture_output=True, timeout=10
-        ).returncode
-        == 0
-    ):
-        args.append("HEAD")
     else:
-        # An unborn branch has no base commit. Compare against the empty tree.
-        args.append(_git(root, "hash-object", "-t", "tree", "--stdin").decode().strip())
+        head = local_git(root, "rev-parse", "--verify", "--quiet", "HEAD", timeout=10)
+        if head.returncode == 1:
+            # An unborn branch has no base commit. Other Git errors must surface.
+            args.append(_git(root, "hash-object", "-t", "tree", "--stdin").decode().strip())
+        else:
+            head.check_returncode()
+            args.append("HEAD")
     snapshot = _snapshot_source(diff, staged) != "checkout"
     fields = iter(_git(root, *args, "--", *paths).split(b"\0"))
     # --raw and --numstat emit two blocks in the same order. A rename

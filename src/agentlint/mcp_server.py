@@ -160,7 +160,7 @@ def session_resource() -> str:
 
 def run():
     """Entry point for agentlint-mcp script."""
-    mcp.run()
+    mcp.run(transport="stdio", show_banner=False)
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ from contextlib import ExitStack
 from fnmatch import fnmatch
 from pathlib import Path
 
+from agentlint import offline
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.template import build_template_context, checker_command
 
@@ -56,6 +57,7 @@ def _check_input(context: RuleContext, name: str, file_path: str | None, keys: s
         "file_path": context.relative_file_path if file_path else None,
         "input": scan.snapshot if scan and use_snapshot else "checkout",
         "status": "skipped",
+        "network": "offline-required",
     }
     if scan:
         scan.external_checks.append(report)
@@ -273,24 +275,33 @@ class CliIntegration(Rule):
                         report["reason"] = "Unresolved command placeholder"
                     else:
                         argv, env = resolved
-                        result = subprocess.run(
+                        result = offline.run_offline(
                             argv,
                             env=env,
                             cwd=context.project_dir,
+                            stdin=subprocess.DEVNULL,
                             capture_output=True,
                             text=True,
                             errors="replace",
                             timeout=timeout,
                         )
                         report["status"] = "passed" if result.returncode == 0 else "failed"
+                        report["network"] = "denied"
             except subprocess.TimeoutExpired:
                 logger.warning("CLI command '%s' timed out after %ds", name, timeout)
                 report.update(status="timeout", reason=f"Timed out after {timeout}s")
+            except offline.OfflineUnavailable as exc:
+                report.update(status="error", reason=str(exc), network="unavailable")
             except (OSError, ValueError) as exc:
                 logger.warning("CLI command '%s' could not run: %s", name, exc)
                 report.update(status="error", reason=str(exc))
             if report["status"] in {"timeout", "error", "skipped"}:
-                if required or context.ci_scan is not None or "file.snapshot" in keys:
+                if (
+                    required
+                    or context.ci_scan is not None
+                    or "file.snapshot" in keys
+                    or report["network"] == "unavailable"
+                ):
                     violations.append(
                         Violation(
                             rule_id=f"{self.id}/{name}",

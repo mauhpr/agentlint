@@ -1,5 +1,5 @@
 ---
-description: Confirm AgentLint is receiving hooks, diagnose missing protection, preview patches, and inspect effective policy or cloud delivery.
+description: Confirm AgentLint is receiving hooks, diagnose missing protection, preview patches, and inspect effective policy and legacy caches.
 ---
 
 # Hook and policy diagnostics
@@ -70,34 +70,15 @@ selected project, and re-run status before relying on coverage.
 Status also states whether effective pre-tool errors block and warnings advise.
 Pack drift names the selected repository alongside the relative evidence paths.
 
-## Degraded cloud operation
+## Local policy and retained queues
 
-If you use the optional AgentChute service, inspect its cached policy first:
+`agentlint policy status` and `agentlint policy explain` show which cached
+policy version and rules apply. A missing key leaves valid cached policy
+rules enforced. Restart the agent after changing its environment.
 
-```bash
-agentlint policy status
-agentlint policy explain
-```
-
-`policy status` shows the cached policy version, active cached rule IDs,
-whether those rules are enforced, credential presence, and whether connectivity
-has been checked. Add `--online` for a read-only connection probe.
-A missing key stops refresh and event delivery but does not silently disable
-valid cached rules. Cache changes apply on the next hook invocation; restart
-the agent after changing environment variables it inherited.
-
-`status` and `doctor` show the AgentChute delivery state as `healthy`, `off` or
-`degraded`, with pending count, the age of the oldest undelivered event,
-consecutive failures, the next retry time, and the last HTTP status. HTTP 429
-and 503 responses honour `Retry-After` (seconds or HTTP date, at most one hour).
-More than 10,000 undelivered events or a 50 MB queue file produce a warning;
-events are never discarded automatically (`agentlint queue discard-pending`
-remains an explicit action).
-
-When AgentChute is off, a retained queue of at least 1,000 pending events is
-shown as a separate alert in status and an issue in doctor. Inspect the queue
-before deciding whether to retain or discard it. AgentLint never discards it
-automatically.
+Delivery stays off. Use `agentlint queue status` and `agentlint queue inspect`
+to review old events. AgentLint preserves the queue until explicitly retired.
+See [migration guidance](agentchute.md) for archived data and offline execution.
 
 ## Verification and file writes
 
@@ -255,7 +236,7 @@ write checks even when a separate shell log target is temporary.
 `status` and `doctor` list what is **still enforced locally**: pack rules,
 required workspace rules and the cached organization policy (or an explicit
 statement that no organization rules are cached). `doctor` is read-only by
-default; it refreshes the cloud policy only with `--online` or `--fix`.
+default. `--fix` only repairs local configuration.
 
 ## Patch previews
 
@@ -320,7 +301,7 @@ Compare the decision and rule IDs with the original before sharing an
 example. The checker inspects the sample as data. Never execute the embedded
 shell text. A successful process exit can still carry a JSON denial.
 
-New session recordings and AgentChute event summaries likewise omit raw Bash
+New session recordings likewise omit raw Bash
 arguments, prompt text, file paths, search queries, URLs and task descriptions.
 Existing recordings made by older versions are **not** rewritten. Review or
 delete old files with `agentlint recordings list` and `agentlint recordings clear`.

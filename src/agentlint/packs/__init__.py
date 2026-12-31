@@ -14,6 +14,7 @@ from agentlint.models import Rule
 
 if TYPE_CHECKING:
     from agentlint.config import AgentLintConfig
+    from agentlint.extensions import ExtensionBudget
 
 logger = logging.getLogger("agentlint")
 
@@ -41,15 +42,28 @@ def load_rules(active_packs: list[str]) -> list[Rule]:
 
 
 def load_project_rules(
-    config: AgentLintConfig, project_dir: str, *, include_policy: bool = True
+    config: AgentLintConfig,
+    project_dir: str,
+    *,
+    include_policy: bool = True,
+    extension_deadline: float | None = None,
 ) -> list[Rule]:
     """Load built-in, installed custom, repo-local custom, and policy rules."""
     packs = config.configured_packs
     rules = load_rules(packs)
-    rules.extend(r for r in load_installed_rules() if r.pack in packs)
+    budget = None
+    if extension_deadline is not None:
+        from agentlint.extensions import ExtensionBudget
+
+        budget = ExtensionBudget(extension_deadline)
+    rules.extend(r for r in load_installed_rules(budget=budget) if r.pack in packs)
     if config.custom_rules_dir:
         rules.extend(
-            r for r in load_custom_rules(config.custom_rules_dir, project_dir) if r.pack in packs
+            r
+            for r in load_custom_rules(
+                config.custom_rules_dir, project_dir, budget=budget, strict=True
+            )
+            if r.pack in packs
         )
     if include_policy:
         try:
@@ -61,14 +75,39 @@ def load_project_rules(
     return rules
 
 
-def load_installed_rules() -> list[Rule]:
-    """Load custom Rule objects from installed Python entry points."""
+def _entry_point_ids(entries) -> list[list[str]]:
+    """Describe the same installed distributions without running any of their code."""
+    return sorted(
+        [
+            [
+                ep.name,
+                ep.value,
+                ep.dist.name if ep.dist else "",
+                ep.dist.version if ep.dist else "",
+                str(ep.dist.locate_file("")) if ep.dist else "",
+            ]
+            for ep in entries
+        ]
+    )
+
+
+def load_installed_rules(*, budget: ExtensionBudget | None = None) -> list[Rule]:
+    """Inspect local entry point metadata without importing extension code."""
+    entries = entry_points(group="agentlint.rules")
+    if not entries:
+        return []
+    from agentlint.extensions import load_extensions
+
+    return load_extensions(_entry_point_ids(entries), budget=budget)
+
+
+def _installed_rules(failures: list[str], expected: list[list[str]] | None = None) -> list[Rule]:
+    entries = entry_points(group="agentlint.rules")
+    if expected is not None and _entry_point_ids(entries) != expected:
+        failures.append("pack. Installed entry points differ in the isolated interpreter")
+        return []
     rules: list[Rule] = []
-    try:
-        eps = entry_points(group="agentlint.rules")
-    except TypeError:  # pragma: no cover - older importlib.metadata API
-        eps = entry_points().get("agentlint.rules", [])
-    for ep in eps:
+    for ep in entries:
         try:
             factory = ep.load()
             produced = factory()
@@ -78,17 +117,32 @@ def load_installed_rules() -> list[Rule]:
                 for item in produced or []:
                     if isinstance(item, Rule):
                         rules.append(item)
-        except Exception:
-            logger.exception("Failed to load installed AgentLint rules from %s", ep.name)
+        except OSError:
+            # A blocked operation must never silently remove a configured guard.
+            raise
+        except Exception as exc:
+            failures.append(f"entry point {ep.name!r} ({type(exc).__name__})")
     return rules
 
 
-def load_custom_rules(custom_rules_dir: str, project_dir: str) -> list[Rule]:
-    """Load Rule subclasses from .py files in a custom rules directory."""
+def load_custom_rules(
+    custom_rules_dir: str,
+    project_dir: str,
+    *,
+    budget: ExtensionBudget | None = None,
+    strict: bool = False,
+) -> list[Rule]:
+    """Load rules only after the operating system confirms offline execution."""
     root = Path(project_dir) / custom_rules_dir
-    if not root.is_dir():
+    if not root.is_dir() or not any(p for p in root.glob("*.py") if not p.name.startswith("_")):
         return []
+    from agentlint.extensions import load_extensions
 
+    return load_extensions(str(root.absolute()), budget=budget, strict=strict)
+
+
+def _custom_rules(directory: str, failures: list[str]) -> list[Rule]:
+    root = Path(directory)
     rules: list[Rule] = []
     for py_file in sorted(root.glob("*.py")):
         if py_file.name.startswith("_"):
@@ -111,7 +165,9 @@ def load_custom_rules(custom_rules_dir: str, project_dir: str) -> list[Rule]:
                     and hasattr(attr, "id")
                 ):
                     rules.append(attr())
-        except Exception:
-            logger.exception("Failed to load custom rule from %s", py_file)
+        except OSError:
+            raise
+        except Exception as exc:
+            failures.append(f"module {py_file.name!r} ({type(exc).__name__})")
 
     return rules

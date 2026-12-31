@@ -27,16 +27,6 @@ from agentlint import __version__, review_store
 from agentlint import trial as review_trial
 from agentlint.adapters import get_adapter
 from agentlint.adapters._utils import resolve_command
-from agentlint.adapters.claude import ClaudeAdapter
-from agentlint.adapters.codex import CodexAdapter
-from agentlint.adapters.continue_dev import ContinueAdapter
-from agentlint.adapters.cursor import CursorAdapter
-from agentlint.adapters.gemini import GeminiAdapter
-from agentlint.adapters.generic import GenericAdapter
-from agentlint.adapters.grok import GrokAdapter
-from agentlint.adapters.kimi import KimiAdapter
-from agentlint.adapters.mcp import MCPAdapter
-from agentlint.adapters.openai_agents import OpenAIAgentsAdapter
 from agentlint.agents_md import (
     find_agents_md,
     generate_config,
@@ -47,12 +37,14 @@ from agentlint.agents_md import (
 from agentlint.ci_changes import CIScan, changes, record_rule_coverage
 from agentlint.cli_queue import register_queue_commands
 from agentlint.config import load_config
-from agentlint.core.analysis import FileAnalysis
+from agentlint.core.analysis import Certainty, FileAnalysis
 from agentlint.detector import detect_stack
 from agentlint.engine import Engine, EvaluationResult
+from agentlint.entry import _resolve_project_dir, main
 from agentlint.formats.claude_hooks import ClaudeHookFormatter
 from agentlint.formats.cursor_hooks import CursorHookFormatter
 from agentlint.models import AgentEvent, HookEvent, RuleContext, Severity, Violation, to_hook_event
+from agentlint.offline import OfflineUnavailable
 from agentlint.packs import (
     PACK_MODULES,
     load_custom_rules,
@@ -96,16 +88,6 @@ _SUPPORTED_ADAPTERS = (
 _HOOK_PLATFORMS = ("claude", "cursor", "codex", "gemini", "continue", "kimi", "grok")
 
 
-def _resolve_project_dir(project_dir: str | None = None) -> str:
-    """Resolve project directory from explicit arg or environment."""
-    return (
-        project_dir
-        or os.environ.get("AGENTLINT_PROJECT_DIR")
-        or os.environ.get("CLAUDE_PROJECT_DIR")
-        or os.getcwd()
-    )
-
-
 def _bind_native_session(raw: dict, platform: str) -> None:
     """Share native hook state without overriding an explicit integration key."""
     from agentlint.session import native_key
@@ -140,26 +122,6 @@ def _agentchute_policy_metadata() -> dict:
         "updated_at": status.get("updated_at"),
         "error": status.get("error"),
     }
-
-
-def _baseline_agentchute_queue_if_new_key(previous_key: str | None, next_key: str) -> int:
-    if previous_key == next_key:
-        return 0
-    try:
-        from agentlint.agentchute.queue import mark_existing_events_delivered
-
-        return mark_existing_events_delivered()
-    except Exception:
-        logger.debug("Failed to baseline AgentChute queue", exc_info=True)
-        return 0
-
-
-def _echo_queue_baseline(skipped: int) -> None:
-    if skipped:
-        click.echo(
-            f"AgentChute queue: skipped {skipped} pre-pairing event(s); "
-            "future events will upload normally"
-        )
 
 
 def _codex_hooks_enabled() -> bool:
@@ -280,90 +242,6 @@ def _default_shell_profile() -> Path:
     return home / ".profile"
 
 
-def _agentchute_env_block(*, api_url: str, team_key: str) -> str:
-    return "\n".join(
-        [
-            _AGENTCHUTE_ENV_BEGIN,
-            f"export AGENTCHUTE_API_URL={shlex.quote(api_url)}",
-            f"export AGENTCHUTE_LICENSE_KEY={shlex.quote(team_key)}",
-            "export AGENTCHUTE_ENABLED=true",
-            _AGENTCHUTE_ENV_END,
-        ]
-    )
-
-
-def _persist_agentchute_env(*, api_url: str, team_key: str, profile: Path | None = None) -> Path:
-    """Write or replace the managed AgentChute env block in a shell profile."""
-    profile = profile or _default_shell_profile()
-    profile.parent.mkdir(parents=True, exist_ok=True)
-
-    try:
-        text = profile.read_text()
-    except OSError:
-        text = ""
-
-    block = _agentchute_env_block(api_url=api_url, team_key=team_key)
-    pattern = re.compile(
-        rf"{re.escape(_AGENTCHUTE_ENV_BEGIN)}.*?{re.escape(_AGENTCHUTE_ENV_END)}",
-        re.DOTALL,
-    )
-    if pattern.search(text):
-        updated = pattern.sub(block, text)
-    else:
-        suffix = "" if not text or text.endswith("\n") else "\n"
-        updated = f"{text}{suffix}\n{block}\n"
-
-    profile.write_text(updated)
-    return profile
-
-
-def _ensure_agentchute_enabled_config(config_path: Path) -> None:
-    """Enable AgentChute in agentlint.yml without persisting the license key."""
-    if not config_path.exists():
-        return
-
-    text = config_path.read_text()
-    lines = text.splitlines()
-    if not any(line.strip() == "agentchute:" for line in lines):
-        updated = text.rstrip() + "\n\nagentchute:\n  enabled: true\n"
-        config_path.write_text(updated)
-        return
-
-    output: list[str] = []
-    in_agentchute = False
-    saw_enabled = False
-    for line in lines:
-        stripped = line.strip()
-        if stripped == "agentchute:":
-            in_agentchute = True
-            saw_enabled = False
-            output.append(line)
-            continue
-        if in_agentchute and line and not line.startswith((" ", "\t", "#")):
-            if not saw_enabled:
-                output.append("  enabled: true")
-            in_agentchute = False
-        elif (
-            in_agentchute
-            and stripped
-            and not stripped.startswith("#")
-            and not saw_enabled
-            and not stripped.startswith("enabled:")
-        ):
-            output.append("  enabled: true")
-            saw_enabled = True
-        if in_agentchute and stripped.startswith("enabled:"):
-            output.append("  enabled: true")
-            saw_enabled = True
-            continue
-        output.append(line)
-
-    if in_agentchute and not saw_enabled:
-        output.append("  enabled: true")
-
-    config_path.write_text("\n".join(output) + "\n")
-
-
 def _platform_hook_file(platform: str, project_dir: str) -> Path | None:
     base = Path(project_dir)
     if platform == "claude":
@@ -471,81 +349,19 @@ def _resolve_onboard_platforms(raw_platforms: tuple[str, ...], project_dir: str)
 
 
 def _resolve_adapter(adapter_name: str | None = None) -> Any:
-    """Resolve the agent adapter from explicit flag or environment detection.
-
-    Priority:
-    1. Explicit --adapter flag
-    2. Agent-specific environment variables
-    3. Default to Claude (backward compatibility)
-    """
-    _ADAPTERS: dict[str, Any] = {
-        "claude": ClaudeAdapter,
-        "codex": CodexAdapter,
-        "continue": ContinueAdapter,
-        "cursor": CursorAdapter,
-        "gemini": GeminiAdapter,
-        "generic": GenericAdapter,
-        "grok": GrokAdapter,
-        "kimi": KimiAdapter,
-        "mcp": MCPAdapter,
-        "openai": OpenAIAgentsAdapter,
-    }
-
-    if adapter_name:
-        adapter_cls = _ADAPTERS.get(adapter_name)
-        if adapter_cls is None:
-            raise click.UsageError(
-                f"Unknown adapter: {adapter_name}. Supported: {', '.join(_ADAPTERS)}"
-            )
-        return adapter_cls()
-
-    # Auto-detect from environment
-    if os.environ.get("KIMI_SESSION_ID") or os.environ.get("KIMI_PROJECT_DIR"):
-        return KimiAdapter()
-    if os.environ.get("GROK_SESSION_ID") or os.environ.get("GROK_PROJECT_DIR"):
-        return GrokAdapter()
-    if os.environ.get("GEMINI_SESSION_ID") or os.environ.get("GEMINI_PROJECT_DIR"):
-        return GeminiAdapter()
-    if os.environ.get("CODEX_SESSION_ID") or os.environ.get("CODEX_PROJECT_DIR"):
-        return CodexAdapter()
-    if os.environ.get("CONTINUE_SESSION_ID") or os.environ.get("CONTINUE_PROJECT_DIR"):
-        return ContinueAdapter()
-    if os.environ.get("CURSOR_SESSION_ID") or os.environ.get("CURSOR_PROJECT_DIR"):
-        return CursorAdapter()
-    if os.environ.get("OPENAI_RUN_ID") or os.environ.get("OPENAI_THREAD_ID"):
-        return OpenAIAgentsAdapter()
-    if os.environ.get("MCP_SESSION_ID"):
-        return MCPAdapter()
-    # Default to Claude for backward compatibility
-    return ClaudeAdapter()
-
-
-def _configure_logging() -> None:
-    level = os.environ.get("AGENTLINT_LOG_LEVEL", "WARNING").upper()
-    logging.basicConfig(
-        level=getattr(logging, level, logging.WARNING),
-        format="%(name)s: %(message)s",
-        stream=sys.stderr,
-    )
-
-
-class _AgentLintGroup(click.Group):
-    """Turn known user-facing errors into clean CLI messages."""
-
-    def invoke(self, ctx):
-        from agentlint.adapters._utils import UnreadableSettingsError
-
-        try:
-            return super().invoke(ctx)
-        except UnreadableSettingsError as exc:
-            raise click.ClickException(str(exc)) from exc
-
-
-@click.group(cls=_AgentLintGroup)
-@click.version_option(__version__, prog_name="agentlint", message="agentlint %(version)s")
-def main():
-    """AgentLint - Real-time quality guardrails for AI coding agents."""
-    _configure_logging()
+    """Resolve only the chosen host, preserving the existing detection order."""
+    if not adapter_name:
+        for name in ("kimi", "grok", "gemini", "codex", "continue", "cursor"):
+            prefix = name.upper()
+            if os.environ.get(f"{prefix}_SESSION_ID") or os.environ.get(f"{prefix}_PROJECT_DIR"):
+                return get_adapter(name)
+        if os.environ.get("OPENAI_RUN_ID") or os.environ.get("OPENAI_THREAD_ID"):
+            return get_adapter("openai")
+        return get_adapter("mcp" if os.environ.get("MCP_SESSION_ID") else "claude")
+    try:
+        return get_adapter(adapter_name)
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from exc
 
 
 def _record_test_evidence(context):
@@ -707,7 +523,7 @@ def check(
     except (ValueError, yaml.YAMLError) as exc:
         click.echo(f"AgentLint configuration error: {exc}", err=True)
         sys.exit(2)
-    rules = load_project_rules(config, project_dir)
+    rules = []
     try:
         from agentlint.agentchute.policy import missing_required_packs
 
@@ -746,6 +562,9 @@ def check(
     try:
         if read_error:
             raise read_error
+        # Leave time to send the host a denial within a five-second pre-tool hook.
+        host_window = 8.0 if hook_event == HookEvent.POST_TOOL_USE else 3.0
+        rules = load_project_rules(config, project_dir, extension_deadline=started + host_window)
         if tool_name == "Bash" and (config.projects or config.evidence.get("suites")):
             from agentlint.verification import observe_run
 
@@ -771,11 +590,14 @@ def check(
             if read_error or storage_full(exc)
             else "Run agentlint doctor and retry."
         )
+        if isinstance(exc, OfflineUnavailable):
+            action = f"{exc}. Custom rules require working offline isolation."
         result = EvaluationResult(
             violations=[
                 Violation(
                     rule_id="hook-evaluation",
                     severity=Severity.ERROR,
+                    certainty=Certainty.UNKNOWN,
                     message="Safety checks could not complete. No approval issued.",
                     suggestion=action,
                 )
@@ -827,20 +649,11 @@ def check(
         rv = vlog["rule_violations"]
         rv[v.rule_id] = rv.get(v.rule_id, 0) + 1
 
-    # Record event for product insights (opt-in)
-    recording_event = None
     try:
-        from agentlint.agentchute import is_agentchute_enabled
         from agentlint.recorder import is_recording_enabled
 
-        # Build the event payload once; reused for the local recording
-        # AND the optional AgentChute real-time POST so the two paths see the
-        # exact same data. Privacy contract: no raw file content, no raw
-        # prompt — summarize_tool_input enforces that for both paths.
-        recording_needed = is_recording_enabled(config)
-        agentchute_needed = is_agentchute_enabled(config)
-        if recording_needed or agentchute_needed:
-            from agentlint.recorder import summarize_tool_input
+        if is_recording_enabled(config):
+            from agentlint.recorder import append_event, summarize_tool_input
             from agentlint.session import _session_key
 
             recording_event = {
@@ -864,16 +677,7 @@ def check(
                 "agentlint_version": __version__,
                 "policy": _agentchute_policy_metadata(),
             }
-            session_key = _session_key()
-            if recording_needed:
-                from agentlint.recorder import append_event
-
-                append_event(recording_event, key=session_key)
-            if agentchute_needed:
-                from agentlint.agentchute.queue import enqueue_event, trigger_background_flush
-
-                enqueue_event(recording_event, session_key=session_key, config=config)
-                trigger_background_flush(config=config)
+            append_event(recording_event, key=_session_key())
     except Exception as exc:
         if storage_full(exc):
             storage_error = exc
@@ -1026,7 +830,6 @@ def check_patch(patch_file, project_dir: str | None, cwd: str | None, as_json: b
     except (ValueError, yaml.YAMLError) as exc:
         click.echo(f"AgentLint configuration error: {exc}", err=True)
         sys.exit(2)
-    rules = load_project_rules(config, project_dir)
     rules_config = config.hook_rules
     context = RuleContext(
         event=HookEvent.PRE_TOOL_USE,
@@ -1038,7 +841,20 @@ def check_patch(patch_file, project_dir: str | None, cwd: str | None, as_json: b
         agent_platform="codex",
         working_directory=os.path.abspath(cwd) if cwd else None,
     )
-    result, _ = _evaluate_tool_call(context, config, rules, patch=True)
+    try:
+        rules = load_project_rules(config, project_dir)
+        result, _ = _evaluate_tool_call(context, config, rules, patch=True)
+    except OfflineUnavailable as exc:
+        result = EvaluationResult(
+            violations=[
+                Violation(
+                    "hook-evaluation",
+                    f"Patch verification incomplete. {exc}",
+                    Severity.ERROR,
+                    certainty=Certainty.UNKNOWN,
+                )
+            ]
+        )
     blocked = result.is_blocking
     if as_json:
         click.echo(
@@ -2134,21 +1950,12 @@ def _group_ci_violations(violations: list) -> list[list]:
 
 @main.command()
 @click.option("--project-dir", default=None, help="Project directory")
-@click.option(
-    "--team-key",
-    default=None,
-    help=(
-        "AgentChute team key. Enables AgentChute in config and prints the env vars "
-        "to add to your shell or AI tool settings; the secret is not written to disk."
-    ),
-)
-def init(project_dir: str | None, team_key: str | None):
+def init(project_dir: str | None):
     """Initialize AgentLint config in the project."""
     project_dir = _resolve_project_dir(project_dir)
     packs = detect_stack(project_dir)
 
     pack_lines = "\n".join(f"  - {p}" for p in packs)
-    agentchute_enabled = "true" if team_key else "false"
     config_content = f"""# AgentLint Configuration
 # Docs: https://github.com/mauhpr/agentlint
 
@@ -2170,10 +1977,7 @@ rules: {{}}
   #   limit: 300
 
 # recording:
-#   enabled: false  # opt-in session recording for product insights
-
-agentchute:
-  enabled: {agentchute_enabled}  # opt-in cloud dashboard and hybrid security feeds
+#   enabled: false  # optional local session history
 
 # custom_rules_dir: .agentlint/rules/
 # Custom rules with pack = "mypack" activate when "mypack" is listed in packs above
@@ -2184,15 +1988,6 @@ agentchute:
 
     click.echo(f"Created {config_path}")
     click.echo(f"Detected packs: {', '.join(packs)}")
-    if team_key:
-        from agentlint.agentchute.settings import get_api_url
-
-        api_url = get_api_url()
-        click.echo("")
-        click.echo("AgentChute enabled. Add these env vars to your shell or AI tool settings:")
-        click.echo(f"export AGENTCHUTE_API_URL={api_url}")
-        click.echo(f"export AGENTCHUTE_LICENSE_KEY={team_key}")
-        click.echo("export AGENTCHUTE_ENABLED=true")
 
 
 def _read_review(project_dir, *, session_id=None, last=False, adapter=None):
@@ -2268,6 +2063,7 @@ def report(
     session_id: str | None,
 ):
     """Generate session summary report (for Stop event)."""
+    started = time.perf_counter()
     if (last or session_id) and not summary:
         raise click.UsageError("Session selection requires --summary.")
     explicit_project_dir = project_dir
@@ -2333,9 +2129,16 @@ def report(
             )
         return
 
-    # Evaluate Stop rules to collect end-of-session violations
+    # Keep the end-of-session summary and cleanup available on worker failure.
     config = load_config(project_dir)
-    rules = load_project_rules(config, project_dir)
+    incomplete = None
+    try:
+        rules = load_project_rules(config, project_dir, extension_deadline=started + 28.0)
+    except OfflineUnavailable as exc:
+        from agentlint.agentchute.policy import build_policy_rules
+
+        rules = [*load_rules(config.configured_packs), *build_policy_rules()]
+        incomplete = str(exc)
 
     context = RuleContext(
         event=HookEvent.STOP,
@@ -2356,6 +2159,10 @@ def report(
         cb_state=cb_state,
         session_state=session_state,
     )
+    if incomplete or any(v.certainty == Certainty.UNKNOWN for v in result.violations):
+        report_text += "\nSession checks incomplete. " + (
+            incomplete or "Review reported rule failures."
+        )
     if details:
         report_text += "\n" + reporter.format_review(details, compact=True)
     output = json.dumps({"systemMessage": report_text, "continue": True})
@@ -2363,12 +2170,10 @@ def report(
 
     # Record final summary entry
     try:
-        from agentlint.agentchute import is_agentchute_enabled
         from agentlint.recorder import is_recording_enabled
 
-        recording_needed = is_recording_enabled(config)
-        agentchute_needed = is_agentchute_enabled(config)
-        if recording_needed or agentchute_needed:
+        if is_recording_enabled(config):
+            from agentlint.recorder import append_event
             from agentlint.session import _session_key
 
             entry = {
@@ -2381,19 +2186,10 @@ def report(
                 ],
                 "rules_evaluated": result.rules_evaluated,
                 "is_blocking": result.is_blocking,
-                "project_dir": project_dir,
+                "project_dir_sha256": hashlib.sha256(project_dir.encode()).hexdigest(),
                 "files_changed": len(changed_files),
             }
-            session_key = _session_key()
-            if recording_needed:
-                from agentlint.recorder import append_event
-
-                append_event(entry, key=session_key)
-            if agentchute_needed:
-                from agentlint.agentchute.queue import enqueue_event, trigger_background_flush
-
-                enqueue_event(entry, session_key=session_key, config=config)
-                trigger_background_flush(config=config)
+            append_event(entry, key=_session_key())
     except Exception:
         logger.warning("Failed to write recording event", exc_info=True)
 
@@ -2441,7 +2237,7 @@ def setup(platform: str, scope: str, project_dir: str | None, dry_run: bool):
             click.echo(f"Enabled Codex hooks in {config_path}.")
             click.echo("Set [features].hooks = true.")
         click.echo(
-            "Restart Codex from the terminal where your AgentLint/AgentChute env vars are set."
+            "Restart Codex from the terminal where your AgentLint environment variables are set."
         )
 
     # Also create agentlint.yml if it doesn't exist
@@ -2452,19 +2248,13 @@ def setup(platform: str, scope: str, project_dir: str | None, dry_run: bool):
 
 
 @main.command()
-@click.option(
-    "--dry-run", is_flag=True, help="Print the detected update command without running it"
-)
-def update(dry_run: bool):
-    """Update AgentLint using the detected installer."""
+@click.option("--dry-run", is_flag=True, hidden=True, expose_value=False)
+def update():
+    """Print the installer command for a manual update. AgentLint stays offline."""
     kind, command = _detect_update_command()
     click.echo(f"Detected install: {kind}")
     click.echo("Command to run: " + " ".join(shlex.quote(part) for part in command))
-    if dry_run:
-        return
-    result = subprocess.run(command, check=False)
-    if result.returncode != 0:
-        raise click.ClickException("Installer failed with exit code " + str(result.returncode))
+    click.echo("Run this command separately to update. No installer was started.")
 
 
 @main.command()
@@ -2475,87 +2265,24 @@ def update(dry_run: bool):
     multiple=True,
     help="Coding agent to configure. Repeat or use comma list. Use auto/all.",
 )
-@click.option("--team-key", default=None, help="AgentChute license key")
-@click.option("--api-url", default=None, help="AgentChute API URL")
-@click.option("--no-update", is_flag=True, help="Skip AgentLint self-update")
-@click.option("--yes", is_flag=True, help="Accept defaults without prompts")
-@click.option("--open-dashboard", is_flag=True, help="Open the AgentChute dashboard when finished")
+@click.option("--no-update", is_flag=True, hidden=True, expose_value=False)
+@click.option("--yes", is_flag=True, hidden=True, expose_value=False)
 @click.option("--dry-run", is_flag=True, help="Show actions without writing files")
-def onboard(
-    project_dir: str | None,
-    platforms: tuple[str, ...],
-    team_key: str | None,
-    api_url: str | None,
-    no_update: bool,
-    yes: bool,
-    open_dashboard: bool,
-    dry_run: bool,
-):
-    """Guided setup: update, configure AgentChute, install hooks, and smoke test."""
-    from agentlint.agentchute.settings import (
-        get_api_url,
-        get_license_key,
-        local_credentials_path,
-        save_local_credentials,
-    )
-
+def onboard(project_dir: str | None, platforms: tuple[str, ...], dry_run: bool):
+    """Create a local configuration, install hooks and run a smoke test."""
     project_dir = _resolve_project_dir(project_dir)
     selected = _resolve_onboard_platforms(platforms, project_dir)
-    api_url = api_url or get_api_url()
-    existing_key = get_license_key()
 
     click.echo("AgentLint onboarding")
     click.echo(f"Project: {project_dir}")
     click.echo(f"Coding agents: {', '.join(selected)}")
 
-    if not no_update:
-        kind, command = _detect_update_command()
-        click.echo("Installer: " + kind + " -> " + " ".join(shlex.quote(part) for part in command))
-        if not dry_run and (yes or click.confirm("Update AgentLint now?", default=False)):
-            result = subprocess.run(command, check=False)
-            if result.returncode != 0:
-                raise click.ClickException("AgentLint update failed")
-
-    if team_key is None and existing_key:
-        team_key = existing_key
-
-    if team_key is None and not yes and not dry_run:
-        team_key = click.prompt(
-            "AgentChute license key",
-            default=existing_key or "",
-            hide_input=True,
-        )
-        team_key = team_key.strip() or None
-
     config_path = Path(project_dir) / "agentlint.yml"
-    if dry_run:
-        click.echo(f"Would create/update {config_path}")
-    else:
-        if not config_path.exists():
-            ctx = click.Context(init)
-            ctx.invoke(init, project_dir=project_dir, team_key=team_key)
-        elif team_key:
-            _ensure_agentchute_enabled_config(config_path)
-            click.echo(f"Updated {config_path}: AgentChute enabled")
-
-    if team_key:
+    if not config_path.exists():
         if dry_run:
-            click.echo(f"Would persist AgentChute credentials to {local_credentials_path()}")
-            click.echo(f"Would persist AgentChute env vars to {_default_shell_profile()}")
+            click.echo(f"Would create {config_path}")
         else:
-            skipped = _baseline_agentchute_queue_if_new_key(existing_key, team_key)
-            credentials_path = save_local_credentials(
-                api_url=api_url,
-                license_key=team_key,
-                enabled=True,
-            )
-            profile = _persist_agentchute_env(api_url=api_url, team_key=team_key)
-            os.environ["AGENTCHUTE_API_URL"] = api_url
-            os.environ["AGENTCHUTE_LICENSE_KEY"] = team_key
-            os.environ["AGENTCHUTE_ENABLED"] = "true"
-            click.echo(f"Saved AgentChute credentials to {credentials_path}")
-            click.echo(f"Saved AgentChute env vars to {profile}")
-            _echo_queue_baseline(skipped)
+            click.Context(init).invoke(init, project_dir=project_dir)
 
     for platform in selected:
         state, path = _hook_status(platform, project_dir)
@@ -2575,17 +2302,7 @@ def onboard(
             click.echo(f"  would write {path}")
 
     if not dry_run:
-        ctx = click.Context(agentlint_test)
-        ctx.invoke(agentlint_test, project_dir=project_dir, flush=True)
-
-    if open_dashboard and not dry_run:
-        import webbrowser
-
-        webbrowser.open(
-            "http://localhost:3001/dashboard"
-            if "localhost" in api_url
-            else "https://app.agentchute.com/dashboard"
-        )
+        click.Context(agentlint_test).invoke(agentlint_test, project_dir=project_dir)
 
 
 @main.command("setup-agent")
@@ -2625,14 +2342,8 @@ def setup_agent(
 
 @main.command("test")
 @click.option("--project-dir", default=None, help="Project directory")
-@click.option(
-    "--flush", is_flag=True, help="Flush the AgentChute queue after enqueueing the test event"
-)
-def agentlint_test(project_dir: str | None, flush: bool):
-    """Run a safe local and AgentChute end-to-end smoke test."""
-    from agentlint.agentchute.queue import enqueue_event, flush_queue
-    from agentlint.session import _session_key
-
+def agentlint_test(project_dir: str | None):
+    """Evaluate a synthetic risky write without executing the tool."""
     project_dir = _resolve_project_dir(project_dir)
     config = load_config(project_dir)
     rules = load_project_rules(config, project_dir)
@@ -2648,41 +2359,13 @@ def agentlint_test(project_dir: str | None, flush: bool):
         config=config.rules,
     )
     result = engine.evaluate(context)
+    incomplete = [v.rule_id for v in result.violations if v.certainty == Certainty.UNKNOWN]
+    if incomplete:
+        raise click.UsageError("Local rule smoke incomplete. Review " + ", ".join(incomplete))
     blocked = result.is_blocking
     click.echo(
         f"Local rule smoke: {'blocked risky fixture' if blocked else 'no block'} ({result.rules_evaluated} rules)"
     )
-
-    event = {
-        "v": 1,
-        "ts": time.time(),
-        "event": "AgentLintTest",
-        "tool_name": "agentlint",
-        "violations": [
-            {"rule_id": v.rule_id, "severity": v.severity.value} for v in result.violations
-        ],
-        "rules_evaluated": result.rules_evaluated,
-        "is_blocking": blocked,
-        "project_dir": project_dir,
-        "agent_platform": "agentlint-test",
-        "agentlint_version": __version__,
-        "policy": _agentchute_policy_metadata(),
-    }
-    event_id = enqueue_event(event, session_key=_session_key(), config=config)
-    if event_id:
-        click.echo(f"AgentChute queue: wrote test event {event_id}")
-    else:
-        click.echo("AgentChute queue: skipped (not enabled or missing key)")
-    if flush:
-        flush_result = flush_queue(max_events=10)
-        if flush_result.aborted_reason:
-            click.echo(f"AgentChute upload: skipped ({flush_result.aborted_reason})")
-        elif flush_result.locked:
-            click.echo("AgentChute upload: queue is locked by another flusher")
-        else:
-            click.echo(
-                f"AgentChute upload: delivered {flush_result.delivered}, failed {flush_result.failed}"
-            )
 
 
 def _policy_test_fixture(template: str) -> tuple[str, str, dict]:
@@ -2721,26 +2404,13 @@ def _policy_test_fixture(template: str) -> tuple[str, str, dict]:
 @main.command("test-policy")
 @click.argument("template")
 @click.option("--project-dir", default=None, help="Project directory")
-@click.option(
-    "--flush", is_flag=True, help="Flush the AgentChute queue after enqueueing the test event"
-)
-@click.option(
-    "--no-refresh", is_flag=True, help="Use the cached policy without refreshing from AgentChute"
-)
-def test_policy(template: str, project_dir: str | None, flush: bool, no_refresh: bool):
-    """Safely simulate a named org-policy template without running a risky command."""
-    from agentlint.agentchute.policy import build_policy_rules, refresh_policy
-    from agentlint.agentchute.queue import enqueue_event, flush_queue
-    from agentlint.session import _session_key
+@click.option("--no-refresh", is_flag=True, hidden=True, expose_value=False)
+def test_policy(template: str, project_dir: str | None):
+    """Simulate a cached policy against a named fixture without running the command."""
+    from agentlint.agentchute.policy import build_policy_rules
 
     project_dir = _resolve_project_dir(project_dir)
     config = load_config(project_dir)
-    if not no_refresh:
-        refresh = refresh_policy()
-        if refresh.ok:
-            click.echo(f"Policy refresh: cached v{refresh.version}")
-        else:
-            click.echo(f"Policy refresh: skipped ({refresh.error})")
 
     tool_name, description, tool_input = _policy_test_fixture(template)
     policy_rules = build_policy_rules()
@@ -2760,39 +2430,6 @@ def test_policy(template: str, project_dir: str | None, flush: bool, no_refresh:
             click.echo(f"Matched: {violation.rule_id} ({violation.severity.value})")
     else:
         click.echo("Matched: none. Check that the template is installed and policy cache is fresh.")
-
-    event = {
-        "v": 1,
-        "ts": time.time(),
-        "event": "PolicySimulation",
-        "tool_name": tool_name,
-        "tool_input": tool_input,
-        "violations": [
-            {"rule_id": v.rule_id, "severity": v.severity.value} for v in result.violations
-        ],
-        "rules_evaluated": result.rules_evaluated,
-        "is_blocking": result.is_blocking,
-        "project_dir": project_dir,
-        "agent_platform": "agentlint-test",
-        "agentlint_version": __version__,
-        "delivery": "queued",
-        "policy": _agentchute_policy_metadata(),
-    }
-    event_id = enqueue_event(event, session_key=_session_key(), config=config)
-    if event_id:
-        click.echo(f"AgentChute queue: wrote policy simulation {event_id}")
-    else:
-        click.echo("AgentChute queue: skipped (not enabled or missing key)")
-    if flush:
-        flush_result = flush_queue(max_events=10)
-        if flush_result.aborted_reason:
-            click.echo(f"AgentChute upload: skipped ({flush_result.aborted_reason})")
-        elif flush_result.locked:
-            click.echo("AgentChute upload: queue is locked by another flusher")
-        else:
-            click.echo(
-                f"AgentChute upload: delivered {flush_result.delivered}, failed {flush_result.failed}"
-            )
 
 
 @main.command("ci-setup")
@@ -2830,54 +2467,16 @@ jobs:
 
 @main.group("env")
 def env_group():
-    """Manage AgentChute shell environment."""
-
-
-@env_group.command("install")
-@click.option("--team-key", prompt=True, hide_input=True, help="AgentChute license key")
-@click.option("--api-url", default=None, help="AgentChute API URL")
-@click.option("--profile", default=None, help="Shell profile to update")
-def env_install(team_key: str, api_url: str | None, profile: str | None):
-    """Persist AgentChute env vars into the shell profile."""
-    from agentlint.agentchute.settings import get_api_url, get_license_key, save_local_credentials
-
-    resolved_api_url = api_url or get_api_url()
-    skipped = _baseline_agentchute_queue_if_new_key(get_license_key(), team_key)
-    credentials_path = save_local_credentials(
-        api_url=resolved_api_url,
-        license_key=team_key,
-        enabled=True,
-    )
-    path = _persist_agentchute_env(
-        api_url=resolved_api_url,
-        team_key=team_key,
-        profile=Path(profile).expanduser() if profile else None,
-    )
-    os.environ["AGENTCHUTE_API_URL"] = resolved_api_url
-    os.environ["AGENTCHUTE_LICENSE_KEY"] = team_key
-    os.environ["AGENTCHUTE_ENABLED"] = "true"
-    click.echo(f"Saved AgentChute credentials to {credentials_path}")
-    click.echo(f"Saved AgentChute env vars to {path}")
-    _echo_queue_baseline(skipped)
-    click.echo("This terminal can use AgentChute immediately.")
-    click.echo("Future terminals can also load env vars with: source " + str(path))
+    """Inspect or remove legacy AgentChute settings."""
 
 
 @env_group.command("show")
 def env_show():
-    """Show AgentChute env status without revealing secrets."""
-    from agentlint.agentchute.settings import (
-        get_api_url,
-        get_enabled_value,
-        get_license_key,
-        local_credentials_path,
-    )
+    """Report only the presence of legacy credentials."""
+    from agentlint.agentchute.settings import get_license_key, local_credentials_path
 
-    key = get_license_key() or ""
-    masked = f"{key[:8]}...{key[-4:]}" if len(key) > 12 else "missing"
-    click.echo(f"AGENTCHUTE_API_URL={get_api_url()}")
-    click.echo(f"AGENTCHUTE_LICENSE_KEY={masked}")
-    click.echo(f"AGENTCHUTE_ENABLED={str(get_enabled_value()).lower()}")
+    click.echo("Delivery is disabled. AgentLint runs locally.")
+    click.echo(f"Resolved key: {'set' if get_license_key() else 'missing'}")
     click.echo(f"Credential file: {local_credentials_path()}")
     click.echo(f"Shell profile: {_default_shell_profile()}")
 
@@ -2917,91 +2516,6 @@ def env_remove(profile: str | None):
     )
     path.write_text(pattern.sub("\n", text).strip() + "\n")
     click.echo(f"Removed AgentChute env block from {path}")
-
-
-@main.command()
-@click.option("--dashboard-url", default=None, help="AgentChute dashboard URL")
-@click.option("--api-url", default=None, help="AgentChute API URL")
-@click.option("--project-dir", default=None, help="Project directory")
-@click.option(
-    "--manual", is_flag=True, help="Paste a license key instead of using dashboard pairing"
-)
-def login(dashboard_url: str | None, api_url: str | None, project_dir: str | None, manual: bool):
-    """Pair this machine with AgentChute through the dashboard."""
-    from agentlint.agentchute.settings import get_api_url, get_license_key, save_local_credentials
-
-    project_dir = _resolve_project_dir(project_dir)
-    api_url = api_url or get_api_url()
-    existing_key = get_license_key()
-    dashboard_url = dashboard_url or (
-        "http://localhost:3001/dashboard/settings/license"
-        if "localhost" in api_url
-        else "https://app.agentchute.com/dashboard/settings/license"
-    )
-    team_key: str | None = None
-    if not manual:
-        try:
-            import webbrowser
-
-            import requests
-
-            api_base = api_url.rstrip("/")
-            response = requests.post(
-                f"{api_base}/dashboard/cli-pairing/start",
-                json={"machine_label": f"AgentLint CLI ({Path(project_dir).name})"},
-                timeout=(1, 2),
-            )
-            response.raise_for_status()
-            pairing = response.json()
-            verification_url = pairing.get("verification_url") or dashboard_url
-            click.echo(f"Opening {verification_url}")
-            click.echo(f"Pairing code: {pairing.get('user_code')}")
-            webbrowser.open(str(verification_url))
-            click.echo("Waiting for dashboard approval...")
-            deadline = time.time() + 600
-            while time.time() < deadline:
-                poll = requests.get(
-                    f"{api_base}/dashboard/cli-pairing/{pairing['pairing_id']}",
-                    timeout=(1, 2),
-                )
-                poll.raise_for_status()
-                status = poll.json()
-                if status.get("status") == "approved" and status.get("full_key"):
-                    team_key = str(status["full_key"])
-                    api_url = str(status.get("api_url") or api_url)
-                    break
-                if status.get("status") in {"expired", "revoked"}:
-                    raise click.ClickException(f"Pairing {status['status']}")
-                time.sleep(2)
-            if team_key is None:
-                raise click.ClickException("Pairing timed out")
-        except Exception as exc:
-            click.echo(f"Dashboard pairing unavailable ({exc}). Falling back to manual key paste.")
-
-    if team_key is None:
-        import webbrowser
-
-        click.echo(f"Opening {dashboard_url}")
-        webbrowser.open(dashboard_url)
-        team_key = click.prompt("Paste the AgentChute license key", hide_input=True)
-
-    skipped = _baseline_agentchute_queue_if_new_key(existing_key, team_key)
-    credentials_path = save_local_credentials(
-        api_url=api_url,
-        license_key=team_key,
-        enabled=True,
-    )
-    profile = _persist_agentchute_env(api_url=api_url, team_key=team_key)
-    os.environ["AGENTCHUTE_API_URL"] = api_url
-    os.environ["AGENTCHUTE_LICENSE_KEY"] = team_key
-    os.environ["AGENTCHUTE_ENABLED"] = "true"
-    config_path = Path(project_dir) / "agentlint.yml"
-    if config_path.exists():
-        _ensure_agentchute_enabled_config(config_path)
-    click.echo(f"Paired. AgentChute credentials saved to {credentials_path}")
-    click.echo(f"Shell env vars saved to {profile}")
-    _echo_queue_baseline(skipped)
-    click.echo("This terminal can use AgentChute immediately.")
 
 
 register_queue_commands(main)
@@ -3068,63 +2582,42 @@ def _cloud_health(config) -> dict:
     """Read-only AgentChute delivery and policy health (no network, no cache writes)."""
     from agentlint.agentchute.policy import policy_diagnostics
     from agentlint.agentchute.queue import queue_status
-    from agentlint.agentchute.settings import get_enabled_value
 
     queue = queue_status()
     policy = policy_diagnostics(config)
-    enabled = bool(get_enabled_value(config))
-    if not enabled:
-        notes = []
-        alerts = []
-        if queue["pending"]:
-            age = queue.get("oldest_pending_age_s")
-            notes.append(
-                f"{queue['pending']} undelivered event(s) remain from when AgentChute was enabled"
-                + (f" (oldest {_format_seconds(age)})" if age is not None else "")
-                + "; they are not being sent. Remove them with "
-                "'agentlint queue discard-pending' if no longer needed."
-            )
-        if queue["pending"] >= 1000:
-            alerts.append(
-                f"Retained queue backlog: {queue['pending']} undelivered events while cloud is off. "
-                "Review 'agentlint queue inspect'; use 'agentlint queue discard-pending' "
-                "only if these events are no longer needed."
-            )
-        return {
-            "enabled": False,
-            "credential_present": policy.get("credential_present"),
-            "queue": queue,
-            "policy": policy,
-            "state": "off",
-            "problems": [],
-            "notes": notes,
-            "alerts": alerts,
-        }
-    degraded = []
-    if queue["pending"] and queue.get("last_outcome") not in (None, "ok"):
-        degraded.append(
-            f"delivery failing ({queue['last_outcome']}"
-            + (f", HTTP {queue['last_http_status']}" if queue.get("last_http_status") else "")
-            + ")"
+    notes, alerts, problems = [], [], []
+    if policy["configured_enabled"]:
+        notes.append(
+            "Legacy delivery settings are inactive. Cached policy remains local. "
+            "See integrations/agentchute for manual migration."
         )
-    if queue.get("oldest_pending_age_s") and queue["oldest_pending_age_s"] > 3600:
-        degraded.append(
-            f"oldest undelivered event is {_format_seconds(queue['oldest_pending_age_s'])} old"
-        )
-    degraded.extend(queue.get("warnings", []))
-    if enabled and not policy.get("cached"):
-        degraded.append("no cached organization policy")
+        if not policy["cached"]:
+            problems.append("no cached organization policy")
     if policy.get("error"):
-        degraded.append(f"last policy refresh failed: {policy['error']}")
+        problems.append("Cached policy needs attention. Run agentlint policy status.")
+    if queue["pending"]:
+        age = queue.get("oldest_pending_age_s")
+        notes.append(
+            f"{queue['pending']} undelivered event(s) remain from when AgentChute was enabled"
+            + (f" (oldest {_format_seconds(age)})" if age is not None else "")
+            + ". They are not being sent. Inspect them with 'agentlint queue inspect'."
+        )
+    if queue.get("error"):
+        problems.append(queue["error"])
+    elif queue["pending"] >= 1000:
+        alerts.append(
+            f"Retained queue backlog of {queue['pending']} undelivered events. "
+            "Review 'agentlint queue inspect' before using 'agentlint queue discard-pending'."
+        )
     return {
-        "enabled": enabled,
+        "enabled": False,
         "credential_present": policy.get("credential_present"),
         "queue": queue,
         "policy": policy,
-        "state": "degraded" if degraded else "healthy",
-        "problems": degraded,
-        "notes": [],
-        "alerts": [],
+        "state": "off",
+        "problems": problems,
+        "notes": notes,
+        "alerts": alerts,
     }
 
 
@@ -3139,6 +2632,8 @@ def _local_protections(config, rules, policy: dict) -> list[str]:
             f"cached organization policy v{policy.get('version')} "
             f"({len(policy.get('active_rule_ids', []))} rules, updated {policy.get('updated_at') or 'unknown'})"
         )
+    elif policy.get("cached"):
+        lines.append("organization policy cached, no active organization rules")
     else:
         lines.append("organization policy: none cached — no organization rules are enforced")
     return lines
@@ -3158,44 +2653,6 @@ def _effective_policy(config, project_dir: str) -> dict:
         "exceptions": len(config.exceptions),
         "rule_origins": config.rule_origins,
     }
-
-
-@main.command()
-@click.option(
-    "--event",
-    required=True,
-)
-@click.option("--adapter", required=True, help="Supported adapter name")
-@click.option("--project-dir", default=None, help="Project directory")
-def observe(event: str, adapter: str, project_dir: str | None):
-    """Passively record native lifecycle state. Never decide an approval."""
-    try:
-        adapter_obj = get_adapter(adapter)
-        raw = json.loads(sys.stdin.read(2_000_001))
-        if not isinstance(raw, dict):
-            raise ValueError("Expected a hook object")
-        adapter_obj.observe_activity(event, raw, _resolve_project_dir(project_dir))
-        try:
-            translated = adapter_obj.translate_event(event)
-        except ValueError:
-            from agentlint.models import to_agent_event
-
-            translated = to_agent_event(to_hook_event(event))
-        if translated in {AgentEvent.POST_TOOL_USE, AgentEvent.POST_TOOL_FAILURE}:
-            from agentlint.activity import pending_context
-            from agentlint.adapters.normalize import activity_payload
-
-            pending = pending_context(
-                _resolve_project_dir(project_dir),
-                activity_payload(adapter_obj, raw).get("session_id"),
-                platform=adapter,
-            )
-            if pending:
-                click.echo(adapter_obj.formatter.add_activity_context(None, translated, pending))
-    except (OSError, ValueError, TypeError, sqlite3.Error):
-        click.echo("AgentLint: activity observation unavailable; host state unknown", err=True)
-    if event == "SubagentStop":
-        click.echo("{}")
 
 
 @main.command()
@@ -3230,10 +2687,10 @@ def status(
     summary: bool,
     section: tuple[str, ...],
 ):
-    """Show AgentLint coverage, effective policy and cloud health. Read-only."""
+    """Show hook coverage, effective policy and local verification status."""
     from importlib.metadata import version as get_version
 
-    from agentlint.agentchute.settings import get_api_url, local_credentials_path
+    from agentlint.agentchute.settings import local_credentials_path
     from agentlint.coverage import describe
 
     project_dir = _resolve_project_dir(project_dir)
@@ -3252,7 +2709,11 @@ def status(
     config_ok = bool(config.layers)
     detected = _detected_agent_platforms(project_dir)
     coverage = {p: _coverage(p, project_dir) for p in _HOOK_PLATFORMS}
-    rules = load_project_rules(config, project_dir)
+    # Viewing stored activity shouldn't import or execute project rules.
+    needs_rules = (not summary or as_json) and (
+        not section or bool({"policy", "local_protections"}.intersection(section))
+    )
+    rules = load_project_rules(config, project_dir) if needs_rules else []
     cloud = _cloud_health(config)
     policy = _effective_policy(config, project_dir)
     local = _local_protections(config, rules, cloud["policy"])
@@ -3396,7 +2857,10 @@ def status(
             click.echo(
                 f"Past AgentLint blocks: {len(past_blocks)} on this page (historical decisions)"
             )
-        click.echo(f"AgentChute: {cloud['state']}; {cloud['queue']['pending']} retained events")
+        retained = cloud["queue"]["pending"]
+        click.echo(
+            f"AgentChute: {cloud['state']}; {retained if retained is not None else 'unknown'} retained events"
+        )
         click.echo("Details: agentlint status --history or --diagnostics")
         return
 
@@ -3484,42 +2948,33 @@ def status(
             click.echo(f"    {prefix} → {proj_packs}")
 
     queue = cloud["queue"]
-    click.echo(f"AgentChute: {cloud['state']}")
-    if not diagnostics:
-        click.echo(
-            f"  {queue['pending']} retained undelivered event(s); "
-            f"{'delivery enabled' if cloud['enabled'] else 'not being sent'}; "
-            "details: agentlint queue inspect"
-        )
+    click.echo("AgentChute: off (local-only)")
+    if not diagnostics and not queue.get("error"):
+        click.echo(f"  {queue['pending']} retained undelivered event(s). No uploads.")
         click.echo("Details: agentlint status --diagnostics")
-    if diagnostics or cloud["enabled"]:
-        click.echo(f"  Enabled: {str(cloud['enabled']).lower()} | API: {get_api_url()}")
+    if diagnostics:
+        click.echo("  Delivery disabled. Legacy settings cannot enable uploads.")
         click.echo(
             f"  Key: {'set' if cloud['credential_present'] else 'missing'} "
             f"| Credential file: {local_credentials_path()}"
         )
         click.echo(
-            f"  Events queued: {queue['pending']} pending / {queue['queued']} total"
+            "  Retained queue size unknown."
+            if queue.get("error")
+            else f"  Events queued: {queue['pending']} pending / {queue['queued']} total"
             + (
                 f", oldest {_format_seconds(queue['oldest_pending_age_s'])} old"
                 if queue.get("oldest_pending_age_s") is not None
                 else ""
             )
         )
-        if queue.get("failures") and cloud["enabled"]:
-            retry = (
-                f"next attempt in {_format_seconds(queue['next_attempt_in_s'])}"
-                if queue.get("next_attempt_in_s")
-                else "retry due now"
-            )
-            click.echo(f"  Delivery: {queue['failures']} consecutive failure(s), {retry}")
         pol = cloud["policy"]
         policy_line = "none"
         if pol.get("cached"):
             policy_line = f"v{pol.get('version')} updated {pol.get('updated_at') or 'unknown'}"
         if pol.get("error"):
             policy_line += f" (error: {pol['error']})"
-        click.echo(f"  Cloud policy: {policy_line}")
+        click.echo(f"  Cached policy: {policy_line}")
     for problem in cloud["problems"]:
         click.echo(f"  ! {problem}")
     if diagnostics:
@@ -3575,8 +3030,8 @@ def status(
         )
     elif cloud.get("alerts") and diagnostics:
         click.echo("Next: review the retained queue backlog above.")
-    elif cloud["state"] == "degraded":
-        click.echo("Next: AgentChute delivery is degraded; local protections above still apply.")
+    elif cloud["problems"]:
+        click.echo("Next: inspect the policy cache with agentlint policy status.")
     else:
         click.echo("All primary checks look healthy.")
 
@@ -3584,14 +3039,13 @@ def status(
 @main.command()
 @click.option("--project-dir", default=None, help="Project directory")
 @click.option("--fix", is_flag=True, help="Repair common issues automatically")
-@click.option(
-    "--online", is_flag=True, help="Also refresh the cloud policy (network call, writes cache)"
-)
+@click.option("--online", is_flag=True, hidden=True)
 def doctor(project_dir: str | None, fix: bool, online: bool):
-    """Diagnose common AgentLint misconfigurations.
-
-    Read-only unless --fix (repairs) or --online (policy refresh) is given.
-    """
+    """Diagnose local configuration and optionally repair it with --fix."""
+    if online:
+        raise click.UsageError(
+            "AgentLint is local-only. Use 'agentlint policy status' for the cache."
+        )
     project_dir = _resolve_project_dir(project_dir)
     issues: list[str] = []
     checks_ok: list[str] = []
@@ -3611,7 +3065,7 @@ def doctor(project_dir: str | None, fix: bool, online: bool):
         issues.append("Config file: agentlint.yml not found. Run 'agentlint init' to create one.")
         if fix:
             ctx = click.Context(init)
-            ctx.invoke(init, project_dir=project_dir, team_key=None)
+            ctx.invoke(init, project_dir=project_dir)
             checks_ok.append("Fix: created agentlint.yml")
 
     config = load_config(project_dir)
@@ -3686,34 +3140,11 @@ def doctor(project_dir: str | None, fix: bool, online: bool):
     else:
         issues.append(f"Session cache: {cache_dir} is not writable")
 
-    from agentlint.agentchute.policy import refresh_policy
-    from agentlint.agentchute.queue import _queue_root
-    from agentlint.agentchute.settings import get_license_key, local_credentials_path
-
-    queue_root = _queue_root()
-    try:
-        queue_root.mkdir(parents=True, exist_ok=True)
-        checks_ok.append(f"AgentChute queue: {queue_root} (writable)")
-    except OSError:
-        issues.append(f"AgentChute queue: {queue_root} is not writable")
+    from agentlint.agentchute.settings import local_credentials_path
 
     credentials_path = local_credentials_path()
     if credentials_path.exists():
-        checks_ok.append(f"AgentChute credentials: {credentials_path} (present)")
-
-    agentchute_cfg = getattr(config, "agentchute", None)
-    license_key = get_license_key()
-    agentchute_configured = bool(
-        license_key or (isinstance(agentchute_cfg, dict) and agentchute_cfg.get("enabled"))
-    )
-    if license_key and (online or fix):
-        policy_result = refresh_policy()
-        if policy_result.ok:
-            checks_ok.append(f"Cloud policy: refreshed v{policy_result.version}")
-        else:
-            issues.append(f"Cloud policy: {policy_result.error}")
-    elif agentchute_configured and not license_key:
-        issues.append("AgentChute env: AGENTCHUTE_LICENSE_KEY not set")
+        checks_ok.append(f"Legacy AgentChute credentials: {credentials_path} (present)")
 
     try:
         cloud = _cloud_health(config)
@@ -3725,21 +3156,13 @@ def doctor(project_dir: str | None, fix: bool, online: bool):
         notes.append(f"AgentChute: {note}")
     for alert in (cloud or {}).get("alerts", []):
         issues.append(f"AgentChute: {alert}")
-    if cloud and cloud["enabled"]:
-        queue = cloud["queue"]
-        summary = f"{queue['pending']} pending"
-        if queue.get("oldest_pending_age_s") is not None:
-            summary += f", oldest {_format_seconds(queue['oldest_pending_age_s'])}"
-        if queue.get("failures"):
-            summary += f", {queue['failures']} consecutive failure(s)"
-            if queue.get("next_attempt_in_s"):
-                summary += f", next retry in {_format_seconds(queue['next_attempt_in_s'])}"
-        (issues if cloud["problems"] else checks_ok).append(
-            f"AgentChute: {cloud['state']} ({summary})"
-            + (f": {'; '.join(cloud['problems'])}" if cloud["problems"] else "")
-        )
-        local = _local_protections(config, load_project_rules(config, project_dir), cloud["policy"])
-        checks_ok.append("Still enforced locally: " + "; ".join(local))
+    if cloud:
+        issues.extend(cloud["problems"])
+        if cloud["problems"] or cloud["policy"].get("cached"):
+            local = _local_protections(
+                config, load_project_rules(config, project_dir), cloud["policy"]
+            )
+            checks_ok.append("Still enforced locally: " + ", ".join(local))
 
     from agentlint.detector import detect_drift
 
@@ -4108,7 +3531,7 @@ def recordings_clear(older_than_days: int | None):
 
 @main.group()
 def agentchute():
-    """Manage AgentChute queue, policy, and cloud status."""
+    """Inspect retained queue and cached policy data."""
 
 
 @agentchute.command("status")
@@ -4118,12 +3541,13 @@ def agentchute_status():
     from agentlint.agentchute.queue import queue_status
 
     q = queue_status()
+    if q.get("error"):
+        raise click.ClickException(q["error"])
     p = policy_status()
     click.echo("AgentChute")
     click.echo(f"  Queue: {q['pending']} pending / {q['queued']} total")
     click.echo(f"  Queue path: {q['queue_path']}")
-    if q.get("next_attempt_at"):
-        click.echo(f"  Next upload attempt: {q['next_attempt_at']}")
+    click.echo("  Local-only. No automatic delivery or retries.")
     click.echo(f"  Policy: {'cached' if p['cached'] else 'not cached'}")
     if p.get("version") is not None:
         click.echo(f"  Policy version: {p['version']}")
@@ -4131,95 +3555,6 @@ def agentchute_status():
         click.echo(f"  Policy updated: {p['updated_at']}")
     if p.get("error"):
         click.echo(f"  Policy error: {p['error']}")
-
-
-@agentchute.command("flush")
-@click.option("--background", is_flag=True, help="Bounded background flush mode")
-@click.option("--max-events", default=None, type=int, help="Maximum queued events to send")
-@click.option("--batch-size", default=50, type=int, help="Maximum events per API batch")
-@click.option("--time-budget", default=3.0, type=float, help="Maximum seconds to spend flushing")
-@click.option("--dry-run", is_flag=True, help="Count events without POSTing")
-def agentchute_flush(
-    background: bool,
-    max_events: int | None,
-    batch_size: int,
-    time_budget: float,
-    dry_run: bool,
-):
-    """Flush queued AgentChute events now."""
-    _flush_agentchute_queue(
-        background=background,
-        max_events=max_events,
-        batch_size=batch_size,
-        time_budget=time_budget,
-        dry_run=dry_run,
-    )
-
-
-@main.command("sync")
-@click.option("--background", is_flag=True, help="Bounded background flush mode")
-@click.option("--max-events", default=None, type=int, help="Maximum queued events to send")
-@click.option("--batch-size", default=50, type=int, help="Maximum events per API batch")
-@click.option("--time-budget", default=3.0, type=float, help="Maximum seconds to spend flushing")
-@click.option("--dry-run", is_flag=True, help="Count events without POSTing")
-def sync(
-    background: bool,
-    max_events: int | None,
-    batch_size: int,
-    time_budget: float,
-    dry_run: bool,
-):
-    """Sync queued AgentChute events now."""
-    _flush_agentchute_queue(
-        background=background,
-        max_events=max_events,
-        batch_size=batch_size,
-        time_budget=time_budget,
-        dry_run=dry_run,
-    )
-
-
-def _flush_agentchute_queue(
-    *,
-    background: bool,
-    max_events: int | None,
-    batch_size: int,
-    time_budget: float,
-    dry_run: bool,
-) -> None:
-    from agentlint.agentchute.queue import flush_queue
-
-    result = flush_queue(
-        max_events=max_events,
-        batch_size=batch_size,
-        time_budget_s=time_budget,
-        dry_run=dry_run,
-    )
-    if background:
-        return
-    if result.locked:
-        click.echo("Another AgentChute flusher is already running.")
-        return
-    if result.aborted_reason:
-        click.echo(f"Flush aborted: {result.aborted_reason}", err=True)
-        raise click.exceptions.Exit(2)
-    verb = "Would deliver" if dry_run else "Delivered"
-    click.echo(
-        f"{verb} {result.delivered} event(s). "
-        f"({result.failed} failed, {result.skipped} skipped, {result.attempted} attempted)"
-    )
-
-
-@agentchute.command("refresh")
-def agentchute_refresh():
-    """Refresh cached AgentChute org policy."""
-    from agentlint.agentchute.policy import refresh_policy
-
-    result = refresh_policy()
-    if not result.ok:
-        click.echo(f"Policy refresh failed: {result.error}", err=True)
-        raise click.exceptions.Exit(2)
-    click.echo(f"Policy cached: version {result.version}")
 
 
 @agentchute.command("policy")
@@ -4242,16 +3577,16 @@ def agentchute_policy(output_format: str):
 
 @main.group("policy")
 def policy_group():
-    """Inspect and refresh cached AgentChute workspace policy."""
+    """Inspect the cached workspace policy."""
 
 
 @policy_group.command("status")
-@click.option("--online", is_flag=True, help="Test AgentChute connectivity (no cache changes)")
+@click.option("--online", is_flag=True, hidden=True)
 def policy_status_command(online: bool):
     """Show local policy cache status."""
     from agentlint.agentchute.policy import policy_diagnostics
 
-    status_data = policy_diagnostics(online=online)
+    status_data = policy_diagnostics(load_config(_resolve_project_dir()), online=online)
     click.echo(f"Workspace policy: {'cached' if status_data['cached'] else 'not cached'}")
     if status_data.get("version") is not None:
         click.echo(f"Version: {status_data['version']}")
@@ -4259,27 +3594,36 @@ def policy_status_command(online: bool):
         click.echo(f"Updated: {status_data['updated_at']}")
     if status_data.get("error"):
         click.echo(f"Error: {status_data['error']}")
-    click.echo(f"AgentChute enabled: {str(status_data['configured_enabled']).lower()}")
+    click.echo("AgentChute delivery: off (local-only)")
     click.echo(f"Credential: {'set' if status_data['credential_present'] else 'missing'}")
     click.echo(f"Connection: {status_data['connection']}")
     click.echo(f"Cached rules enforced: {str(status_data['cached_rules_enforced']).lower()}")
     if status_data["active_rule_ids"]:
         click.echo(f"Active cached rules: {', '.join(status_data['active_rule_ids'])}")
-    click.echo(
-        "Restart: policy cache changes apply on the next hook; restart the agent after environment changes"
+    click.echo("Cache changes apply on the next hook.")
+
+
+@click.command(
+    hidden=True, context_settings={"ignore_unknown_options": True, "allow_extra_args": True}
+)
+def _moved_integration():
+    raise click.ClickException(
+        "AgentLint is local-only. No data was sent. Inspect cached rules with "
+        "'agentlint policy status'. See integrations/agentchute in the source repository "
+        "for the separate, manual migration tool."
     )
 
 
-@policy_group.command("refresh")
-def policy_refresh_command():
-    """Refresh cached AgentChute workspace policy."""
-    from agentlint.agentchute.policy import refresh_policy
-
-    result = refresh_policy()
-    if not result.ok:
-        click.echo(f"Policy refresh failed: {result.error}", err=True)
-        raise click.exceptions.Exit(2)
-    click.echo(f"Policy cached: version {result.version}")
+for _group, _name in (
+    (main, "login"),
+    (main, "sync"),
+    (env_group, "install"),
+    (agentchute, "flush"),
+    (agentchute, "refresh"),
+    (policy_group, "refresh"),
+    (main.commands["queue"], "flush"),
+):
+    _group.add_command(_moved_integration, name=_name)
 
 
 @policy_group.command("explain")
@@ -4287,24 +3631,20 @@ def policy_refresh_command():
 def policy_explain_command(output_format: str):
     """Explain effective cached policy behavior."""
     from agentlint.agentchute.policy import (
-        load_cached_policy,
+        inspect_policy,
         missing_required_packs,
-        policy_diagnostics,
         required_packs,
     )
 
-    policy = load_cached_policy()
-    status_data = policy_diagnostics()
+    policy, status_data = inspect_policy(load_config(_resolve_project_dir()))
     if policy is None:
         click.echo("No AgentChute policy cache found.")
         if status_data.get("error"):
             click.echo(f"Policy error: {status_data['error']}")
         raise click.exceptions.Exit(1)
 
-    rules = [rule for rule in policy.get("rules") or [] if isinstance(rule, dict)]
-    active_rules = [rule for rule in rules if rule.get("enabled", True) is not False]
-    locked_rules = [rule for rule in active_rules if rule.get("locked") is True]
-    active_rule_ids = [str(rule.get("id")) for rule in active_rules if rule.get("id")]
+    active_rule_ids = status_data["active_rule_ids"]
+    locked_rules = status_data["locked_rules"]
     packs = required_packs(policy)
     missing = missing_required_packs(policy)
     cloud_feeds = [
@@ -4320,9 +3660,9 @@ def policy_explain_command(output_format: str):
                     "version": policy.get("version"),
                     "updated_at": policy.get("updated_at"),
                     "organization_id": policy.get("organization_id"),
-                    "rules": len(active_rules),
+                    "rules": len(active_rule_ids),
                     "rule_ids": active_rule_ids,
-                    "locked_rules": len(locked_rules),
+                    "locked_rules": locked_rules,
                     "required_packs": len(packs),
                     "cloud_feeds": cloud_feeds,
                     "missing_required_packs": missing,
@@ -4344,7 +3684,7 @@ def policy_explain_command(output_format: str):
     click.echo(f"Cache: {'valid' if status_data['cached'] else 'missing'}")
     if policy.get("updated_at"):
         click.echo(f"Updated: {policy['updated_at']}")
-    click.echo(f"Rules: {len(active_rules)} active, {len(locked_rules)} locked")
+    click.echo(f"Rules: {len(active_rule_ids)} active, {locked_rules} locked")
     if active_rule_ids:
         click.echo(f"Rule IDs: {', '.join(active_rule_ids[:10])}")
     click.echo(f"Required packs: {len(packs)}")
@@ -4353,12 +3693,7 @@ def policy_explain_command(output_format: str):
     if missing:
         click.echo(f"Missing custom packs: {', '.join(missing)}")
     click.echo("Hook behavior: local-only, no network required")
-    click.echo(
-        f"Connection: {status_data['connection']} (use 'agentlint policy status --online' to test)"
-    )
-    click.echo(
-        "Restart: policy cache changes apply on the next hook; restart after environment changes"
-    )
+    click.echo("Cache changes apply on the next hook.")
 
 
 if __name__ == "__main__":

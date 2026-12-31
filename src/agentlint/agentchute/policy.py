@@ -7,24 +7,18 @@ import json
 import logging
 import os
 import time
-from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
 from pathlib import Path
 from typing import Any
 
-from agentlint.agentchute.client import (
-    _CONNECT_TIMEOUT_S,
-    _READ_TIMEOUT_S,
-    get_api_url,
-    get_license_key,
-)
+from agentlint.agentchute.settings import get_enabled_value, has_agentchute_credentials
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.recorder import safe_command_summary
+from agentlint.utils.storage import write_atomic
 
 logger = logging.getLogger("agentlint.agentchute.policy")
 
-_MAX_POLICY_BYTES = 512 * 1024
 _SUPPORTED_OPERATORS = {
     "equals",
     "contains",
@@ -57,7 +51,7 @@ def load_cached_policy() -> dict | None:
         return None
     try:
         policy = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as e:
+    except (OSError, ValueError) as e:
         _write_meta({"error": f"invalid cached policy: {e}", "checked_at": time.time()})
         return None
     errors = validate_policy(policy)
@@ -67,76 +61,12 @@ def load_cached_policy() -> dict | None:
     return policy
 
 
-@dataclass
-class PolicyRefreshResult:
-    ok: bool
-    version: int | None = None
-    error: str | None = None
-
-
-def refresh_policy() -> PolicyRefreshResult:
-    license_key = get_license_key()
-    if not license_key:
-        return PolicyRefreshResult(ok=False, error="AGENTCHUTE_LICENSE_KEY not set")
-
-    api_url = get_api_url()
-    meta = _read_meta()
-    headers = {
-        "Authorization": f"Bearer {license_key}",
-        "User-Agent": "agentlint/agentchute/policy",
-        "Accept": "application/json",
-    }
-    if meta.get("etag"):
-        headers["If-None-Match"] = meta["etag"]
-
-    try:
-        import requests
-    except ImportError:
-        return PolicyRefreshResult(ok=False, error="requests not installed")
-
-    try:
-        response = requests.get(
-            f"{api_url}/policy",
-            headers=headers,
-            timeout=(_CONNECT_TIMEOUT_S, _READ_TIMEOUT_S),
-        )
-    except Exception as e:  # noqa: BLE001
-        return PolicyRefreshResult(ok=False, error=str(e))
-
-    if response.status_code == 304:
-        cached = load_cached_policy()
-        return PolicyRefreshResult(ok=True, version=(cached or {}).get("version"))
-    if response.status_code != 200:
-        return PolicyRefreshResult(ok=False, error=f"HTTP {response.status_code}")
-    if len(response.content) > _MAX_POLICY_BYTES:
-        return PolicyRefreshResult(ok=False, error="policy payload too large")
-
-    try:
-        policy = response.json()
-    except ValueError:
-        return PolicyRefreshResult(ok=False, error="policy response is not JSON")
-
-    errors = validate_policy(policy)
-    if errors:
-        return PolicyRefreshResult(ok=False, error="; ".join(errors))
-
-    _policy_root().mkdir(parents=True, exist_ok=True)
-    _policy_path().write_text(json.dumps(policy, sort_keys=True), encoding="utf-8")
-    _write_meta(
-        {
-            "etag": response.headers.get("ETag"),
-            "fetched_at": time.time(),
-            "version": policy.get("version"),
-            "updated_at": policy.get("updated_at"),
-            "error": None,
-        }
-    )
-    return PolicyRefreshResult(ok=True, version=policy.get("version"))
-
-
 def policy_status() -> dict:
+    return _cache_status(load_cached_policy())
+
+
+def _cache_status(cached: dict | None) -> dict:
     meta = _read_meta()
-    cached = load_cached_policy()
     return {
         "cached": cached is not None,
         "version": (cached or {}).get("version") or meta.get("version"),
@@ -146,47 +76,31 @@ def policy_status() -> dict:
 
 
 def policy_diagnostics(config=None, *, online: bool = False) -> dict:
-    """Describe local enforcement and optionally test connectivity without changing cache."""
-    from agentlint.agentchute.settings import get_enabled_value
+    """Report local enforcement. The legacy online flag cannot enable network access."""
+    return inspect_policy(config, online=online)[1]
 
-    status = policy_status()
-    cached_policy = load_cached_policy() or {}
-    active_ids = [
-        str(rule["id"])
-        for rule in cached_policy.get("rules", [])
-        if isinstance(rule, dict) and rule.get("enabled", True) is not False and rule.get("id")
-    ]
-    key = get_license_key()
+
+def inspect_policy(config=None, *, online: bool = False) -> tuple[dict | None, dict]:
+    """Describe exactly the rules loadable from one local snapshot."""
+    cached = load_cached_policy()
+    status = _cache_status(cached)
+    rules = build_policy_rules(cached or {})
+    if config is not None:
+        packs = config.configured_packs
+        rules = [rule for rule in rules if config.selects_rule(rule, packs)]
     status.update(
         {
             "configured_enabled": get_enabled_value(config),
-            "credential_present": bool(key),
-            "active_rule_ids": active_ids,
-            "cached_rules_enforced": bool(active_ids),
-            "connection": "not checked",
+            "credential_present": has_agentchute_credentials(),
+            "active_rule_ids": [rule.id for rule in rules],
+            "locked_rules": sum(bool(getattr(rule, "locked", False)) for rule in rules),
+            "cached_rules_enforced": bool(rules),
+            "connection": "local-only" if online else "not checked",
             "restart_for_policy_cache": False,
             "restart_for_environment_changes": True,
         }
     )
-    if not online:
-        return status
-    if not key:
-        status["connection"] = "unavailable: credential missing"
-        return status
-    try:
-        import requests
-
-        response = requests.get(
-            f"{get_api_url()}/policy",
-            headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
-            timeout=(_CONNECT_TIMEOUT_S, _READ_TIMEOUT_S),
-        )
-        status["connection"] = (
-            "connected" if response.status_code in {200, 304} else f"HTTP {response.status_code}"
-        )
-    except Exception as exc:  # noqa: BLE001
-        status["connection"] = f"unavailable: {type(exc).__name__}"
-    return status
+    return cached, status
 
 
 def validate_policy(policy: Any) -> list[str]:
@@ -365,11 +279,11 @@ def _field_value(context: RuleContext, field: str) -> Any:
 
 def _read_meta() -> dict:
     try:
-        return json.loads(_meta_path().read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        meta = json.loads(_meta_path().read_text(encoding="utf-8"))
+        return meta if isinstance(meta, dict) else {}
+    except (OSError, ValueError):
         return {}
 
 
 def _write_meta(meta: dict) -> None:
-    _policy_root().mkdir(parents=True, exist_ok=True)
-    _meta_path().write_text(json.dumps(meta, sort_keys=True), encoding="utf-8")
+    write_atomic(_meta_path(), json.dumps(meta, sort_keys=True))

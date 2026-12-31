@@ -63,7 +63,6 @@ How results reach Cursor:
 - Project directory: `--project-dir`, then `AGENTLINT_PROJECT_DIR`, then `CLAUDE_PROJECT_DIR`, then the hook's working directory.
 - Session state key: `AGENTLINT_SESSION_ID`, then `CURSOR_SESSION_ID`, then the parent process ID.
 - Cursor's native tool names (`Shell`, `Write`, `Delete`) are translated to the canonical `Bash`/`Write` before rules run, so shell and file rules apply to them.
-- If you use the [AgentChute](../agentchute.md) cloud, Cursor must be launched from an environment that has its variables, because hooks inherit Cursor's environment.
 
 ## Uninstall
 
@@ -77,4 +76,4 @@ Only AgentLint entries are removed.
 ## Troubleshooting
 
 - **Hooks not firing:** confirm `.cursor/hooks.json` exists in the opened workspace and reload the window. `agentlint doctor` reports missing or stale installs.
-- General issues: [Diagnostics](../diagnostics.md). Cloud upload and policy: [AgentChute](../agentchute.md).
+- See [diagnostics](../diagnostics.md) and [offline requirements](../agentchute.md).

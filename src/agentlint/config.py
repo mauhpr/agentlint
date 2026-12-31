@@ -12,7 +12,7 @@ from pathlib import Path
 import yaml
 
 from agentlint.detector import detect_stack
-from agentlint.models import Severity
+from agentlint.models import Rule, Severity
 from agentlint.packs import PACK_MODULES
 
 logger = logging.getLogger("agentlint")
@@ -89,6 +89,14 @@ class AgentLintConfig:
             return bool(rule_cfg) if rule_cfg is not None else (rule_id not in _DISABLED_BY_DEFAULT)
         default = rule_id not in _DISABLED_BY_DEFAULT
         return rule_cfg.get("enabled", default)
+
+    def selects_rule(self, rule: Rule, packs: list[str]) -> bool:
+        """Apply the same pack and lock policy in inspection and evaluation."""
+        return (
+            bool(getattr(rule, "locked", False))
+            or rule.id in self.required_rules
+            or (rule.pack in packs and self.is_rule_enabled(rule.id))
+        )
 
     def get_rule_config(self, rule_id: str) -> dict:
         return self.rules.get(rule_id, {})

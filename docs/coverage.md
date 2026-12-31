@@ -88,7 +88,7 @@ For example, `no-destructive-commands` warns on many risky commands but blocks c
 - Language and framework packs are detected from project files when stack detection is enabled. An explicit `packs:` list replaces that detection.
 - `security` is opt-in and adds stricter shell and network checks.
 - `autopilot` is opt-in and experimental, covering production and infrastructure patterns.
-- Feed-backed rules require data from optional [AgentChute](agentchute.md). Their presence in a core pack does not make them offline detectors.
+- Feed-backed rules need a [local snapshot](agentchute.md). They cannot refresh stale or missing data.
 
 Configuration, approvals, exemptions, and the [circuit breaker](configuration.md#circuit-breaker) affect results. Required workspace rules and locked organization rules have additional restrictions; see [shared policy](guides/shared-policy.md).
 
@@ -106,6 +106,6 @@ Use it to catch common mistakes and communicate project policy while work is hap
 
 ## What stays local
 
-Offline checks need no account. AgentChute event delivery is opt-in and uses redacted summaries; see [exactly what is sent](agentchute.md#what-is-sent). Local recording and diagnostic bundles have their own documented behavior in [diagnostics](diagnostics.md).
+Checks need no account and send no telemetry. See [local execution](agentchute.md) and [diagnostics](diagnostics.md) for retained data and recording controls.
 
 Continue with the [quickstart](quickstart.md), [rule catalogue](rules.md), or [configuration reference](configuration.md).

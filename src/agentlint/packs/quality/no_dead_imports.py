@@ -6,12 +6,14 @@ import ast
 import os
 import re
 from collections import defaultdict
-
-from tree_sitter import Node
+from typing import TYPE_CHECKING
 
 from agentlint.core.analysis import FileAnalysis
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.file_patterns import JS_TS_EXTENSIONS
+
+if TYPE_CHECKING:
+    from tree_sitter import Node
 
 _FILE_TOOLS = {"Write", "Edit"}
 

@@ -199,7 +199,6 @@ class NoNvdCriticalCveInstall(Rule):
             severity=self.severity,
             suggestion=(
                 "Use a fixed version or verify the artifact is not the affected product. "
-                "NVD CPE matches are exact local cache matches; refresh with "
-                "`agentlint policy refresh` if needed."
+                "Check the date of your local NVD snapshot."
             ),
         )

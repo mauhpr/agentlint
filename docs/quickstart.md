@@ -44,7 +44,7 @@ Claude Code users can use the [marketplace plugin](https://github.com/mauhpr/age
 
 For [OpenAI Agents SDK](agents/openai-agents.md), [MCP hosts](agents/mcp-hosts.md), or [your own tooling](agents/generic.md), use the dedicated guide. Those paths do not use this native-hook setup flow.
 
-Prefer a guided command? `agentlint onboard` detects agents, installs hooks, offers optional cloud setup, and runs a smoke check.
+Prefer a guided command? `agentlint onboard` detects agents, installs hooks and runs a smoke check.
 
 ## 3. Confirm it's running
 
@@ -70,7 +70,7 @@ You can also exercise the local rule engine without asking an agent to write a f
 agentlint test
 ```
 
-With the default policy, its first line starts with `Local rule smoke: blocked risky fixture`. It evaluates an in-memory proposed `.env` write; it does not create that file. If AgentChute is already enabled, the command also queues a synthetic event. This smoke check verifies the engine and policy, **not** the host's hook wiring; observation is still necessary.
+With the default policy, its first line starts with `Local rule smoke: blocked risky fixture`. It evaluates an in-memory proposed `.env` write; it does not create that file. This smoke check verifies the engine and policy, **not** the host's hook wiring; observation is still necessary.
 
 ## 4. See a block
 

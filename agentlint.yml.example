@@ -70,6 +70,5 @@ rules:
 # Custom rules directory (relative to project root)
 # custom_rules_dir: .agentlint/rules/
 
-# AgentChute cloud dashboard and hybrid security feeds (opt-in)
-# agentchute:
-#   enabled: false
+# Install external check dependencies before enabling them.
+# Direct network access is denied for project commands and Python rules.

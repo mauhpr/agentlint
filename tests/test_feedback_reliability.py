@@ -338,22 +338,15 @@ def test_cached_policy_block_explains_match_source_and_correction(tmp_path, monk
     assert diagnostics["restart_for_policy_cache"] is False
 
 
-def test_online_policy_probe_is_read_only(tmp_path, monkeypatch):
+def test_retired_online_policy_probe_cannot_connect(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTLINT_AGENTCHUTE_POLICY_DIR", str(tmp_path))
     monkeypatch.setenv("AGENTCHUTE_LICENSE_KEY", "TEST_SECRET_SENTINEL")
     calls = []
 
-    class Response:
-        status_code = 200
-
-    def get(url, headers, timeout):
-        calls.append((url, headers, timeout))
-        return Response()
-
-    monkeypatch.setattr("requests.get", get)
+    monkeypatch.setattr("socket.socket.connect", lambda *args: calls.append(args))
     diagnostic = policy_diagnostics(online=True)
-    assert diagnostic["connection"] == "connected"
-    assert len(calls) == 1
+    assert diagnostic["connection"] == "local-only"
+    assert not calls
     assert not (tmp_path / "policy.json").exists()
     assert "TEST_SECRET_SENTINEL" not in json.dumps(diagnostic)
 
@@ -475,3 +468,52 @@ def test_readonly_sql_rejects_unsafe_file_shapes(tmp_path):
     assert not is_readonly_psql_command(
         "psql -h prod-db.internal -c 'BEGIN READ ONLY; SELECT 1 INTO x; COMMIT;'", str(tmp_path)
     )
+
+
+def test_cached_lock_survives_project_exclusions_while_inactive_rules_are_reported(
+    tmp_path, monkeypatch
+):
+    from agentlint.agentchute.policy import build_policy_rules
+
+    monkeypatch.setenv("AGENTLINT_AGENTCHUTE_POLICY_DIR", str(tmp_path))
+    match = {"field": "tool_name", "operator": "equals", "value": "Write"}
+    rules = [
+        {"id": "mandatory", "locked": True, "match": match, "severity": "error"},
+        {"id": "advice", "match": match},
+    ]
+    (tmp_path / "policy.json").write_text(json.dumps({"version": 8, "rules": rules}))
+    config = AgentLintConfig(
+        packs=["python"],
+        exclude_packs=["universal"],
+        rules={"mandatory": {"enabled": False, "allow_paths": ["*"]}, "ignore_paths": ["*"]},
+    )
+    context = RuleContext(
+        HookEvent.PRE_TOOL_USE, "Write", {"file_path": "f.py"}, str(tmp_path), config=config.rules
+    )
+    result = Engine(config, build_policy_rules()).evaluate(context)
+    assert result.is_blocking
+    assert result.rule_ids_evaluated == ["mandatory"]
+    info = policy_diagnostics(config)
+    assert info["active_rule_ids"] == ["mandatory"] and info["locked_rules"] == 1
+    config.packs = ["universal"]
+    config.rules["advice"] = {"enabled": False}
+    assert policy_diagnostics(config)["active_rule_ids"] == ["mandatory"]
+
+
+def test_cached_policy_cli_applies_project_settings(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+
+    from agentlint.cli import main
+
+    monkeypatch.setenv("AGENTLINT_PROJECT_DIR", str(tmp_path))
+    monkeypatch.setenv("AGENTLINT_AGENTCHUTE_POLICY_DIR", str(tmp_path))
+    match = {"field": "tool_name", "operator": "equals", "value": "Write"}
+    snapshot = {"version": 7, "rules": [{"id": "advice", "match": match}]}
+    (tmp_path / "policy.json").write_text(json.dumps(snapshot))
+    (tmp_path / "agentlint.yml").write_text("rules:\n  advice: {enabled: false}\n")
+    info = CliRunner().invoke(main, ["policy", "explain", "--format", "json"])
+    assert info.exit_code == 0, info.output
+    assert json.loads(info.output)["rule_ids"] == []
+    status = CliRunner().invoke(main, ["policy", "status"])
+    assert "Cached rules enforced: false" in status.output
+    assert "Workspace policy: cached" in status.output

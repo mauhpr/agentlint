@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v2.20.0 (2026-12-30) — Local execution and faster observations
+
+- Keep hooks, the CLI, MCP and the plugin local. Legacy AgentChute settings no longer deliver events or refresh policy. Existing cached policies and unsent data remain on disk.
+- **Migration required for connected installations.** Remove cloud commands from automation. The update command now prints installation instructions. See [migration and offline requirements](https://mauhpr.github.io/agentlint/agentchute/).
+- Run trusted project checks and Python rule extensions with direct networking denied on supported Linux and macOS systems. If the operating system cannot enforce this boundary, AgentLint refuses the check. These commands retain local file access.
+- Read local Git data without fetching missing objects or invoking configured external diff helpers. Passive observations load fewer modules and require just one engine invocation through the matching plugin.
+
 ## v2.19.0 (2026-12-30) — Shared analysis and clearer evidence
 
 - Reuse Python syntax trees and JavaScript and TypeScript binding information within each evaluation. Distinguish a reference to an import from a shadowing parameter, and retain uncertainty across mutations and partial parses.

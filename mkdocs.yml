@@ -85,7 +85,7 @@ nav:
       - Diagnostics: diagnostics.md
       - Continuous integration: ci.md
       - MCP server: mcp.md
-      - Optional cloud: agentchute.md
+      - Local execution and migration: agentchute.md
       - CLI reference: cli.md
   - Extending AgentLint:
       - Custom rules: custom-rules.md

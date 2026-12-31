@@ -30,7 +30,7 @@ hooks = true
 
 Do not append `hooks = true` to the end of the file by hand. TOML assigns a bare key to the most recent table, so it can land in an unrelated section and stop Codex from loading its config.
 
-Restart Codex from a terminal that has any AgentLint or AgentChute environment variables you rely on.
+Restart Codex from a terminal that has the AgentLint environment variables you rely on.
 
 ## Verify
 
@@ -127,4 +127,4 @@ Only AgentLint entries are removed. `[features].hooks` in `~/.codex/config.toml`
 - **Never observed:** trust the hooks in `/hooks`, confirm `hooks = true` is under `[features]`, and start a fresh Codex session.
 - **Edits not checked:** make sure the matcher includes `apply_patch`. Codex reports `apply_patch`, not `Write`/`Edit`. Rerun `agentlint setup codex` in the scope you use and re-trust.
 - **Patch denied as ambiguous or missing:** follow the line numbers in the denial and preview with `agentlint check-patch`.
-- General issues: [Diagnostics](../diagnostics.md). No events in the cloud dashboard: [AgentChute](../agentchute.md) and `agentlint agentchute status`.
+- See [diagnostics](../diagnostics.md) and [offline requirements](../agentchute.md).

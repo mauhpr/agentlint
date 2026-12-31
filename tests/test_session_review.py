@@ -354,6 +354,24 @@ def test_report_does_not_create_a_database_and_errors_are_explicit(repo, monkeyp
     assert "deny" in hook(repo, "PreToolUse", "Bash", dict(command="cp source.py output.py"))
 
 
+def test_first_baseline_and_review_are_committed_once(repo, monkeypatch):
+    statements = []
+    connect = review_store.sqlite3.connect
+
+    def trace(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        db.set_trace_callback(statements.append)
+        return db
+
+    monkeypatch.setattr(review_store.sqlite3, "connect", trace)
+    monkeypatch.setenv("AGENTLINT_SESSION_ID", "first")
+    with review_store.update(str(repo), before=True) as data:
+        data["hooks"] = 1
+    assert statements.count("COMMIT") == 1
+    scope, saved = review_store.read(str(repo), session_id="first")
+    assert scope.status == "complete" and saved == {"hooks": 1}
+
+
 def test_overlapping_writers_serialize_and_baseline_once(repo, monkeypatch):
     monkeypatch.setenv("AGENTLINT_SESSION_ID", "shared")
 
@@ -412,7 +430,11 @@ def test_non_repo_and_arbitrary_git_paths(repo, tmp_path, monkeypatch):
     path = repo / "strange\nname 🪐.py"
     path.write_text("example=1")
     assert str(path) in checkout(str(repo))
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(OSError()))
+
+    def unavailable(*args, **kwargs):
+        raise OSError
+
+    monkeypatch.setattr("agentlint.session_scope.local_git", unavailable)
     assert checkout(os.fspath(repo)) is None
 
 

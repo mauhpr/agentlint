@@ -50,7 +50,7 @@ def load_workspace_config(project_dir: str, loader: Callable) -> AgentLintConfig
     required = raw["workspace"].get("required_rules", [])
     if not isinstance(required, list) or any(not isinstance(item, str) for item in required):
         raise ValueError("workspace.required_rules must be a list of rule IDs")
-    known = {rule.id: rule.pack for rule in load_rules(list(PACK_MODULES))}
+    known = {rule.id: rule.pack for rule in load_rules(list(PACK_MODULES))} if required else {}
     if set(required) - known.keys():
         raise ValueError("workspace.required_rules contains an unknown built-in rule")
     base = loader(str(root), strict=True)

@@ -87,4 +87,4 @@ Only AgentLint entries are removed. If nothing else remains, the settings file i
 
 - **Hooks not firing:** confirm `.claude/settings.json` (or `~/.claude/settings.json`) has a `hooks` key with `agentlint` commands, that the binary path in those commands still exists, and that you restarted Claude Code. `agentlint doctor` reports a stale binary path; `agentlint doctor --fix` reinstalls it.
 - **Blocking rule did not block:** the PreToolUse deny must be exit 0 plus JSON. Capture what AgentLint saw with `agentlint check --event PreToolUse --diagnostic-bundle /tmp/al.json < payload.json`.
-- General issues: [Diagnostics](../diagnostics.md). Cloud upload and policy: [AgentChute](../agentchute.md).
+- See [diagnostics](../diagnostics.md) and [offline requirements](../agentchute.md).

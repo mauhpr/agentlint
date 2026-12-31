@@ -1,7 +1,6 @@
-"""AgentChute credential and setting resolution.
+"""Read legacy local credentials and settings for cache access and diagnostics.
 
-Environment variables still win, but ``agentlint login`` also writes a local
-credential file so the current shell can use AgentChute immediately.
+An enabled flag describes a previous installation. It cannot turn on a connection.
 """
 
 from __future__ import annotations
@@ -46,7 +45,7 @@ def load_local_credentials() -> dict[str, Any]:
     path = local_credentials_path()
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -70,8 +69,8 @@ def save_local_credentials(*, api_url: str, license_key: str, enabled: bool = Tr
 
 def get_license_key() -> str | None:
     env_value = os.environ.get(ENV_AGENTCHUTE_LICENSE_KEY)
-    if env_value:
-        return env_value
+    if env_value and env_value.strip():
+        return env_value.strip()
     local_value = load_local_credentials().get("license_key")
     if isinstance(local_value, str) and local_value.strip():
         return local_value.strip()
@@ -107,7 +106,3 @@ def get_enabled_value(config: Any | None = None) -> bool:
 
 def has_agentchute_credentials() -> bool:
     return get_license_key() is not None
-
-
-def is_agentchute_enabled(config: Any | None = None) -> bool:
-    return bool(get_license_key()) and get_enabled_value(config)

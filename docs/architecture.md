@@ -79,7 +79,7 @@ Rules should not know which AI tool invoked them. To add an agent, see
 | `session.py`, `recorder.py`, `reporter.py` | Session state, opt-in local recordings, and the Stop report. |
 | `diagnostics.py` | Sanitized diagnostic bundles (`check --diagnostic-bundle`) and Codex output validation. |
 | `mcp_server.py` | MCP server exposing rule checks as tools. |
-| `agentchute/` | Optional AgentChute client: queue, sync, cached policy. |
+| `agentchute/` | Legacy local policy, feed and queue readers. |
 
 See [approvals-and-evidence.md](approvals-and-evidence.md),
 [diagnostics.md](diagnostics.md) and [mcp.md](mcp.md) for the user-facing side.
@@ -148,21 +148,21 @@ flowchart LR
 
 `stack: auto` activates packs from project files. Explicit `packs:` entries override auto-detection. `universal` and `quality` are always active unless listed in `exclude_packs`. Rule-level configuration lives under `rules:`. See [configuration.md](configuration.md) and [custom-rules.md](custom-rules.md).
 
-## AgentChute Opt-In
+## Local execution boundary
 
-```mermaid
-flowchart LR
-  Engine[Local AgentLint result] --> Queue[Durable local queue]
-  Queue --> Flush[agentlint sync / agentlint queue flush]
-  Flush --> API[AgentChute API]
-  API --> Dashboard[Team dashboard]
-  API --> Feeds[Hybrid security feeds]
-  Feeds --> Rules[Cloud-assisted local rules]
-```
+A passive observation enters through `agentlint.entry`. It records host
+activity without loading the CLI commands or evaluating rules. Active checks
+load the selected packs and adapters. The engine reads local policies and
+receipts. None of these paths starts an upload or model.
 
-AgentChute is disabled unless a license key and opt-in are present. The queue sends privacy-safe event summaries only: rule IDs, severity, timestamps, tool name, session metadata, and sanitized summaries. It does not send raw file contents, full prompts, or full edit strings.
+`offline.py` installs operating system restrictions before executing a project
+command. The launcher uses a private pipe to distinguish setup failure from
+the check's exit code. `extensions.py` keeps Python imports, factories and
+evaluation inside that boundary and exchanges JSON data with the engine.
+The child exits with its rule set. It has no background listener.
 
-Inspect and send the queue with `agentlint queue status`, `agentlint queue inspect` and `agentlint queue flush` (or `agentlint sync`). Inspect the cached workspace policy with `agentlint policy status`, `agentlint policy explain` and `agentlint policy refresh`. See [agentchute.md](agentchute.md) and [cli.md](cli.md).
+See [local execution and migration](agentchute.md) for the trust assumptions
+and supported hosts. Read [CLI help](cli.md) for cache inspection commands.
 
 ## Plugin Repo Relationship
 
@@ -174,7 +174,7 @@ flowchart TB
   Package --> Adapters[All platform adapters]
 ```
 
-The plugin repo is not the core product. It is the Claude Code marketplace packaging layer. All rules, adapters, AgentChute sync, and CLI behavior live in the `agentlint` Python package.
+The plugin packages Claude Code hooks and resolves the installed Python command. The Python package owns all rules, adapters and CLI behavior.
 
 ## Release Boundary
 
@@ -183,6 +183,6 @@ For a release, test these surfaces separately:
 - Core rule engine and adapter tests: `uv run pytest -q`.
 - Package metadata and install behavior (build and install the wheel).
 - Claude Code plugin metadata and binary resolver (`agentlint-plugin` CI).
-- AgentLint-to-AgentChute integration: `agentlint test` runs a local and AgentChute end-to-end smoke test.
+- Offline checks on the supported platforms, including extension loading and passive hooks.
 
 The full maintainer checklist is in [RELEASE.md](https://github.com/mauhpr/agentlint/blob/main/RELEASE.md).
