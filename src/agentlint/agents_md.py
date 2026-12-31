@@ -177,18 +177,24 @@ def generate_config(mapped: dict) -> str:
     return header + yaml.dump(config, default_flow_style=False, sort_keys=False)
 
 
-def merge_with_existing(existing_yaml: str, mapped: dict) -> str:
+def merge_with_existing(
+    existing_yaml: str, mapped: dict, *, detected_packs: list[str] | None = None
+) -> str:
     """Merge AGENTS.md-derived config into existing agentlint.yml content.
 
     Additive: enables additional packs/rules without removing existing ones.
     """
-    try:
-        existing = yaml.safe_load(existing_yaml) or {}
-    except yaml.YAMLError:
-        existing = {}
+    from agentlint.config import validate_structure
 
-    # Merge packs (additive).
-    existing_packs = set(existing.get("packs", ["universal", "quality"]))
+    existing = yaml.safe_load(existing_yaml)
+    if existing is None:
+        existing = {}
+    validate_structure(existing)
+
+    # Writing an explicit list disables detection. Retain the active stack.
+    existing_packs = set(existing.get("packs", []))
+    if not existing_packs and existing.get("stack", "auto") == "auto":
+        existing_packs.update(detected_packs or ["universal", "quality"])
     new_packs = set(mapped.get("packs", []))
     merged_packs = sorted(existing_packs | new_packs)
 

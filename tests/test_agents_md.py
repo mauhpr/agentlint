@@ -275,14 +275,12 @@ class TestMergeWithExisting:
         parsed = yaml.safe_load(result)
         assert "drift-detector" in parsed["rules"]
 
-    def test_handles_malformed_existing_yaml(self):
+    def test_refuses_malformed_existing_yaml(self):
+        import pytest
         import yaml
 
-        existing = "{{{not valid yaml"
-        mapped = {"packs": ["universal", "python"], "rules": {}}
-        result = merge_with_existing(existing, mapped)
-        parsed = yaml.safe_load(result)
-        assert "python" in parsed["packs"]
+        with pytest.raises(yaml.YAMLError):
+            merge_with_existing("{{{not valid yaml", {"packs": ["python"]})
 
     def test_includes_header(self):
         existing = "packs:\n  - universal\n"

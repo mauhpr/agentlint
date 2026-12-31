@@ -184,8 +184,10 @@ def get_rule_setting(rules_dict: dict, rule_id: str, key: str, default=None):
     return default
 
 
-def _validate_structure(raw: dict) -> None:
+def validate_structure(raw: object) -> None:
     """Reject malformed pack selectors before they can silently change rule coverage."""
+    if not isinstance(raw, dict):
+        raise ValueError("AgentLint configuration must be a mapping")
     for key in ("projects", "rules", "evidence"):
         if not isinstance(raw.get(key, {}), dict):
             raise ValueError(f"{key} must be a mapping")
@@ -230,9 +232,7 @@ def _load_local_config(project_dir: str, *, strict: bool = False) -> AgentLintCo
             logger.warning("Invalid YAML in %s, using defaults", selected_path)
             raw = {}
 
-    if not isinstance(raw, dict):
-        raise ValueError("AgentLint configuration must be a mapping")
-    _validate_structure(raw)
+    validate_structure(raw)
     from agentlint.exceptions import validate_exceptions
 
     exceptions = validate_exceptions(raw.get("exceptions", []))

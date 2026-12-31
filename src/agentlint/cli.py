@@ -35,7 +35,7 @@ from agentlint.agents_md import (
 )
 from agentlint.ci_changes import UNFINISHED_CHECKS, CIScan, changes, record_rule_coverage
 from agentlint.cli_queue import register_queue_commands
-from agentlint.config import load_config
+from agentlint.config import find_config_path, load_config
 from agentlint.core.analysis import Certainty, FileAnalysis
 from agentlint.detector import detect_stack
 from agentlint.engine import Engine, EvaluationResult
@@ -2115,44 +2115,60 @@ def _group_ci_violations(violations: list) -> list[list]:
     return grouped
 
 
+def _existing_policy(project_dir: str) -> Path | None:
+    try:
+        return find_config_path(Path(project_dir))
+    except OSError as exc:
+        raise click.ClickException(f"Cannot check for an existing policy: {exc}") from exc
+
+
+def _write_policy(path: Path, content: str, *, original: os.stat_result | None = None) -> None:
+    from agentlint.utils.storage import write_atomic
+
+    try:
+        write_atomic(path, content, original=original, create_only=original is None)
+    except OSError as exc:
+        raise click.ClickException(f"Cannot save {path}: {exc}") from exc
+
+
 @main.command()
 @click.option("--project-dir", default=None, help="Project directory")
 def init(project_dir: str | None):
-    """Initialize AgentLint config in the project."""
-    project_dir = _resolve_project_dir(project_dir)
+    """Create a project policy only if no supported policy file exists."""
+    _init_policy(_resolve_project_dir(project_dir), explicit=True)
+
+
+def _init_policy(project_dir: str, *, explicit: bool = False, dry_run: bool = False) -> None:
+    existing = _existing_policy(project_dir)
+    if existing is not None:
+        if explicit:
+            raise click.ClickException(f"Policy already exists. Edit {existing} directly.")
+        click.echo(f"Keeping existing policy: {existing}")
+        return
+
+    config_path = Path(project_dir) / "agentlint.yml"
+    if dry_run:
+        click.echo(f"Would create {config_path}")
+        return
+
     packs = detect_stack(project_dir)
 
     pack_lines = "\n".join(f"  - {p}" for p in packs)
-    config_content = f"""# AgentLint Configuration
-# Docs: https://github.com/mauhpr/agentlint
-
-stack: auto
+    config_content = f"""# AgentLint project policy
+# https://mauhpr.github.io/agentlint/configuration/
 
 severity: standard  # strict | standard | relaxed
 
+# Packs detected at setup. Remove this list to resume automatic detection.
 packs:
 {pack_lines}
-  # - security  # opt-in: blocks Bash file writes, network exfiltration
-  # - autopilot  # opt-in: production guard, cloud/infra safety, CI/CD pipeline, docker, firewall
-  # - mypack     # custom packs: add name here + set custom_rules_dir below
 
-rules: {{}}
-  # Override individual rules:
-  # no-secrets:
-  #   severity: error
-  # max-file-size:
-  #   limit: 300
-
-# recording:
-#   enabled: false  # optional local session history
-
-# custom_rules_dir: .agentlint/rules/
-# Custom rules with pack = "mypack" activate when "mypack" is listed in packs above
+# To customize a rule, uncomment the whole block below.
+# rules:
+#   max-file-size:
+#     limit: 300
 """
-    config_path = os.path.join(project_dir, "agentlint.yml")
-    with open(config_path, "w") as f:
-        f.write(config_content)
-
+    _write_policy(config_path, config_content)
     click.echo(f"Created {config_path}")
     click.echo(f"Detected packs: {', '.join(packs)}")
 
@@ -2383,7 +2399,7 @@ def _stop_report(project_dir, session_state, changed_files, details, started):
 @click.option("--project-dir", default=None, help="Project directory")
 @click.option("--dry-run", is_flag=True, help="Show what would be written without modifying files")
 def setup(platform: str, scope: str, project_dir: str | None, dry_run: bool):
-    """Install AgentLint hooks into agent settings."""
+    """Install native hooks or print integration instructions."""
     project_dir = _resolve_project_dir(project_dir)
 
     if platform not in _SUPPORTED_ADAPTERS:
@@ -2397,10 +2413,16 @@ def setup(platform: str, scope: str, project_dir: str | None, dry_run: bool):
 
     adapter.install_hooks(project_dir, scope=scope, dry_run=dry_run, cmd=agentlint_cmd)
 
-    if platform in _HOOK_PLATFORMS:
-        click.echo(f"Installed AgentLint hooks for {platform}")
+    if platform not in _HOOK_PLATFORMS:
+        click.echo(f"No files were changed for {platform}. Follow the instructions above.")
+        return
+
+    if dry_run:
+        click.echo(f"Would install AgentLint hooks for {platform} ({scope})")
+        if platform == "codex" and not _codex_hooks_enabled():
+            click.echo("Would enable Codex hooks in ~/.codex/config.toml.")
     else:
-        click.echo(f"No files were changed for {platform}; add the configuration shown above.")
+        click.echo(f"Installed AgentLint hooks for {platform}")
 
     if platform == "codex" and not dry_run:
         if _codex_hooks_enabled():
@@ -2413,11 +2435,8 @@ def setup(platform: str, scope: str, project_dir: str | None, dry_run: bool):
             "Restart Codex from the terminal where your AgentLint environment variables are set."
         )
 
-    # Also create agentlint.yml if it doesn't exist
-    config_path = os.path.join(project_dir, "agentlint.yml")
-    if not dry_run and not os.path.exists(config_path):
-        ctx = click.Context(init)
-        ctx.invoke(init, project_dir=project_dir)
+    if scope == "project":
+        _init_policy(project_dir, dry_run=dry_run)
 
 
 @main.command()
@@ -2450,12 +2469,7 @@ def onboard(project_dir: str | None, platforms: tuple[str, ...], dry_run: bool):
     click.echo(f"Project: {project_dir}")
     click.echo(f"Coding agents: {', '.join(selected)}")
 
-    config_path = Path(project_dir) / "agentlint.yml"
-    if not config_path.exists():
-        if dry_run:
-            click.echo(f"Would create {config_path}")
-        else:
-            click.Context(init).invoke(init, project_dir=project_dir)
+    _init_policy(project_dir, dry_run=dry_run)
 
     for platform in selected:
         state, path = _hook_status(platform, project_dir)
@@ -3284,21 +3298,16 @@ def doctor(project_dir: str | None, fix: bool, online: bool):
     checks_ok: list[str] = []
     notes: list[str] = []  # unverified, not failures (e.g. hooks not yet observed)
 
-    # Check agentlint.yml exists
-    config_path = os.path.join(project_dir, "agentlint.yml")
-    alt_paths = [
-        os.path.join(project_dir, "agentlint.yaml"),
-        os.path.join(project_dir, ".agentlint.yml"),
-    ]
-    if os.path.exists(config_path):
-        checks_ok.append("Config file: agentlint.yml found")
-    elif any(os.path.exists(p) for p in alt_paths):
-        checks_ok.append("Config file: found (alternate name)")
+    config_path = _existing_policy(project_dir)
+    if config_path is not None:
+        if config_path.name == "agentlint.yml":
+            checks_ok.append("Config file: agentlint.yml found")
+        else:
+            checks_ok.append(f"Config file: found (alternate name) {config_path.name}")
     else:
         issues.append("Config file: agentlint.yml not found. Run 'agentlint init' to create one.")
         if fix:
-            ctx = click.Context(init)
-            ctx.invoke(init, project_dir=project_dir)
+            _init_policy(project_dir)
             checks_ok.append("Fix: created agentlint.yml")
 
     config = load_config(project_dir)
@@ -3556,7 +3565,7 @@ def suppress(rule_id: str | None, list_mode: bool, clear: bool, remove_id: str |
 @main.command("import-agents-md")
 @click.option("--project-dir", default=None, help="Project directory")
 @click.option("--dry-run", is_flag=True, help="Preview config without writing")
-@click.option("--merge", "merge_mode", is_flag=True, help="Merge with existing agentlint.yml")
+@click.option("--merge", "merge_mode", is_flag=True, help="Add to the existing project policy")
 def import_agents_md(project_dir: str | None, dry_run: bool, merge_mode: bool):
     """Import conventions from AGENTS.md into AgentLint config."""
     project_dir = _resolve_project_dir(project_dir)
@@ -3574,26 +3583,41 @@ def import_agents_md(project_dir: str | None, dry_run: bool, merge_mode: bool):
     mapped = map_to_config(sections)
 
     click.echo(f"Found AGENTS.md: {agents_path}")
-    click.echo(f"Detected packs: {', '.join(mapped.get('packs', []))}")
+    click.echo(f"AGENTS.md packs: {', '.join(mapped.get('packs', []))}")
     rules = mapped.get("rules", {})
     if rules:
         click.echo(f"Detected rules: {', '.join(rules.keys())}")
 
-    config_path = os.path.join(project_dir, "agentlint.yml")
+    existing = _existing_policy(project_dir)
+    config_path = existing or Path(project_dir) / "agentlint.yml"
+    original = None
+    if existing and merge_mode:
+        from agentlint.utils.paths import read_snapshot
 
-    if merge_mode and os.path.exists(config_path):
-        with open(config_path, encoding="utf-8") as config_file:
-            existing_yaml = config_file.read()
-        output = merge_with_existing(existing_yaml, mapped)
+        try:
+            original = existing.lstat()
+            if existing.is_symlink():
+                raise click.ClickException(f"Edit the linked policy {existing} at its source.")
+            output = merge_with_existing(
+                read_snapshot(existing), mapped, detected_packs=detect_stack(project_dir)
+            )
+        except (OSError, ValueError, yaml.YAMLError, RecursionError) as exc:
+            raise click.ClickException(
+                f"Cannot merge into {existing}. Check the file and its configuration."
+            ) from exc
     else:
+        if existing and not dry_run:
+            raise click.ClickException(
+                f"Policy already exists at {existing}. Preview additions with --merge --dry-run."
+            )
+        mapped["packs"] = sorted(set(mapped["packs"]) | set(detect_stack(project_dir)))
         output = generate_config(mapped)
 
     if dry_run:
         click.echo("\n--- Generated config (dry run) ---")
         click.echo(output)
     else:
-        with open(config_path, "w", encoding="utf-8") as f:
-            f.write(output)
+        _write_policy(config_path, output, original=original)
         click.echo(f"Wrote config to {config_path}")
 
 
