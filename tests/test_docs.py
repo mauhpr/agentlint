@@ -93,6 +93,23 @@ def test_relative_links_and_anchors_resolve():
     assert broken == []
 
 
+def test_llms_index_covers_published_guides():
+    docs = ROOT / "docs"
+    base = "https://mauhpr.github.io/agentlint/"
+    targets = {
+        url.removeprefix(base)
+        for url in _LINK.findall((docs / "llms.txt").read_text())
+        if url.startswith(base) and "#" not in url
+    }
+    pages = {path.relative_to(docs) for path in docs.rglob("*.md")}
+    expected = {
+        "" if path == Path("README.md") else path.with_suffix("").as_posix() + "/"
+        for path in pages
+        if path.parts[0] not in {"plans", "overrides"}
+    }
+    assert targets == expected
+
+
 def test_ci_installations_use_current_engine():
     from agentlint import __version__
 
