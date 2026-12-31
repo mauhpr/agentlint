@@ -15,6 +15,7 @@ from fnmatch import fnmatch
 from pathlib import Path
 
 from agentlint import offline
+from agentlint.core.analysis import Certainty
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.template import build_template_context, checker_command
 
@@ -259,7 +260,9 @@ class CliIntegration(Rule):
             report = _check_input(context, name, file_path, keys)
             if transition:
                 report.update(trigger=context.tool_name, trigger_path=context.relative_file_path)
-            required = cmd_config.get("required", rule_config.get("required", severity.is_blocking))
+            required = context.workspace_required or cmd_config.get(
+                "required", rule_config.get("required", severity.is_blocking)
+            )
             report["required"] = required
             snapshot_path = None
             try:
@@ -285,7 +288,13 @@ class CliIntegration(Rule):
                             errors="replace",
                             timeout=timeout,
                         )
-                        report["status"] = "passed" if result.returncode == 0 else "failed"
+                        if result.returncode < 0:
+                            report.update(
+                                status="error",
+                                reason=f"Checker terminated by signal {-result.returncode}",
+                            )
+                        else:
+                            report["status"] = "passed" if result.returncode == 0 else "failed"
                         report["network"] = "denied"
             except subprocess.TimeoutExpired:
                 logger.warning("CLI command '%s' timed out after %ds", name, timeout)
@@ -306,6 +315,7 @@ class CliIntegration(Rule):
                         Violation(
                             rule_id=f"{self.id}/{name}",
                             message=report["reason"],
+                            certainty=Certainty.UNKNOWN,
                             severity=Severity.ERROR
                             if required
                             else Severity.WARNING

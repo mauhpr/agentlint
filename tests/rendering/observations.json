@@ -1,5 +1,5 @@
 {
-  "sha256": "03eacc16431b2b4224b4c3bc6a809296ba7fef12b44073654bd2d681ec2e7b12",
+  "sha256": "50acbf82d078657cb0e77fa1ea0a03495d54e27c11c7ee788d4f4f76c6e58ca1",
   "blank": {
     "bare-map": "BB..........",
     "positive-prefix": "............",
@@ -60,6 +60,22 @@
     "chain-mutation": "..BBBBBBBBBB",
     "chain-copy": "............",
     "var-shadow": "BB..........",
-    "var-guard": "............"
+    "var-guard": "............",
+    "conditional-direct": "B...........",
+    "conditional-length": "............",
+    "conditional-child": ".B..........",
+    "fixed-sibling": "............",
+    "nullable-child": "B...........",
+    "nonnullable-child": "............",
+    "optional-hidden": ".B..........",
+    "length-hidden": "............",
+    "parenthesized-null": "......BB....",
+    "parenthesized-visible": "............",
+    "destructured-alias": "..BBBBBBBBBB",
+    "destructured-reverse": "............",
+    "mutable-alias": "..BB..BBBB..",
+    "mutable-copy": "............",
+    "late-pop": "BBBBBBBBBBBB",
+    "late-reverse": "............"
   }
 }

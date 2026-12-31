@@ -122,8 +122,8 @@ def test_legacy_settings_cannot_trigger_network_or_queue_work(enabled_by, tmp_pa
         monkeypatch.setenv("AGENTCHUTE_ENABLED", "true")
     if enabled_by == "credentials":
         monkeypatch.delenv("AGENTCHUTE_LICENSE_KEY")
-        settings.save_local_credentials(
-            api_url="https://example.invalid/v1", license_key="ac_team_test_stored"
+        settings.local_credentials_path().write_text(
+            json.dumps({"license_key": "ac_team_test_stored", "enabled": True})
         )
 
     diagnostics = policy.policy_diagnostics(config, online=True)
@@ -138,17 +138,18 @@ def test_legacy_settings_cannot_trigger_network_or_queue_work(enabled_by, tmp_pa
     assert not queue._queue_root().exists()
 
 
-def test_credentials_resolve_without_shell_and_environment_takes_precedence(monkeypatch):
-    settings.save_local_credentials(api_url="https://stored.example/v1/", license_key="stored")
-    assert settings.get_license_key() == "stored"
-    assert settings.get_api_url() == "https://stored.example/v1"
+def test_legacy_configuration_is_presence_only_and_never_changed(monkeypatch):
+    original = json.dumps(
+        {"enabled": True, "license_key": "stored", "api_url": "https://example.invalid"}
+    )
+    path = settings.local_credentials_path()
+    path.write_text(original)
+    assert settings.has_agentchute_credentials() is True
     assert settings.get_enabled_value() is True
-    monkeypatch.setenv("AGENTCHUTE_API_URL", "https://env.example/v1/")
-    monkeypatch.setenv("AGENTCHUTE_LICENSE_KEY", "env")
     monkeypatch.setenv("AGENTCHUTE_ENABLED", "false")
-    assert settings.get_license_key() == "env"
-    assert settings.get_api_url() == "https://env.example/v1"
     assert settings.get_enabled_value() is False
+    assert path.read_text() == original
+    assert not hasattr(settings, "get_license_key")
 
 
 def test_local_credentials_path_uses_xdg_config_home(tmp_path, monkeypatch):
@@ -163,62 +164,23 @@ def test_local_credentials_path_uses_xdg_config_home(tmp_path, monkeypatch):
     assert local_credentials_path() == tmp_path / "xdg" / "agentlint" / "agentchute.json"
 
 
-def test_load_local_credentials_ignores_invalid_files(tmp_path, monkeypatch):
-    from agentlint.agentchute.settings import (
-        ENV_AGENTCHUTE_CREDENTIALS_FILE,
-        load_local_credentials,
-    )
-
-    credentials_file = tmp_path / "agentchute.json"
-    monkeypatch.setenv(ENV_AGENTCHUTE_CREDENTIALS_FILE, str(credentials_file))
-
-    credentials_file.write_text("not-json", encoding="utf-8")
-    assert load_local_credentials() == {}
-
-    credentials_file.write_text('["not", "a", "mapping"]', encoding="utf-8")
-    assert load_local_credentials() == {}
+@pytest.mark.parametrize(
+    "invalid",
+    ["not-json", "[]", '{"license_key":false}', '{"license_key":" "}', "[" * 5000, "x" * 65537],
+)
+def test_damaged_settings_are_not_a_pairing(invalid):
+    path = settings.local_credentials_path()
+    path.write_text(invalid)
+    assert settings.has_agentchute_credentials() is False
+    assert settings.get_enabled_value() is False
+    assert path.read_text() == invalid
 
 
-def test_local_credentials_defaults_and_config_fallback(tmp_path, monkeypatch):
-    from agentlint.agentchute.settings import (
-        ENV_AGENTCHUTE_CREDENTIALS_FILE,
-        get_api_url,
-        get_enabled_value,
-        has_agentchute_credentials,
-        load_local_credentials,
-    )
-
-    credentials_file = tmp_path / "missing.json"
-    monkeypatch.setenv(ENV_AGENTCHUTE_CREDENTIALS_FILE, str(credentials_file))
-    monkeypatch.delenv("AGENTCHUTE_API_URL", raising=False)
-    monkeypatch.delenv("AGENTCHUTE_ENABLED", raising=False)
-    monkeypatch.delenv("AGENTCHUTE_LICENSE_KEY", raising=False)
-
-    class Config:
-        agentchute = {"enabled": True}
-
-    assert load_local_credentials() == {}
-    assert get_api_url() == "https://api.agentchute.com/v1"
-    assert get_enabled_value(Config()) is True
-    assert has_agentchute_credentials() is False
-
-
-def test_save_local_credentials_tolerates_chmod_failure(tmp_path, monkeypatch):
-    from agentlint.agentchute.settings import (
-        ENV_AGENTCHUTE_CREDENTIALS_FILE,
-        load_local_credentials,
-        save_local_credentials,
-    )
-
-    credentials_file = tmp_path / "agentchute.json"
-    monkeypatch.setenv(ENV_AGENTCHUTE_CREDENTIALS_FILE, str(credentials_file))
-    monkeypatch.setattr(
-        "pathlib.Path.chmod",
-        lambda _self, _mode: (_ for _ in ()).throw(OSError("chmod")),
-    )
-
-    assert save_local_credentials(api_url="https://api.example/v1/", license_key="ac_team_x")
-    assert load_local_credentials()["api_url"] == "https://api.example/v1"
+def test_local_credentials_defaults_and_config_fallback():
+    config = AgentLintConfig(agentchute={"enabled": True})
+    assert settings.get_enabled_value(config) is True
+    assert settings.has_agentchute_credentials() is False
+    assert not settings.local_credentials_path().exists()
 
 
 def test_enabled_value_ignores_invalid_boolean_values(tmp_path, monkeypatch):

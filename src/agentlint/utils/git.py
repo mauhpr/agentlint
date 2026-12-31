@@ -8,12 +8,13 @@ import re
 import stat
 import subprocess
 import time
-from difflib import SequenceMatcher
 from pathlib import Path
 
 from agentlint.offline import OfflineUnavailable, run_offline
 
 logger = logging.getLogger("agentlint")
+
+_MAX_LCS_CELLS = 64_000_000
 
 
 def _git_metadata(path: Path) -> bytes:
@@ -159,32 +160,44 @@ def local_git(
     )
 
 
-def snapshot_counts(before: str | None, after: str) -> tuple[int, int]:
-    """Count replacement lines in both directions between two snapshots."""
+def snapshot_counts(before: str | None, after: str) -> tuple[int, int] | None:
+    """Count minimal added and removed lines, or return None for an unbounded diff."""
     old, new = (before or "").splitlines(), after.splitlines()
-    # Strip shared edges first, including long runs of identical lines that
-    # the matcher would otherwise classify as uninformative.
     left = 0
     while left < min(len(old), len(new)) and old[left] == new[left]:
         left += 1
     while min(len(old), len(new)) > left and old[-1] == new[-1]:
         old.pop()
         new.pop()
-    shared = left
-    if shared < min(len(old), len(new)):
-        a, b = old[left:], new[left:]
-        matcher = SequenceMatcher(None, a, b)
-        matched = sum(block.size for block in matcher.get_matching_blocks())
-        if matcher.bpopular:
-            # A run of repeated lines between two changes can have no anchor.
-            # Either aligned subsequence is a lower bound on shared lines.
-            matched = max(
-                matched,
-                sum(x == y for x, y in zip(a, b, strict=False)),
-                sum(x == y for x, y in zip(reversed(a), reversed(b), strict=False)),
-            )
-        shared += matched
-    return len(new) - shared, len(old) - shared
+    removed, added = len(old) - left, len(new) - left
+    if not min(added, removed):
+        return added, removed
+
+    del old[:left]
+    del new[:left]
+    common = set(old).intersection(new)
+    a = [line for line in old if line in common]
+    b = [line for line in new if line in common]
+    if a == b:
+        matched = len(a)
+    elif len(a) * len(b) > _MAX_LCS_CELLS:
+        return None
+    else:
+        matched = _bit_parallel_lcs_length(a, b)
+    return added - matched, removed - matched
+
+
+def _bit_parallel_lcs_length(a: list[str], b: list[str]) -> int:
+    if len(a) > len(b):
+        a, b = b, a
+    positions: dict[str, int] = {}
+    for i, line in enumerate(a):
+        positions[line] = positions.get(line, 0) | (1 << i)
+    row = 0
+    for line in b:
+        candidates = row | positions[line]
+        row = candidates & ~(candidates - ((row << 1) | 1))
+    return row.bit_count()
 
 
 def ignored_output(project_dir: str, path: str | Path, directories: set[str]) -> bool:
@@ -257,34 +270,54 @@ def get_diff_files(project_dir: str, diff_range: str | None = None) -> list[str]
     return []
 
 
-def is_git_repo(project_dir: str) -> bool:
+def is_git_repo(project_dir: str, *, strict: bool = False) -> bool:
     """Check if the directory is inside a git repository."""
     try:
         result = local_git(project_dir, "rev-parse", "--is-inside-work-tree", timeout=5)
+        if strict and result.returncode:
+            # No worktree is a normal skip. A damaged checkout or a failed
+            # Git process cannot establish that a checkpoint is unnecessary.
+            root = Path(project_dir).resolve()
+            if result.returncode != 128 or any(
+                os.path.lexists(p / ".git") for p in (root, *root.parents)
+            ):
+                result.check_returncode()
         return result.returncode == 0
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+    except (subprocess.TimeoutExpired, OSError):
+        if strict:
+            raise
         return False
 
 
-def git_has_changes(project_dir: str) -> bool:
+def git_has_changes(project_dir: str, *, strict: bool = False) -> bool:
     """Check if the working tree has uncommitted changes (staged or unstaged)."""
     try:
         result = local_git(project_dir, "status", "--porcelain", timeout=5)
+        if strict:
+            result.check_returncode()
         return result.returncode == 0 and bool(result.stdout.strip())
     except OfflineUnavailable:
         raise
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+    except (subprocess.TimeoutExpired, OSError):
+        if strict:
+            raise
         return False
 
 
-def git_stash_push(project_dir: str, message: str) -> bool:
+def git_stash_push(project_dir: str, message: str, *, strict: bool = False) -> bool:
     """Create a git stash with the given message. Returns True if stash was created."""
     try:
         result = local_git(project_dir, "stash", "push", "-m", message, text=True, timeout=5)
+        if strict:
+            result.check_returncode()
+            if "No local changes" in result.stdout:
+                raise ValueError("Git did not create a checkpoint for the reported changes.")
         return result.returncode == 0 and "No local changes" not in result.stdout
     except OfflineUnavailable:
         raise
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+    except (subprocess.TimeoutExpired, OSError):
+        if strict:
+            raise
         logger.debug("git stash push failed", exc_info=True)
         return False
 

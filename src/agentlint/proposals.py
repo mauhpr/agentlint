@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 
 import yaml
 
@@ -20,7 +21,7 @@ from agentlint.models import AgentEvent, HookEvent, RuleContext, Severity, Viola
 from agentlint.offline import OfflineUnavailable
 from agentlint.packs import load_checked_rules
 from agentlint.template import is_path_within_project
-from agentlint.tool_calls import evaluate_tool_call
+from agentlint.tool_calls import analysis_gap, evaluate_tool_call
 
 
 class ProposalError(ValueError):
@@ -57,7 +58,11 @@ def load_proposal_rules(config, project_dir, *, deadline=None):
     except (ValueError, OSError) as exc:
         raise ProposalError("Cannot load all configured policy rules.") from exc
     if missing:
-        raise ProposalError("One or more required packs are unavailable.")
+        names = [
+            name for name in missing if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name)
+        ]
+        detail = ": " + ", ".join(names[:5]) if names else ""
+        raise ProposalError(f"One or more required packs are unavailable{detail}.")
     return rules
 
 
@@ -98,12 +103,6 @@ def preview_patch(patch: str, project_dir: str, cwd: str | None):
     return config, result
 
 
-def _gap(message: str, path: str | None = None) -> Violation:
-    return Violation(
-        "analysis-incomplete", message, Severity.INFO, file_path=path, certainty=Certainty.UNKNOWN
-    )
-
-
 def _embedded_context(adapter, event, tool_name, inputs, root, file_content):
     platform = adapter.platform_name
     raw = {"tool_name": tool_name, "tool_input": inputs}
@@ -118,7 +117,9 @@ def _embedded_context(adapter, event, tool_name, inputs, root, file_content):
         validate_operation(tool, args, platform, embedded=True)
     directory = tool_directory(payload, root, platform, require_existing=pre)
     context = hook_context(platform, event, payload, root, {}, directory)
-    if file_content is not None:
+    if file_content is not None and tool != "Bash":
+        if not isinstance(file_content, str):
+            raise ProposalError("Supply file contents as text.")
         context.file_content = file_content
     if pre:
         resolve_file_target(context)
@@ -131,12 +132,12 @@ def evaluate_embedded(adapter, event, tool_name, inputs, project_dir, file_conte
         root = resolve_directory(project_dir, require_existing=True)
         context = _embedded_context(adapter, event, tool_name, inputs, root, file_content)
     except ValueError as exc:
-        return EvaluationResult(violations=[_gap(str(exc))])
+        return EvaluationResult(violations=[analysis_gap(str(exc))])
     try:
         config = load_proposal_config(root)
         rules = load_proposal_rules(config, root)
     except (ProposalError, OfflineUnavailable) as exc:
-        return EvaluationResult(violations=[_gap(str(exc))])
+        return EvaluationResult(violations=[analysis_gap(str(exc))])
 
     context.config = config.hook_rules
     result, _ = evaluate_tool_call(context, config, rules, patch=False)
@@ -147,16 +148,27 @@ def evaluate_embedded(adapter, event, tool_name, inputs, project_dir, file_conte
         and context.working_directory
         and not is_path_within_project(context.working_directory, root)
     ):
-        result.violations.append(_gap("Supply a working directory within the selected project."))
-    # Tool expansion already renders parser diagnostics. File coverage is
-    # established only after expansion and a shell failure has no file.
-    represented = {d.rule_id for d in result.analysis_diagnostics}
+        result.violations.append(
+            analysis_gap("Supply a working directory within the selected project.")
+        )
     for issue in result.analysis_diagnostics:
         if issue.rule_id == "file-coverage":
-            result.violations.append(_gap(issue.reason, issue.file_path))
-    for rule_id in result.failed_rule_ids:
-        if rule_id not in represented and not any(v.rule_id == rule_id for v in result.violations):
-            result.violations.append(_gap(f"[{rule_id}] Check failed."))
+            result.violations.append(analysis_gap(issue.reason, issue.file_path))
+    if (
+        adapter.platform_name == "mcp"
+        and event == AgentEvent.PRE_TOOL_USE
+        and context.tool_name not in {"Bash", "Write", "Edit"}
+        and not any(
+            rule.id in result.rule_ids_evaluated and context.tool_name in (rule.tool_names or ())
+            for rule in rules
+        )
+    ):
+        result.violations.append(
+            analysis_gap(
+                "No rule explicitly covers this operation. Use Write, Edit, Bash or check_patch for those actions.",
+                context.file_path,
+            )
+        )
     if not result.rules_evaluated and not result.violations:
-        result.violations.append(_gap("No applicable policy checks ran."))
+        result.violations.append(analysis_gap("No applicable policy checks ran."))
     return result

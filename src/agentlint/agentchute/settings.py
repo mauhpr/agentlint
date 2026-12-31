@@ -5,18 +5,20 @@ An enabled flag describes a previous installation. It cannot turn on a connectio
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 from pathlib import Path
 from typing import Any
 
+from agentlint.utils.paths import read_local_text, read_snapshot
+from agentlint.utils.storage import write_atomic
+
 ENV_AGENTCHUTE_ENABLED = "AGENTCHUTE_ENABLED"
 ENV_AGENTCHUTE_LICENSE_KEY = "AGENTCHUTE_LICENSE_KEY"
-ENV_AGENTCHUTE_API_URL = "AGENTCHUTE_API_URL"
 ENV_AGENTCHUTE_CREDENTIALS_FILE = "AGENTLINT_AGENTCHUTE_CREDENTIALS_FILE"
 
-DEFAULT_API_URL = "https://api.agentchute.com/v1"
+PROFILE_BEGIN = "# >>> agentlint agentchute >>>"
+PROFILE_END = "# <<< agentlint agentchute <<<"
 
 
 def _parse_bool(value: Any) -> bool | None:
@@ -41,50 +43,13 @@ def local_credentials_path() -> Path:
     return root / "agentlint" / "agentchute.json"
 
 
-def load_local_credentials() -> dict[str, Any]:
-    path = local_credentials_path()
+def read_legacy_metadata(path: Path) -> dict[str, Any]:
+    """Read optional settings or delivery metadata. Never use for policy or cursors."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = json.loads(read_local_text(path, limit=64 * 1024))
+    except (OSError, ValueError, RecursionError):
         return {}
     return data if isinstance(data, dict) else {}
-
-
-def save_local_credentials(*, api_url: str, license_key: str, enabled: bool = True) -> Path:
-    path = local_credentials_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "api_url": api_url.rstrip("/"),
-        "enabled": enabled,
-        "license_key": license_key,
-    }
-    path.write_text(
-        json.dumps(payload, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    with contextlib.suppress(OSError):
-        path.chmod(0o600)
-    return path
-
-
-def get_license_key() -> str | None:
-    env_value = os.environ.get(ENV_AGENTCHUTE_LICENSE_KEY)
-    if env_value and env_value.strip():
-        return env_value.strip()
-    local_value = load_local_credentials().get("license_key")
-    if isinstance(local_value, str) and local_value.strip():
-        return local_value.strip()
-    return None
-
-
-def get_api_url() -> str:
-    env_value = os.environ.get(ENV_AGENTCHUTE_API_URL)
-    if env_value:
-        return env_value.rstrip("/")
-    local_value = load_local_credentials().get("api_url")
-    if isinstance(local_value, str) and local_value.strip():
-        return local_value.strip().rstrip("/")
-    return DEFAULT_API_URL
 
 
 def get_enabled_value(config: Any | None = None) -> bool:
@@ -92,7 +57,7 @@ def get_enabled_value(config: Any | None = None) -> bool:
     if env_value is not None:
         return env_value
 
-    local_value = _parse_bool(load_local_credentials().get("enabled"))
+    local_value = _parse_bool(read_legacy_metadata(local_credentials_path()).get("enabled"))
     if local_value is not None:
         return local_value
 
@@ -105,4 +70,49 @@ def get_enabled_value(config: Any | None = None) -> bool:
 
 
 def has_agentchute_credentials() -> bool:
-    return get_license_key() is not None
+    """Check for an existing pairing without returning or recording its value."""
+    if os.environ.get(ENV_AGENTCHUTE_LICENSE_KEY, "").strip():
+        return True
+    stored = read_legacy_metadata(local_credentials_path()).get("license_key")
+    return isinstance(stored, str) and bool(stored.strip())
+
+
+def remove_profile_block(path: Path) -> bool:
+    """Remove only complete, unedited legacy blocks. Keep all other bytes intact."""
+    import io
+    import re
+    import shlex
+    import stat
+
+    previous = path.lstat()
+    if not stat.S_ISREG(previous.st_mode) or previous.st_nlink != 1:
+        raise ValueError("Specify a regular, unlinked shell profile.")
+    text = read_snapshot(path, limit=10 * 1024 * 1024, newline="")
+    kept: list[str] = []
+    inside = found = False
+    for line in io.StringIO(text, newline=""):
+        value = line.rstrip("\r\n")
+        if value == PROFILE_BEGIN and not inside:
+            inside = True
+        elif value == PROFILE_END and inside:
+            inside = False
+            found = True
+        elif inside or value == PROFILE_END:
+            # The installer wrote one shlex.quote value per line. Only
+            # remove exact round trips, never a trailing command or comment.
+            match = re.fullmatch(r"export AGENTCHUTE_(?:API_URL|LICENSE_KEY|ENABLED)=(.+)", value)
+            try:
+                words = shlex.split(match[1]) if match else []
+            except ValueError:
+                words = []
+            if not match or len(words) != 1 or shlex.quote(words[0]) != match[1]:
+                raise ValueError(
+                    "Unexpected content in a managed profile block. Review it manually."
+                )
+        else:
+            kept.append(line)
+    if inside:
+        raise ValueError("Incomplete managed profile block. Review it manually.")
+    if found:
+        write_atomic(path, "".join(kept), original=previous)
+    return found

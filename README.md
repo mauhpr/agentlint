@@ -180,7 +180,7 @@ See [the JSON contract](https://mauhpr.github.io/agentlint/agents/generic/#porta
 
 ## Local execution
 
-AgentLint runs locally with no model, network service or telemetry. Project commands and Python extensions require operating system support for offline execution. Review them before use because they retain local file access. See [offline requirements and migration](https://mauhpr.github.io/agentlint/agentchute/) for supported systems, cached policies and old queues.
+AgentLint runs locally with no model, network service or telemetry. Project commands and Python extensions require operating system support for offline execution. Review them before use because they retain local file access. See [offline requirements and migration](https://mauhpr.github.io/agentlint/offline/) for supported systems, cached policies and old queues.
 
 AgentLint uses rules and heuristics. It can miss risky behavior, flag legitimate work, and be bypassed by a process with broad access. Keep code review, tests, CI, and least-privilege credentials in place. [Security model](https://mauhpr.github.io/agentlint/coverage/#security-boundary) · [Report a vulnerability](https://github.com/mauhpr/agentlint/security/advisories/new)
 

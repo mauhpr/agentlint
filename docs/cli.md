@@ -5,9 +5,6 @@ Run `agentlint <command> --help` for the same text in your terminal.
 
 ## Commands
 
-- [`agentlint agentchute`](#agentlint-agentchute) — Inspect retained queue and cached policy data.
-- [`agentlint agentchute policy`](#agentlint-agentchute-policy) — Show cached AgentChute org policy.
-- [`agentlint agentchute status`](#agentlint-agentchute-status) — Show local AgentChute queue and policy status.
 - [`agentlint approve`](#agentlint-approve) — Typed, expiring approvals issued by a human (docs/approvals-and-evidence.md).
 - [`agentlint approve grant`](#agentlint-approve-grant) — Approve one ACTION_CLASS for this repository until the TTL expires.
 - [`agentlint approve list`](#agentlint-approve-list) — List active approvals.
@@ -17,10 +14,6 @@ Run `agentlint <command> --help` for the same text in your terminal.
 - [`agentlint ci`](#agentlint-ci) — Scan changed files and report violations for CI pipelines.
 - [`agentlint ci-setup`](#agentlint-ci-setup) — Generate CI configuration for AgentLint.
 - [`agentlint doctor`](#agentlint-doctor) — Diagnose local configuration and optionally repair it with --fix.
-- [`agentlint env`](#agentlint-env) — Inspect or remove legacy AgentChute settings.
-- [`agentlint env doctor`](#agentlint-env-doctor) — Check whether AgentChute env vars are available in this shell/profile.
-- [`agentlint env remove`](#agentlint-env-remove) — Remove the managed AgentChute env block from the shell profile.
-- [`agentlint env show`](#agentlint-env-show) — Report only the presence of legacy credentials.
 - [`agentlint evidence`](#agentlint-evidence) — Show verification evidence (test runs, reviews, verified deploys) for this repo.
 - [`agentlint feedback`](#agentlint-feedback) — Label a local intervention by ID.
 - [`agentlint impact`](#agentlint-impact) — Preview changed components, remaining proof and expected CI without starting jobs.
@@ -32,10 +25,6 @@ Run `agentlint <command> --help` for the same text in your terminal.
 - [`agentlint policy`](#agentlint-policy) — Inspect the cached workspace policy.
 - [`agentlint policy explain`](#agentlint-policy-explain) — Explain effective cached policy behavior.
 - [`agentlint policy status`](#agentlint-policy-status) — Show local policy cache status.
-- [`agentlint queue`](#agentlint-queue) — Inspect or retire legacy AgentChute queue data locally.
-- [`agentlint queue discard-pending`](#agentlint-queue-discard-pending) — Mark pending AgentChute events delivered without uploading them.
-- [`agentlint queue inspect`](#agentlint-queue-inspect) — Show privacy-safe queued event summaries.
-- [`agentlint queue status`](#agentlint-queue-status) — Show local AgentChute queue status.
 - [`agentlint recordings`](#agentlint-recordings) — Manage session recordings.
 - [`agentlint recordings clear`](#agentlint-recordings-clear) — Delete recording files.
 - [`agentlint recordings list`](#agentlint-recordings-list) — Show all recordings (session key, date, event count).
@@ -55,44 +44,6 @@ Run `agentlint <command> --help` for the same text in your terminal.
 - [`agentlint uninstall`](#agentlint-uninstall) — Remove AgentLint hooks from agent settings.
 - [`agentlint update`](#agentlint-update) — Print the installer command for a manual update.
 - [`agentlint verify`](#agentlint-verify) — Run one explicitly supplied suite without a shell and record its outcome.
-
-## agentlint agentchute
-
-```text
-Usage: agentlint agentchute [OPTIONS] COMMAND [ARGS]...
-
-  Inspect retained queue and cached policy data.
-
-Options:
-  --help  Show this message and exit.
-
-Commands:
-  policy  Show cached AgentChute org policy.
-  status  Show local AgentChute queue and policy status.
-```
-
-## agentlint agentchute policy
-
-```text
-Usage: agentlint agentchute policy [OPTIONS]
-
-  Show cached AgentChute org policy.
-
-Options:
-  --format [text|json]
-  --help                Show this message and exit.
-```
-
-## agentlint agentchute status
-
-```text
-Usage: agentlint agentchute status [OPTIONS]
-
-  Show local AgentChute queue and policy status.
-
-Options:
-  --help  Show this message and exit.
-```
 
 ## agentlint approve
 
@@ -247,56 +198,6 @@ Options:
   --project-dir TEXT  Project directory
   --fix               Repair common issues automatically
   --help              Show this message and exit.
-```
-
-## agentlint env
-
-```text
-Usage: agentlint env [OPTIONS] COMMAND [ARGS]...
-
-  Inspect or remove legacy AgentChute settings.
-
-Options:
-  --help  Show this message and exit.
-
-Commands:
-  doctor  Check whether AgentChute env vars are available in this shell/profile.
-  remove  Remove the managed AgentChute env block from the shell profile.
-  show    Report only the presence of legacy credentials.
-```
-
-## agentlint env doctor
-
-```text
-Usage: agentlint env doctor [OPTIONS]
-
-  Check whether AgentChute env vars are available in this shell/profile.
-
-Options:
-  --help  Show this message and exit.
-```
-
-## agentlint env remove
-
-```text
-Usage: agentlint env remove [OPTIONS]
-
-  Remove the managed AgentChute env block from the shell profile.
-
-Options:
-  --profile TEXT  Shell profile to update
-  --help          Show this message and exit.
-```
-
-## agentlint env show
-
-```text
-Usage: agentlint env show [OPTIONS]
-
-  Report only the presence of legacy credentials.
-
-Options:
-  --help  Show this message and exit.
 ```
 
 ## agentlint evidence
@@ -464,57 +365,6 @@ Options:
 Usage: agentlint policy status [OPTIONS]
 
   Show local policy cache status.
-
-Options:
-  --help  Show this message and exit.
-```
-
-## agentlint queue
-
-```text
-Usage: agentlint queue [OPTIONS] COMMAND [ARGS]...
-
-  Inspect or retire legacy AgentChute queue data locally.
-
-Options:
-  --help  Show this message and exit.
-
-Commands:
-  discard-pending  Mark pending AgentChute events delivered without uploading them.
-  inspect          Show privacy-safe queued event summaries.
-  status           Show local AgentChute queue status.
-```
-
-## agentlint queue discard-pending
-
-```text
-Usage: agentlint queue discard-pending [OPTIONS]
-
-  Mark pending AgentChute events delivered without uploading them.
-
-Options:
-  --yes   Skip confirmation
-  --help  Show this message and exit.
-```
-
-## agentlint queue inspect
-
-```text
-Usage: agentlint queue inspect [OPTIONS]
-
-  Show privacy-safe queued event summaries.
-
-Options:
-  --last INTEGER  Show the last N queued events
-  --help          Show this message and exit.
-```
-
-## agentlint queue status
-
-```text
-Usage: agentlint queue status [OPTIONS]
-
-  Show local AgentChute queue status.
 
 Options:
   --help  Show this message and exit.

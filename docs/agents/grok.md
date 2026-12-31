@@ -62,4 +62,4 @@ Only AgentLint entries are removed.
 ## Troubleshooting
 
 - **Hooks not firing:** confirm the file for your scope (`.grok/settings.json` or `~/.grok/user-settings.json`) has a `hooks` key with `agentlint` commands. `agentlint doctor` reports stale binary paths.
-- See [diagnostics](../diagnostics.md) and [offline requirements](../agentchute.md).
+- See [diagnostics](../diagnostics.md) and [offline requirements](../offline.md).

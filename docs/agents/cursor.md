@@ -76,4 +76,4 @@ Only AgentLint entries are removed.
 ## Troubleshooting
 
 - **Hooks not firing:** confirm `.cursor/hooks.json` exists in the opened workspace and reload the window. `agentlint doctor` reports missing or stale installs.
-- See [diagnostics](../diagnostics.md) and [offline requirements](../agentchute.md).
+- See [diagnostics](../diagnostics.md) and [offline requirements](../offline.md).

@@ -16,7 +16,7 @@ if (process.argv.length !== 3 || !['--check', '--print'].includes(mode)) {
 
 const raw = readFileSync(join(__dirname, 'cases.json'), 'utf8').replaceAll('\r\n', '\n');
 const sha256 = createHash('sha256').update(raw).digest('hex');
-assert.equal(sha256, '03eacc16431b2b4224b4c3bc6a809296ba7fef12b44073654bd2d681ec2e7b12',
+assert.equal(sha256, '50acbf82d078657cb0e77fa1ea0a03495d54e27c11c7ee788d4f4f76c6e58ca1',
   'Unreviewed fixture change. Inspect all TSX and inputs before updating the digest.');
 const { components, items, expanded } = JSON.parse(raw);
 

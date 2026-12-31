@@ -60,7 +60,7 @@ Core safety and hygiene rules for any stack. Always active.
 | [`no-destructive-commands`](#no-destructive-commands) | WARNING | PreToolUse | Warns on destructive commands like rm -rf, DROP TABLE, git reset --hard |
 | [`no-env-commit`](#no-env-commit) | ERROR | PreToolUse | Prevents writing to .env files that may contain secrets |
 | [`no-force-push`](#no-force-push) | ERROR | PreToolUse | Prevents force-pushing to main or master branches |
-| [`no-nvd-critical-cve-install`](#no-nvd-critical-cve-install) | ERROR | PreToolUse | Blocks explicit package installs or container pulls when AgentChute's cached NVD feed has an exact critical CVE CPE product+version match |
+| [`no-nvd-critical-cve-install`](#no-nvd-critical-cve-install) | ERROR | PreToolUse | Blocks package installs or container pulls matching a critical CPE version in the local NVD snapshot |
 | [`no-push-to-main`](#no-push-to-main) | WARNING | PreToolUse | Warns on direct push to main or master branches |
 | [`no-secrets`](#no-secrets) | ERROR | PreToolUse | Prevents writing secrets or credentials into source files |
 | [`no-skip-hooks`](#no-skip-hooks) | WARNING | PreToolUse | Warns on git commit --no-verify or --no-gpg-sign |
@@ -287,7 +287,7 @@ The action proceeds in standard mode. Split a distinct responsibility into anoth
 
 Blocks `npm`/`pip`/`gem`-style installs of packages on a curated list of known-compromised packages (supply-chain attacks). The universal `dependency-hygiene` warning still applies either way.
 
-Requires a [local snapshot](agentchute.md) and legacy credentials. AgentLint never refreshes this data.
+Requires a [local snapshot](offline.md#local-snapshots). AgentLint never refreshes this data.
 
 ### `no-debug-artifacts`
 
@@ -382,7 +382,7 @@ This is command-pattern inspection, not a query of Git's upstream configuration.
 
 Blocks explicit pinned installs (npm/yarn/pnpm, pip, cargo, apt) and container image pulls that exactly match a critical NVD CVE record's CPE data.
 
-Requires a [local snapshot](agentchute.md) and legacy credentials. AgentLint never refreshes this data.
+Requires a [local snapshot](offline.md#local-snapshots). AgentLint never refreshes this data.
 
 ### `no-push-to-main`
 
@@ -474,13 +474,13 @@ At session end, reports any `TODO`, `FIXME`, `HACK`, or `XXX` comments found in 
 
 Warns when new code imports or requires a package that currently has open GHSA advisories (JS/TS `import`/`require`, Python `import`/`from`). Imports carry no version, so this is a prompt to check your locked version, not proof of exposure.
 
-Requires a [local snapshot](agentchute.md) and legacy credentials. AgentLint never refreshes this data.
+Requires a [local snapshot](offline.md#local-snapshots). AgentLint never refreshes this data.
 
 ### `no-vulnerable-version-install`
 
 Blocks pinned installs (`pkg@1.2.3`, `pkg==1.2.3`) of versions that fall inside a GitHub Security Advisory (GHSA) vulnerable range.
 
-Requires a [local snapshot](agentchute.md) and legacy credentials. AgentLint never refreshes this data.
+Requires a [local snapshot](offline.md#local-snapshots). AgentLint never refreshes this data.
 
 ### `package-publish-guard`
 
@@ -514,7 +514,7 @@ work (tests, git, CI checks) is not nudged to stop early.
 
 Warns (PostToolUse and Stop) when your cached team budget reports pressure: WARNING at 80% used, ERROR at 100%.
 
-Requires a [local snapshot](agentchute.md) and legacy credentials. AgentLint never refreshes this data. For a local, per-session limit see [`token-budget`](#token-budget).
+Requires a [local snapshot](offline.md#local-snapshots). AgentLint never refreshes this data. For a local, per-session limit see [`token-budget`](#token-budget).
 
 ## Quality
 
@@ -1097,25 +1097,25 @@ are also recognized so their `cp`/`mv` subcommands don't fire.
 
 Warns on fetches from domains in the StevenBlack hosts deny-list (malware, ads, trackers). Broader and noisier than [`no-malicious-url-fetch`](#no-malicious-url-fetch), hence WARNING.
 
-Requires a [local snapshot](agentchute.md) and legacy credentials. AgentLint never refreshes this data.
+Requires a [local snapshot](offline.md#local-snapshots). AgentLint never refreshes this data.
 
 ### `no-compromised-action`
 
 Blocks edits to GitHub Actions workflows that reference (`uses: owner/repo@ref`) an action with a GHSA advisory covering that ref. SHA-pinned refs produce a warning because the SHA alone can't be checked against the advisory range.
 
-Requires a [local snapshot](agentchute.md) and legacy credentials. AgentLint never refreshes this data.
+Requires a [local snapshot](offline.md#local-snapshots). AgentLint never refreshes this data.
 
 ### `no-leaked-secret-pattern`
 
 Runs the cloud-curated gitleaks pattern set (about 220 vendor-specific secret formats) against new file content. Complements the offline [`no-secrets`](#no-secrets) prefixes.
 
-Requires a [local snapshot](agentchute.md) and legacy credentials. AgentLint never refreshes this data.
+Requires a [local snapshot](offline.md#local-snapshots). AgentLint never refreshes this data.
 
 ### `no-malicious-url-fetch`
 
 Blocks `curl`/`wget`/similar fetches of URLs listed as malicious by URLhaus (prefix match, so appended query strings don't evade it).
 
-Requires a [local snapshot](agentchute.md) and legacy credentials. AgentLint never refreshes this data.
+Requires a [local snapshot](offline.md#local-snapshots). AgentLint never refreshes this data.
 
 ### `no-network-exfil`
 

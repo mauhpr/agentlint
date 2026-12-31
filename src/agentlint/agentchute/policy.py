@@ -6,7 +6,6 @@ import fnmatch
 import json
 import logging
 import os
-import time
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
 from pathlib import Path
@@ -15,8 +14,8 @@ from typing import Any
 from agentlint.agentchute.settings import get_enabled_value, has_agentchute_credentials
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.recorder import safe_command_summary
+from agentlint.utils import unique_fields
 from agentlint.utils.paths import read_local_text
-from agentlint.utils.storage import write_atomic
 
 logger = logging.getLogger("agentlint.agentchute.policy")
 
@@ -49,21 +48,21 @@ def _meta_path() -> Path:
 def load_cached_policy(*, strict: bool = False) -> dict | None:
     path = _policy_path()
     try:
-        policy = json.loads(read_local_text(path))
+        policy = json.loads(
+            read_local_text(path, limit=10 * 1024 * 1024), object_pairs_hook=unique_fields
+        )
     except FileNotFoundError:
         if strict and path.is_symlink():
             raise ValueError("Missing target for linked policy.") from None
         return None
-    except (OSError, ValueError, RecursionError) as e:
+    except (OSError, ValueError, RecursionError):
         if strict:
             raise ValueError("Cannot read cached policy.") from None
-        _write_meta({"error": f"invalid cached policy: {e}", "checked_at": time.time()})
         return None
     errors = validate_policy(policy)
     if errors:
         if strict:
-            raise ValueError("Invalid cached policy.")
-        _write_meta({"error": "; ".join(errors), "checked_at": time.time()})
+            raise ValueError(f"Invalid cached policy. {errors[0]}")
         return None
     if strict:
         _validate_requirements(policy.get("required_packs", []))
@@ -86,17 +85,35 @@ def _validate_requirements(packs: list) -> None:
 
 
 def policy_status() -> dict:
-    return cache_status(load_cached_policy())
+    return _inspect_cache()[1]
+
+
+def _inspect_cache() -> tuple[dict | None, dict]:
+    try:
+        cached = load_cached_policy(strict=True)
+    except ValueError as exc:
+        return None, cache_status(None) | {"error": str(exc)}
+    return cached, cache_status(cached)
 
 
 def cache_status(cached: dict | None) -> dict:
     """Report the version of the loaded policy, even if the cache changes later."""
+    from datetime import datetime
+
     meta = _read_meta()
+    info = cached if cached is not None else meta
+    version = info.get("version")
+    updated = info.get("updated_at")
+    try:
+        datetime.fromisoformat(updated)
+    except (ValueError, TypeError):
+        updated = None
     return {
         "cached": cached is not None,
-        "version": (cached if cached is not None else meta).get("version"),
-        "updated_at": (cached if cached is not None else meta).get("updated_at"),
-        "error": meta.get("error"),
+        "version": version if type(version) is int else None,
+        "updated_at": updated,
+        # Old service responses may contain unredacted data.
+        "error": "Legacy policy metadata reports an error." if meta.get("error") else None,
     }
 
 
@@ -107,9 +124,13 @@ def policy_diagnostics(config=None, *, online: bool = False) -> dict:
 
 def inspect_policy(config=None, *, online: bool = False) -> tuple[dict | None, dict]:
     """Describe exactly the rules loadable from one local snapshot."""
-    cached = load_cached_policy()
-    status = cache_status(cached)
-    rules = build_policy_rules(cached or {})
+    cached, status = _inspect_cache()
+    try:
+        rules = build_policy_rules(cached or {}, strict=True)
+    except ValueError as exc:
+        status["error"] = str(exc)
+        cached = None
+        rules = []
     if config is not None:
         packs = config.configured_packs
         rules = [rule for rule in rules if config.selects_rule(rule, packs)]
@@ -140,18 +161,31 @@ def validate_policy(policy: Any) -> list[str]:
         return errors
     if len(rules) > 200:
         errors.append("rules must contain at most 200 entries")
+    seen = set()
     for i, rule in enumerate(rules):
         prefix = f"rules[{i}]"
         if not isinstance(rule, dict):
             errors.append(f"{prefix} must be an object")
             continue
-        if not isinstance(rule.get("id"), str) or not rule["id"]:
+        if not isinstance(rule.get("id"), str) or not rule["id"].strip():
             errors.append(f"{prefix}.id is required")
-        if rule.get("tool") == "Any":
+        elif rule["id"] in seen:
+            errors.append(f"{prefix}.id must be unique")
+        else:
+            seen.add(rule["id"])
+        for option in ("enabled", "locked"):
+            if option in rule and type(rule[option]) is not bool:
+                errors.append(f"{prefix}.{option} must be a boolean")
+        tool = rule.get("tool")
+        if tool is not None and (
+            not isinstance(tool, str) or not tool.strip() or tool != tool.strip()
+        ):
+            errors.append(f"{prefix}.tool must be a nonempty tool name")
+        if tool == "Any":
             errors.append(f"{prefix}.tool must be omitted to match any tool")
         if rule.get("severity", "warning") not in ("error", "warning", "info"):
             errors.append(f"{prefix}.severity is invalid")
-        if rule.get("event") and rule["event"] not in (e.value for e in HookEvent):
+        if rule.get("event") is not None and rule["event"] not in (e.value for e in HookEvent):
             errors.append(f"{prefix}.event is invalid")
         match = rule.get("match")
         if not isinstance(match, dict):
@@ -330,11 +364,9 @@ def _field_value(context: RuleContext, field: str) -> Any:
 
 def _read_meta() -> dict:
     try:
-        meta = json.loads(read_local_text(_meta_path()))
+        meta = json.loads(
+            read_local_text(_meta_path(), limit=64 * 1024), object_pairs_hook=unique_fields
+        )
         return meta if isinstance(meta, dict) else {}
     except (OSError, ValueError, RecursionError):
         return {}
-
-
-def _write_meta(meta: dict) -> None:
-    write_atomic(_meta_path(), json.dumps(meta, sort_keys=True))

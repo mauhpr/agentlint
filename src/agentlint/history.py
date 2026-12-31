@@ -34,6 +34,16 @@ def _external(data: dict) -> tuple[dict, dict]:
         if not isinstance(row, dict) or row.get("status") not in _CHECK_RESULTS:
             raise ValueError("Invalid external check result.")
         status = row["status"]
+        if status in UNFINISHED_CHECKS and data["status"] != "incomplete":
+            raise ValueError("Unfinished checks require an incomplete scan.")
+        if "checkout_status" in row:
+            if (
+                status != "incomplete"
+                or "input_status" not in row
+                or row["checkout_status"] not in ("passed", "failed")
+            ):
+                raise ValueError("Invalid external checkout result.")
+            status = row["checkout_status"]
         if "input_status" in row:
             issue = row["input_status"]
             if issue not in ("mismatch", "unknown"):
@@ -42,8 +52,6 @@ def _external(data: dict) -> tuple[dict, dict]:
             if status == "passed":
                 status = "unverified"
         counts[status] += 1
-    if data["status"] != "incomplete" and any(counts[k] for k in UNFINISHED_CHECKS):
-        raise ValueError("Unfinished checks require an incomplete scan.")
     return dict(sorted(counts.items())), dict(sorted(inputs.items()))
 
 

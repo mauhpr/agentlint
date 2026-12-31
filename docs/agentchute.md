@@ -1,39 +1,12 @@
 ---
-description: Understand local execution, the offline requirement for project checks, and how to handle legacy AgentChute data.
+description: Inspect retained AgentChute policies, event queues and shell settings locally.
 ---
 
-# Local execution and migration
+# Migrating from AgentChute
 
-AgentLint 2.20 and later make decisions locally. Hooks, the command line, the
-MCP server and the Claude plugin need no account, HTTP service, model, telemetry
-or background worker. A repository, environment variable or saved credential
-cannot opt you into sending data. The agent or CI service that invokes a hook
-receives its result and controls its own logs. Review diagnostics before sharing.
-
-## Running project code
-
-Only enable commands and Python rules you trust. Review configuration and the
-executables it selects before running them, especially on pull requests. Install
-dependencies separately and use offline tools with pinned versions.
-
-* AgentLint starts external checks, verification commands and Python rule
-  imports in a child with direct networking denied. The restriction also
-  applies to descendants. Use local fixtures in place of live dependencies.
-* On Linux the launcher needs a kernel with seccomp and `libseccomp.so.2`.
-  On macOS it needs a working `/usr/bin/sandbox-exec`. Some containers or
-  existing sandboxes prohibit nesting. Other systems can still run the built-in
-  analysis. If the policy cannot be applied, AgentLint refuses the external
-  operation. Inspect the reported reason before counting any verification.
-* This boundary restricts direct network access. A trusted check can still
-  read files, change the checkout, inherit environment variables or interact
-  indirectly with other software. Keep secrets out of the check environment.
-  Use a disposable offline machine when that trust is unavailable.
-* AgentLint reads local Git objects. Fetch the base and required history
-  yourself before running a comparison. Partial clones with missing objects
-  can produce incomplete scans.
-* For tests that require a service, run them independently in your normal
-  environment and supply [evidence](impact.md). AgentLint never executes
-  an unrestricted fallback.
+AgentLint 3.0.1 removed the manual delivery companion. Current installations
+use [local execution](offline.md). Old commands that would have sent data
+exit with an error and direct you to `agentlint policy status`.
 
 ## Upgrading from releases with cloud delivery
 
@@ -57,26 +30,46 @@ preferences cannot hide locked findings. The inspection commands apply the
 current project's pack and rule settings to unlocked entries. Per-file
 settings can narrow their scope.
 
-Portable decisions, embedded checks and CI require readable regular policy
-files. A missing optional cache is fine. A dangling link, unreadable cache
-or unsupported active rule source prevents verification. Use a list of
+Native pre-tool hooks, portable decisions, embedded checks and CI require
+readable regular policy files. A missing optional cache is fine. A dangling
+link, unreadable cache, duplicate rule ID or unsupported active rule source
+prevents verification. The native hook denies the request with unknown
+certainty. Run `agentlint policy explain` and `agentlint doctor`, then restore
+the trusted cache or install the required pack locally before retrying.
+Use a list of
 objects for `required_packs`. Give each local distribution a nonempty
 `name`. A legacy `cloud_feed` or AgentChute-managed entry may use its
 `id` instead. These entries never trigger an installation or network call.
 
-Feed-backed rules use local snapshots when legacy credentials are present. These snapshots can be stale. Without the
-data those rules provide no coverage. Confirm policy versions and review any
-pending historic queue entries before retiring them. Old queues and credentials
-stay on disk until you remove them. An unreadable queue has unknown size.
-Inspect file permissions and encoding before retiring any entries. `agentlint env remove` removes the managed
-profile block and `agentlint queue discard-pending` retires pending entries
-locally. Neither erases all local data.
+## Preserving local protections
+
+Existing paired snapshots stay readable. Legacy cache cleanup leaves the
+active snapshot directory alone, including when its path is a symbolic link. Before removing a legacy credential,
+copy the snapshots you still need to a trusted directory and follow the
+[local snapshot instructions](offline.md#local-snapshots). Check their source,
+format and date. Recheck your policy and a representative denied action without
+the credential. Cached declarative rules remain independent of pairing.
+
+## Retiring queued events and settings
+
+Inspect the queue before retiring it. `agentlint queue inspect --last 5`
+shows summaries without session keys, commands or content. An unreadable file
+or invalid cursor makes the pending count unknown. A record longer than
+1,000,000 characters, including the line ending, also stops inspection. Preserve a copy and resolve
+the error before proceeding. `agentlint queue discard-pending` asks for
+confirmation and rechecks the pending content before advancing the local
+cursor. It keeps the original events.
+
+Use `agentlint env doctor` to check the shell profile and credential file.
+`agentlint env remove` removes complete managed blocks from a regular profile.
+It leaves unrelated text intact. Review incomplete markers, custom lines or
+linked profiles manually. Restart the host after changing environment variables.
+These commands leave credential files, cached policy and backups on disk.
+
+## Running project code
+
+See [offline restrictions](offline.md#running-project-code) for trusted project checks.
 
 ## What is sent
 
-The engine and plugin have no delivery client. For administrators who choose
-to contact an external service, the separate
-[manual companion](https://github.com/mauhpr/agentlint/tree/main/integrations/agentchute)
-exists only in the source repository. Its instructions describe the destination,
-credentials and fields for each operation. It never runs as part of an AgentLint
-installation or hook.
+AgentLint has no delivery client. The host that invokes a hook receives its result.

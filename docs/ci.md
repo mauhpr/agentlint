@@ -298,8 +298,8 @@ installed hook. For a project using Python 3.14 syntax, run both commands
 with Python 3.14. These examples use uv to select the interpreter explicitly.
 
 ```bash
-uvx --python 3.14 --from agentlint==2.16.4 agentlint ci --staged --require-complete
-uvx --python 3.14 --from agentlint==2.16.4 agentlint ci --diff origin/main...HEAD --require-complete
+uvx --python 3.14 --from agentlint==3.0.1 agentlint ci --staged --require-complete
+uvx --python 3.14 --from agentlint==3.0.1 agentlint ci --diff origin/main...HEAD --require-complete
 ```
 
 If a rule cannot parse a file, CI identifies the rule, path, snapshot, error
@@ -322,13 +322,15 @@ runs it automatically. If the interpreter matches, check the source syntax.
 ### External commands
 
 Install tools and dependencies before scanning. External checks run with
-[network access denied](agentchute.md#running-project-code). A host unable
+[network access denied](offline.md#running-project-code). A host unable
 to enforce this restriction cannot provide a complete external result.
 
 A command with `severity: error` requires completion by default. Other commands
 are advisory by default. Set `required: true` or `required: false` on the rule or
-one command to choose explicitly. The command setting takes precedence. This
-controls timeouts, execution errors and unresolved placeholders. Completed
+one command to choose explicitly. The command setting takes precedence
+unless the workspace requires `cli-integration`. In that case each applicable
+command must complete. Timeouts, termination by signal, launch errors and
+unresolved placeholders leave required coverage unknown and block approval. Completed
 commands with nonzero exit codes keep their configured finding severity.
 Each JSON entry reports `required`, `input`, `status` and any reason.
 
@@ -407,25 +409,30 @@ and branch protection for deciding whether a pull request can merge.
 
 ## GitHub Actions
 
-```yaml
-name: AgentLint
-on: [pull_request]
-permissions:
-  contents: read
-jobs:
-  agentlint:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
-      - run: python -m pip install agentlint==2.16.4
-      - run: python -m agentlint ci --diff origin/${{ github.base_ref }}...HEAD
+Preview the workflow before committing it.
+
+```sh
+agentlint ci-setup github --dry-run
 ```
 
-`fetch-depth: 0` makes the base branch history available for the diff.
-The package version is pinned for reproducibility; update it deliberately when
-adopting a newer release. Commit `agentlint.yml` with the repository so local
-hooks and CI use the same project policy.
+Run `agentlint ci-setup github` to create `.github/workflows/agentlint.yml`
+in a new project. The installer refuses existing files and linked directories.
+If you maintain a custom workflow, merge the preview by hand to preserve
+your version pins, permissions and required checks.
+
+The generated job requests read access to repository contents, checks out
+the exact pull request head or push tip with full history, and disables
+stored checkout credentials. It uses the PR's base commit and a three-dot
+comparison to find the merge base. Pushes to `main` compare the previous and
+new tip directly. The first push of a branch compares against an empty tree.
+A missing comparison commit fails the job. A clean checkout alone cannot
+tell you what changed in a push.
+
+The job installs the generating AgentLint version and selects Python 3.14
+with uv. Installation requires network access or a populated runner cache.
+Review project commands before allowing them to run on pull requests.
+Commit `agentlint.yml` with the repository and update pins deliberately.
+Add `--require-complete` to reject optional analysis gaps as well.
 
 For another provider, install the package, fetch the comparison base, and run
 the same `agentlint ci --diff` command. Use `--format json` when a job needs

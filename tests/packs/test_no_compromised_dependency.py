@@ -125,7 +125,8 @@ class TestHappyPath:
         assert violations[0].rule_id == "no-compromised-dependency"
         assert "evilpackage" in violations[0].message
         assert violations[0].severity.value == "error"
-        assert "incidents@agentchute.com" in violations[0].suggestion
+        assert "local deny list" in violations[0].suggestion
+        assert "agentchute" not in str(violations[0]).lower()
 
     def test_blocks_pip_install_of_deny_listed_package(self, monkeypatch):
         monkeypatch.setenv("AGENTCHUTE_LICENSE_KEY", "ac_team_test_xxx")
@@ -185,3 +186,20 @@ def test_multiple_packages_in_one_command(monkeypatch):
     pkg_names = {v.message.split("'")[1] for v in violations}
     assert "foo" in pkg_names
     assert "bar" in pkg_names
+
+
+def test_values_and_messages_are_not_install_operands():
+    assert _extract_packages(
+        "npm install --workspace sample example --registry https://other.test"
+    ) == ["example"]
+    assert _extract_packages("echo 'npm install sample'; pip install -r requirements.txt") == []
+    assert _extract_packages("env DEBUG=yes npm install example --prefix sample") == ["example"]
+    assert _extract_packages("pip install --index-url https://example.test package==1.2") == [
+        "package"
+    ]
+    assert _extract_packages("npm install ./local @scope/pkg@1.0") == ["@scope/pkg"]
+    assert _extract_packages("npm i some/path") == []
+    assert _extract_packages("echo sudo npm install sample") == []
+    assert _extract_packages("uv run --locked echo npm install sample") == []
+    assert _extract_packages("npm run install sample; pip show sample") == []
+    assert _extract_packages("sudo -n -- npm i sample") == ["sample"]

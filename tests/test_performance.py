@@ -127,7 +127,12 @@ def test_observation_requires_the_actual_completion(benchmark, tmp_path, monkeyp
 
 @pytest.mark.parametrize(
     ("left", "right"),
-    [("engine", "plugin"), ("baseline", "baseline-plugin"), ("engine", "baseline")],
+    [
+        ("engine", "plugin"),
+        ("baseline", "baseline-plugin"),
+        ("engine", "baseline"),
+        ("plugin", "baseline-plugin"),
+    ],
 )
 @pytest.mark.parametrize("alias", ["path", "symlink", "hardlink"])
 def test_check_cannot_reuse_a_binary_for_distinct_roles(

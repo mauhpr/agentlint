@@ -136,7 +136,7 @@ A repository defines its own [required checks and optional CI forecast](impact.m
 If a test result is stale, compare the worktree, commit and changed inputs.
 Review any suggested command and its test code before running it. In a trusted
 checkout, `agentlint verify -- COMMAND` records the result of an exact
-configured suite under the [offline restrictions](agentchute.md).
+configured suite under the [offline restrictions](offline.md).
 
 Upgrading an existing integration? Read the [AgentLint 3 migration guide](migration-v3.md)
 before changing a hook or consuming versioned reports.

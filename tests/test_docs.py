@@ -91,3 +91,10 @@ def test_relative_links_and_anchors_resolve():
                 elif anchor and dest.suffix == ".md" and anchor not in _anchors(dest):
                     broken.append(f"{path.relative_to(ROOT)}:{number} -> {target} (no anchor)")
     assert broken == []
+
+
+def test_ci_installations_use_current_engine():
+    from agentlint import __version__
+
+    pins = re.findall(r"agentlint==([^\s`]+)", (ROOT / "docs" / "ci.md").read_text())
+    assert pins and set(pins) == {__version__}

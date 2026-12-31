@@ -1,39 +1,17 @@
-"""Rule: block GitHub Actions ``uses:`` references whose action is
-in the GHSA Actions advisory feed.
+"""Check GitHub Actions references against a local advisory snapshot.
 
-Hybrid rule (Phase 19, security pack). Catches the supply-chain
-attack pattern where a popular Action (e.g. ``tj-actions/changed-files``)
-is hijacked and the workflow author hasn't yet pinned to a known-safe
-SHA or upgraded past the advisory's fix.
-
-Detection scope:
-    Only Edit/Write tools targeting files under ``.github/workflows/``
-    (or with a ``.yml``/``.yaml`` extension that LOOKS like a workflow).
-    The rule extracts every ``uses: owner/repo@ref`` from the new
-    content and looks each up in the ``compromised-actions`` feed.
-
-Version handling:
-    Workflow refs come in three forms:
-    1. ``uses: tj-actions/changed-files@v44``   (tag — recommended)
-    2. ``uses: tj-actions/changed-files@<40-char SHA>``  (pinned)
-    3. ``uses: tj-actions/changed-files``         (master — bad)
-
-    We compare the ref against the advisory's vulnerable version
-    range using the same crude semver tuple-compare from
-    ``no-vulnerable-version-install``. SHA refs always fire a WARNING
-    (we can't tell from the SHA alone whether it's affected, but a
-    SHA pin means the workflow author trusts that exact commit — the
-    advisory is at minimum worth surfacing).
-
-Self-degrading: when AgentChute isn't configured, the rule is a no-op.
-"""
+Version tags are compared against advisory ranges. A pinned commit alone
+does not establish which versions are affected, so it produces a warning."""
 
 from __future__ import annotations
 
 import re
 from typing import Any
 
+from agentlint import feeds
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
+from agentlint.utils.advisories import matches_any_range as _matches_any_range
+from agentlint.utils.advisories import parse_version as _parse_version
 
 # Match `uses: owner/repo@ref` lines in YAML. Owner+repo allow letters,
 # digits, dashes, dots, underscores; ref can be a tag, branch, or SHA.
@@ -80,22 +58,6 @@ def _extract_uses(content: str) -> list[tuple[str, str | None]]:
     return out
 
 
-# ---------- Version comparison (mirror of no-vulnerable-version-install) ----------
-
-
-_INT_PART = re.compile(r"\d+")
-
-
-def _parse_version(v: str) -> tuple[int, ...]:
-    if not v:
-        return (0,)
-    cleaned = v.lstrip("vV")
-    parts = _INT_PART.findall(cleaned)
-    if not parts:
-        return (0,)
-    return tuple(int(p) for p in parts[:6])
-
-
 def _ref_looks_like_sha(ref: str) -> bool:
     """40-char hex string = git SHA (full pin). Workflow authors who
     use SHA pins typically did so deliberately — we still WARN on
@@ -103,42 +65,9 @@ def _ref_looks_like_sha(ref: str) -> bool:
     return bool(ref) and len(ref) == 40 and all(c in "0123456789abcdef" for c in ref.lower())
 
 
-def _version_in_range(version: tuple[int, ...], events: list[dict[str, Any]]) -> bool:
-    introduced: tuple[int, ...] | None = None
-    fixed: tuple[int, ...] | None = None
-    last_affected: tuple[int, ...] | None = None
-    for ev in events:
-        if "introduced" in ev:
-            introduced = _parse_version(ev["introduced"])
-        elif "fixed" in ev:
-            fixed = _parse_version(ev["fixed"])
-        elif "last_affected" in ev:
-            last_affected = _parse_version(ev["last_affected"])
-
-    if introduced is not None and version < introduced:
-        return False
-    if fixed is not None and version >= fixed:
-        return False
-    return not (last_affected is not None and version > last_affected)
-
-
-def _matches_any_range(version: tuple[int, ...], ranges: Any) -> bool:
-    if not isinstance(ranges, list):
-        return False
-    for r in ranges:
-        if not isinstance(r, dict):
-            continue
-        events = r.get("events")
-        if not isinstance(events, list):
-            continue
-        if _version_in_range(version, events):
-            return True
-    return False
-
-
 class NoCompromisedAction(Rule):
     """Block GitHub Actions ``uses:`` of an action with active GHSA
-    advisories. Self-degrades to no-op when AgentChute isn't configured.
+    advisories.
     """
 
     id = "no-compromised-action"
@@ -166,13 +95,8 @@ class NoCompromisedAction(Rule):
         if not uses_list:
             return []
 
-        try:
-            from agentlint.agentchute import cloud_feed
-        except ImportError:
-            return []
-
-        feed_data = cloud_feed.get(
-            "compromised-actions", default={"actions": []}, allow_network=False
+        feed_data = feeds.get(
+            "compromised-actions", default={"actions": []}, patch=context.analysis.patch
         )
         if not isinstance(feed_data, dict):
             return []

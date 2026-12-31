@@ -6,10 +6,14 @@ import json
 import sqlite3
 import time
 from contextlib import closing, contextmanager
+from typing import TYPE_CHECKING
 
 from agentlint.session import _cache_dir, _session_key, session_keys, workspace_dir
 from agentlint.session_scope import Scope, baseline, digest
 from agentlint.utils.cache_db import cache_writer
+
+if TYPE_CHECKING:
+    from concurrent.futures import Future
 
 _RETENTION = 30 * 86400
 
@@ -29,13 +33,17 @@ def _writer():
 
 
 @contextmanager
-def update(root: str, *, before: bool):
+def update(root: str, *, before: bool, prepared: tuple[str, Future[dict]] | None = None):
     """Serialize updates for sibling agents. Capture dirty paths once per session."""
     key = digest(root), digest(_session_key())
     now = time.time()
     # On first use, collect Git state before opening the database so its schema
     # and first review commit together. A sibling may still win the race below.
-    initial = None if _path().exists() else baseline(root, before=before)
+    # Wait outside the writer lock. A committed sibling baseline always wins.
+    if before and prepared and prepared[0] == root:
+        initial = prepared[1].result()
+    else:
+        initial = None if _path().exists() else baseline(root, before=before)
     with _writer() as db:
         query = "SELECT data FROM reviews WHERE workspace=? AND session=? AND updated>?"
         args = (*key, now - _RETENTION)

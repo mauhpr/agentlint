@@ -1,36 +1,14 @@
-"""Rule: block exact critical NVD CVE matches from cached AgentChute data."""
-
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
 from typing import Any
 
+from agentlint import feeds
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
+from agentlint.packs.universal.install_operands import install_operands
 from agentlint.utils.bash import strip_string_args
 
-_INSTALL_PATTERNS: list[re.Pattern[str]] = [
-    re.compile(
-        r"\b(?:npm|yarn|pnpm)\s+(?:install|i|add)\s+(?!-)"
-        r"(?P<name>@?[\w][\w@/\-.]*)@(?P<version>[\w][\w\-+.~:]*)",
-        re.I,
-    ),
-    re.compile(
-        r"\bpip3?\s+install\s+(?!-)"
-        r"(?P<name>[\w][\w\-.]*)==(?P<version>[\w][\w\-+.~:]*)",
-        re.I,
-    ),
-    re.compile(
-        r"\bcargo\s+(?:add|install)\s+(?!-)"
-        r"(?P<name>[\w][\w\-.]*)\s+--version\s+(?P<version>[\w][\w\-+.~:]*)",
-        re.I,
-    ),
-    re.compile(
-        r"\b(?:apt|apt-get)\s+install\s+(?:-[\w-]+\s+)*"
-        r"(?P<name>[\w][\w+.-]*)=(?P<version>[\w][\w\-+.~:]*)",
-        re.I,
-    ),
-]
 _DOCKER_IMAGE = re.compile(
     r"\bdocker\s+(?:pull|run|create)\s+(?:-[\w-]+(?:\s+\S+)?\s+)*"
     r"(?P<image>[\w./:-]+:[\w][\w.\-+_]*)",
@@ -81,49 +59,22 @@ def _docker_artifact(image: str) -> VersionedArtifact | None:
 
 def _extract_versioned_artifacts(command: str) -> list[VersionedArtifact]:
     artifacts: list[VersionedArtifact] = []
-    for pattern in _INSTALL_PATTERNS:
-        for match in pattern.finditer(command):
-            version = match.group("version")
-            artifacts.extend(
-                VersionedArtifact(p, version) for p in _package_name_variants(match.group("name"))
-            )
-    for match in _DOCKER_IMAGE.finditer(command):
+    for _, name, version in install_operands(command):
+        if version:
+            artifacts.extend(VersionedArtifact(p, version) for p in _package_name_variants(name))
+    for match in _DOCKER_IMAGE.finditer(strip_string_args(command)):
         artifact = _docker_artifact(match.group("image"))
         if artifact is not None:
             artifacts.append(artifact)
     return sorted(set(artifacts), key=lambda item: (item.product, item.version))
 
 
-def _split_cpe_23(value: str) -> list[str]:
-    parts: list[str] = []
-    current: list[str] = []
-    escaped = False
-    for char in value:
-        if escaped:
-            current.append(char)
-            escaped = False
-        elif char == "\\":
-            escaped = True
-        elif char == ":":
-            parts.append("".join(current))
-            current = []
-        else:
-            current.append(char)
-    parts.append("".join(current))
-    return parts
-
-
 def _cpe_product_versions(cpe: str) -> list[VersionedArtifact]:
-    if cpe.startswith("cpe:2.3:"):
-        parts = _split_cpe_23(cpe.strip())
-        product = _normalize_product(parts[4]) if len(parts) >= 6 else ""
-        versions = _version_variants(parts[5]) if len(parts) >= 6 else set()
-    elif cpe.startswith("cpe:/"):
-        parts = cpe.strip().split(":")
-        product = _normalize_product(parts[3]) if len(parts) >= 5 else ""
-        versions = _version_variants(parts[4]) if len(parts) >= 5 else set()
-    else:
+    pair = feeds.cpe_product_version(cpe.strip())
+    if pair is None:
         return []
+    product = _normalize_product(pair[0])
+    versions = _version_variants(pair[1])
     return [VersionedArtifact(product, version) for version in versions if product]
 
 
@@ -151,10 +102,7 @@ def _critical_cpe_index(records: list[Any]) -> dict[VersionedArtifact, list[dict
 
 class NoNvdCriticalCveInstall(Rule):
     id = "no-nvd-critical-cve-install"
-    description = (
-        "Blocks explicit package installs or container pulls when AgentChute's "
-        "cached NVD feed has an exact critical CVE CPE product+version match."
-    )
+    description = "Blocks package installs or container pulls matching a critical CPE version in the local NVD snapshot."
     severity = Severity.ERROR
     events = [HookEvent.PRE_TOOL_USE]
     pack = "universal"
@@ -163,15 +111,10 @@ class NoNvdCriticalCveInstall(Rule):
     def evaluate(self, context: RuleContext) -> list[Violation]:
         if context.tool_name not in self.tool_names or not context.command:
             return []
-        artifacts = _extract_versioned_artifacts(strip_string_args(context.command))
+        artifacts = _extract_versioned_artifacts(context.command)
         if not artifacts:
             return []
-        try:
-            from agentlint.agentchute import cloud_feed
-        except ImportError:
-            return []
-
-        feed_data = cloud_feed.get("nvd-cves", default={"records": []}, allow_network=False)
+        feed_data = feeds.get("nvd-cves", default={"records": []})
         records = feed_data.get("records") if isinstance(feed_data, dict) else []
         index = _critical_cpe_index(records) if isinstance(records, list) else {}
         violations: list[Violation] = []

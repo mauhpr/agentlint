@@ -6,7 +6,7 @@ description: Write, activate, and test a Python rule for your repository's conve
 
 You can add project-specific rules written in Python. Custom rules use the same
 `Rule` interface as the built-in rules for every supported agent. AgentLint loads installed entry
-points and repository rule modules in a [network-restricted process](agentchute.md#running-project-code).
+points and repository rule modules in a [network-restricted process](offline.md#running-project-code).
 Use trusted rules only. A worker is reused for the lifetime of its loaded rules.
 Keep configuration, session state and results JSON-serializable. Workers receive
 file content and edit metadata. Diagnostics and verified facts from

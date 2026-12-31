@@ -77,7 +77,9 @@ def _file_updates(data, root, context, checks, rules, actor, call, blocked):
     return watch
 
 
-def record(context, result, rules, checks, *, started, decision_id, call_id, test_run):
+def record(
+    context, result, rules, checks, *, started, decision_id, call_id, test_run, prepared=None
+):
     """Hook observations are advisory. No commands, paths, messages or output are retained."""
     root = workspace_dir(context.project_dir, context.working_directory)
     if test_run and test_run[0]:
@@ -93,7 +95,7 @@ def record(context, result, rules, checks, *, started, decision_id, call_id, tes
     pending = context.event == HookEvent.POST_TOOL_USE and outcome(
         failed_event=False, tool_response=context.tool_response
     ) in {"running", "awaiting_approval"}
-    with update(root, before=before) as data:
+    with update(root, before=before, prepared=prepared) as data:
         data["adapter"] = context.agent_platform
         if call and not pending:
             seen = data.setdefault("seen", {})

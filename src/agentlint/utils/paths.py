@@ -12,7 +12,10 @@ from __future__ import annotations
 import os
 import posixpath
 import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from typing import TextIO
 
 # Bound file materialization when expanding edits in memory.
 MAX_FILE_BYTES = 5_000_000
@@ -65,24 +68,46 @@ def is_safe_path(path: str, extra_prefixes: list[str] | None = None) -> bool:
     return False
 
 
-def read_snapshot(path: str | os.PathLike, *, errors: str = "strict") -> str:
-    """Read a resolved source path without waiting for pipes or following a swapped link."""
+@contextmanager
+def open_snapshot(
+    path: str | os.PathLike, *, errors: str = "strict", newline: str | None = None
+) -> Iterator[TextIO]:
+    """Open a resolved source path without waiting for pipes or following a swapped link."""
 
     def opener(name: str, flags: int) -> int:
         flags |= getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
         return os.open(name, flags)
 
-    with open(path, encoding="utf-8", errors=errors, opener=opener) as stream:
+    with open(path, encoding="utf-8", errors=errors, opener=opener, newline=newline) as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise OSError("Expected a regular source file.")
-        return stream.read()
+        yield stream
 
 
-def read_local_text(path: Path) -> str:
+def read_snapshot(
+    path: str | os.PathLike,
+    *,
+    errors: str = "strict",
+    limit: int | None = None,
+    newline: str | None = None,
+) -> str:
+    """Read regular files only. Bound metadata reads even when the file grows."""
+    with open_snapshot(path, errors=errors, newline=newline) as stream:
+        if limit is None:
+            return stream.read()
+        if os.fstat(stream.fileno()).st_size > limit:
+            raise OSError("Local file exceeds the size limit.")
+        content = stream.read(limit + 1)
+        if len(content.encode("utf-8")) > limit:
+            raise OSError("Local file exceeds the size limit.")
+        return content
+
+
+def read_local_text(path: Path, *, limit: int | None = None) -> str:
     """Read a regular configuration or metadata file, allowing intentional links."""
     if path.is_symlink():
         try:
             path = path.resolve(strict=True)
         except RuntimeError as exc:  # Python < 3.13 reports a link loop as RuntimeError.
             raise OSError("Cannot resolve linked file.") from exc
-    return read_snapshot(path)
+    return read_snapshot(path, limit=limit)

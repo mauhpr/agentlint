@@ -47,6 +47,10 @@ class GitCheckpoint(Rule):
             return self._cleanup(context)
         return self._checkpoint(context)
 
+    def _rule_config(self, context: RuleContext) -> dict:
+        options = context.config.get(self.id)
+        return options if isinstance(options, dict) else {}
+
     def _checkpoint(self, context: RuleContext) -> list[Violation]:
         if context.tool_name not in _BASH_TOOLS:
             return []
@@ -55,7 +59,7 @@ class GitCheckpoint(Rule):
         if not command:
             return []
 
-        rule_config = context.config.get(self.id, {})
+        rule_config = self._rule_config(context)
         trigger_patterns = self._get_trigger_patterns(rule_config)
 
         if not any(p.search(command) for p in trigger_patterns):
@@ -64,14 +68,14 @@ class GitCheckpoint(Rule):
         # Only checkpoint if in a git repo with uncommitted changes.
         from agentlint.utils.git import git_has_changes, git_stash_push, is_git_repo
 
-        if not is_git_repo(context.project_dir):
+        if not is_git_repo(context.project_dir, strict=True):
             return []
-        if not git_has_changes(context.project_dir):
+        if not git_has_changes(context.project_dir, strict=True):
             return []
 
         timestamp = int(time.time())
         message = f"{_CHECKPOINT_PREFIX}-{timestamp}"
-        if git_stash_push(context.project_dir, message):
+        if git_stash_push(context.project_dir, message, strict=True):
             return [
                 Violation(
                     rule_id=self.id,
@@ -85,7 +89,7 @@ class GitCheckpoint(Rule):
 
     def _cleanup(self, context: RuleContext) -> list[Violation]:
         """Clean up old checkpoints on Stop event."""
-        rule_config = context.config.get(self.id, {})
+        rule_config = self._rule_config(context)
         cleanup_hours = rule_config.get("cleanup_hours", 24)
 
         from agentlint.utils.git import git_clean_stashes, is_git_repo

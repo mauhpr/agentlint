@@ -6,7 +6,7 @@ description: Apply a local AgentLint baseline across repositories, preserve requ
 
 Use a workspace policy when several local repositories need the same baseline.
 Repositories can keep their own language packs and rule options, while selected rules remain required.
-This works locally without AgentChute.
+Workspace policy is evaluated locally.
 
 ## 1. Put the baseline above your repositories
 

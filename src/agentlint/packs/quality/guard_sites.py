@@ -13,7 +13,6 @@ import re
 from collections import defaultdict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
-from difflib import SequenceMatcher
 from pathlib import Path
 from typing import TypeVar
 
@@ -80,13 +79,14 @@ class PythonGuard:
         return first_action(self.body)
 
     def clause_line(self, lines: list[str]) -> int:
-        # Python records the try and its statements but no node for "finally:".
-        if self.condition == "finally":
+        # Neither finally nor else has its own header node in the Python AST.
+        if self.condition == "finally" or self.condition.startswith("else:"):
+            header = r"\s*finally\b" if self.condition == "finally" else r"\s*else\b"
             return next(
                 (
                     line
-                    for line in range(self.body[0].lineno, self.line, -1)
-                    if re.match(r"\s*finally\b", lines[line - 1])
+                    for line in range(self.body[0].lineno, self.statement.lineno, -1)
+                    if re.match(header, lines[line - 1])
                 ),
                 self.body[0].lineno,
             )
@@ -226,6 +226,8 @@ def local_sites(
     """Prefer structural evidence, then changes in the same scope and edit hunk."""
     if not missing:
         return {}
+    from difflib import SequenceMatcher
+
     previous, functions = _functions(old), _functions(tree)
     calls, sites = defaultdict(list), defaultdict(list)
     for (scope, _), entry in _unique_calls(tree, {g.scope for g in missing}).items():

@@ -79,7 +79,8 @@ Rules should not know which AI tool invoked them. To add an agent, see
 | `session.py`, `recorder.py`, `reporter.py` | Session state, opt-in local recordings, and the Stop report. |
 | `diagnostics.py` | Sanitized diagnostic bundles (`check --diagnostic-bundle`) and Codex output validation. |
 | `mcp_server.py` | MCP server exposing rule checks as tools. |
-| `agentchute/` | Legacy local policy, feed and queue readers. |
+| `feeds.py` | Local rule snapshots from a trusted operator directory. |
+| `agentchute/` | Compatibility readers for cached policy, feeds and queues. |
 
 See [approvals-and-evidence.md](approvals-and-evidence.md),
 [diagnostics.md](diagnostics.md) and [mcp.md](mcp.md) for the user-facing side.
@@ -177,7 +178,7 @@ the check's exit code. `extensions.py` keeps Python imports, factories and
 evaluation inside that boundary and exchanges JSON data with the engine.
 The child exits with its rule set. It has no background listener.
 
-See [local execution and migration](agentchute.md) for the trust assumptions
+See [local execution and migration](offline.md) for the trust assumptions
 and supported hosts. Read [CLI help](cli.md) for cache inspection commands.
 
 ## Plugin Repo Relationship

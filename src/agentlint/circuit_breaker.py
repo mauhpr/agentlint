@@ -27,6 +27,17 @@ _CB_NEVER_DEGRADE: set[str] = {
     "no-secrets",
     "no-env-commit",
     "no-bash-file-write",
+    "no-network-exfil",
+    "no-force-push",
+    "package-publish-guard",
+    "no-compromised-dependency",
+    "no-vulnerable-version-install",
+    "no-nvd-critical-cve-install",
+    "no-compromised-action",
+    "no-leaked-secret-pattern",
+    "no-malicious-url-fetch",
+    "no-blocked-domain-fetch",
+    "no-vulnerable-import",
     "file-scope",
     "cicd-pipeline-guard",
 }
@@ -68,8 +79,9 @@ class CircuitBreakerConfig:
 def _get_cb_config(rule_id: str, rules_config: dict) -> CircuitBreakerConfig:
     """Build a CircuitBreakerConfig from global defaults + per-rule overrides."""
     global_cb = rules_config.get("_circuit_breaker_global", {})
-    rule_cb = rules_config.get(rule_id, {}).get("circuit_breaker", {})
-    merged = {**global_cb, **rule_cb}
+    settings = rules_config.get(rule_id)
+    rule_cb = settings.get("circuit_breaker") if isinstance(settings, dict) else None
+    merged = {**global_cb, **rule_cb} if isinstance(rule_cb, dict) else global_cb
     return CircuitBreakerConfig(
         **{k: v for k, v in merged.items() if k in CircuitBreakerConfig.__dataclass_fields__}
     )

@@ -283,15 +283,26 @@ evidence:
 
 In this example either command can verify `api`. Only the second verifies
 `shared`. A project listed in a suite requires an exact command match.
-Adding a filter such as `-k one_case` leaves that project unverified. The
+Selecting only some tests leaves that project unverified even when a
+receipt is imported. This includes Go `-run` and `-skip`, unittest `-k`, and
+pytest selectors such as `--ignore`, `--ignore-glob` and `-qk` inside a
+recognized wrapper. An explanation names the selector without printing
+its argument. The
 `test_commands` prefixes above identify runners but do not assign coverage.
 Without `projects` or `suites`, the original worktree-wide reminder applies.
 
 AgentLint fingerprints each project's changes against HEAD, including file
 modes, untracked files, deletions and both paths of a rename. When both hook
 events are available, the start and completion fingerprints must agree.
-Overlapping calls without distinct host IDs cannot establish a match. A
-completion-only observation is labeled `completion`. A missing revision,
+Native hooks pair starts and completions in the local `pending-tests.sqlite3`
+cache, keyed by session, checkout and agent. Overlapping calls without
+distinct host IDs cannot establish a match. An ambiguous completion can
+invalidate earlier proof at each candidate revision and project scope.
+When `agentlint verify` receives an interrupt or standard termination
+signal, it stops the suite's process group and records the cancellation.
+An uncatchable signal such as SIGKILL cannot run this cleanup.
+
+A completion-only observation is labeled `completion`. A missing revision,
 unreadable change or binary change leaves that project unverified.
 
 Use `agentlint evidence --session-id SESSION --json` to see the latest

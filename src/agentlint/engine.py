@@ -14,6 +14,7 @@ from agentlint.core.analysis import AnalysisDiagnostic, Certainty
 from agentlint.core.models import EvaluationResult
 from agentlint.exceptions import applies as exception_applies
 from agentlint.exceptions import audit_use
+from agentlint.feeds import SnapshotError
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.offline import OfflineUnavailable
 from agentlint.recorder import safe_command_summary
@@ -90,7 +91,16 @@ class Engine:
     def protected_rule_ids(self) -> set[str]:
         """Rules that source directives and session preferences cannot silence."""
         locked = {rule.id for rule in self.rules if getattr(rule, "locked", False)}
-        return locked.union(self.config.required_rules, {"approval-self-grant"})
+        protected = locked.union(self.config.required_rules, {"approval-self-grant"})
+        if "cli-integration" in self.config.required_rules:
+            checks = self.config.get_rule_config("cli-integration").get("commands")
+            if isinstance(checks, list):
+                protected.update(
+                    f"cli-integration/{check['name']}"
+                    for check in checks
+                    if isinstance(check, dict) and isinstance(check.get("name"), str)
+                )
+        return protected
 
     def evaluate(self, context: RuleContext) -> EvaluationResult:
         """Evaluate all applicable rules against the context."""
@@ -177,7 +187,7 @@ class Engine:
 
             # Per-rule allow_paths — skip this specific rule for matching files
             if context.file_path and context.config and not locked:
-                rule_config = context.config.get(rule.id, {})
+                rule_config = self.config.get_rule_config(rule.id)
                 rule_allow = (
                     rule_config.get("allow_paths", [])
                     if rule.id in required
@@ -247,6 +257,7 @@ class Engine:
                 if rule.id in required:
                     checked = replace(
                         checked,
+                        workspace_required=True,
                         config={
                             key: value
                             for key, value in checked.config.items()
@@ -286,15 +297,20 @@ class Engine:
                             rule.id, context.file_path, "after", "skipped", type(exc).__name__
                         )
                     )
-                if rule.id in protected or isinstance(exc, OfflineUnavailable):
-                    # A failed check cannot earn a less restrictive decision by retrying.
+                if rule.id in protected or isinstance(exc, (OfflineUnavailable, SnapshotError)):
+                    severity = (
+                        self.config.effective_severity(rule.severity)
+                        if isinstance(exc, SnapshotError) and rule.id not in protected
+                        else Severity.ERROR
+                    )
                     protected.add(rule.id)
                     result.violations.append(
                         Violation(
                             rule_id=rule.id,
-                            severity=Severity.ERROR,
+                            severity=severity,
+                            file_path=context.file_path,
                             message=str(exc)
-                            if isinstance(exc, OfflineUnavailable)
+                            if isinstance(exc, (OfflineUnavailable, SnapshotError))
                             else "Locked policy rule could not complete its check"
                             if locked
                             else "Required workspace rule could not complete its check",

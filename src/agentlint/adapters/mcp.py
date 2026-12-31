@@ -12,6 +12,7 @@ import os
 from typing import Any
 
 from agentlint.adapters.base import AgentAdapter
+from agentlint.adapters.normalize import CANONICAL_TOOLS
 from agentlint.config import load_config
 from agentlint.models import (
     AgentEvent,
@@ -131,7 +132,17 @@ class MCPAdapter(AgentAdapter):
         event: str = "PreToolUse",
     ) -> list[dict[str, Any]]:
         """MCP server mode: check content against rules."""
-        shell = self.normalize_tool_name(tool_name) == NormalizedTool.SHELL.value
+        operation = self.normalize_tool_name(tool_name)
+        if operation not in CANONICAL_TOOLS:
+            from agentlint.tool_calls import analysis_gap
+
+            return [
+                analysis_gap(
+                    "Use Write or Edit for files, Bash for shell commands, or check_patch for a patch.",
+                    file_path,
+                ).to_dict()
+            ]
+        shell = operation == NormalizedTool.SHELL.value
         tool_input = {"command": content} if shell else {"file_path": file_path, "content": content}
         return self.check_event(event, tool_name, tool_input, None if shell else content)
 

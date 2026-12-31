@@ -691,3 +691,50 @@ def test_malformed_tool_selection_cannot_silently_skip_a_custom_rule(tmp_path, s
     project(tmp_path, SOURCE + "\n    tool_names = " + selector)
     with pytest.raises(offline.OfflineUnavailable):
         load_custom_rules("rules", str(tmp_path), strict=True)
+
+
+def test_multi_file_dispatch_does_not_retransmit_originals(tmp_path, monkeypatch):
+    from agentlint.adapters.codex_patch import patch_contexts
+    from tests.test_codex_patch import context, envelope
+
+    project(
+        tmp_path,
+        SOURCE.replace(
+            "self.calls += 1",
+            """self.calls += 1
+        assert 'file_cache' not in context.session_state
+        assert context.file_content_before.endswith('old\\n')
+        assert context.file_content.endswith('new\\n')
+        context.session_state['file_cache']={'foreign':'overwrite'}""",
+        ),
+    )
+    [rule] = load_custom_rules("rules", str(tmp_path))
+    size = 32000
+    targets = 18
+    patch = []
+    for i in range(targets):
+        (tmp_path / f"component{i}.py").write_text("#" * size + "\nold\n")
+        patch.append(f"*** Update File: component{i}.py\n@@\n-old\n+new")
+    base = context(tmp_path, envelope("\n".join(patch)))
+    expanded = patch_contexts(base)
+    cache = base.session_state["file_cache"]
+    sizes = []
+    request = rule.host.request
+
+    def measure(value, end):
+        reply = request(value, end)
+        sizes.append(len(json.dumps(value)) + len(json.dumps(reply)))
+        return reply
+
+    monkeypatch.setattr(rule.host, "request", measure)
+    for item in expanded:
+        rule.evaluate(item)
+        assert item.session_state["file_cache"] is cache
+    assert base.session_state["calls"] == targets and "foreign" not in cache
+    assert sum(sizes) < 8 * size * targets
+
+
+def test_expired_budget_never_encodes_input(monkeypatch):
+    budget = extensions.ExtensionBudget(time.perf_counter() - 1)
+    with pytest.raises(offline.OfflineUnavailable), budget.window():
+        pytest.fail("worker would have received an expired request")

@@ -69,6 +69,12 @@ def test_upload_inspection_rejects_bytes_changed_while_hashing(
 @pytest.mark.parametrize(
     "case,warning",
     [
+        ("generator", True),
+        ("yield-from", True),
+        ("nested-generator", False),
+        ("unforwarded", True),
+        ("partial", True),
+        ("local", True),
         ("nested-old-guard", True),
         ("renamed-scope", True),
         ("duplicate-scope", True),
@@ -85,7 +91,25 @@ def test_guard_extraction_requires_unambiguous_valid_scopes(tmp_path, case, warn
     new = "from .guards import check\ndef run(result):\n    check(result)\n"
     helper = "def check(result):\n    if result is None:\n        raise ValueError('missing')\n"
     helper_path = tmp_path / "pkg" / "guards.py"
-    if case == "nested-old-guard":
+    if case == "generator":
+        helper += "    if result: yield result\n"
+    elif case == "yield-from":
+        helper += "    yield from []\n"
+    elif case == "nested-generator":
+        helper += "    def iterator(): yield result\n"
+    elif case in ("unforwarded", "local"):
+        if case == "local":
+            old = old.replace("def run(result):", "def run(x):\n    result = x")
+            new = new.replace("def run(result):", "def run(x):")
+        new = new.replace("check(result)", "check()")
+        helper = "result = 1\n" + helper.replace("check(result)", "check()")
+    elif case == "partial":
+        old = old.replace("run(result)", "run(result,limit)").replace(
+            "result is None", "result < limit"
+        )
+        new = new.replace("run(result)", "run(result,limit)")
+        helper = "limit = 0\n" + helper.replace("result is None", "result < limit")
+    elif case == "nested-old-guard":
         old = "def run(result):\n    if enabled:\n        if result is None:\n            raise ValueError('missing')\n"
     elif case == "renamed-scope":
         new = new.replace("def run", "def renamed")

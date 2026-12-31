@@ -52,16 +52,15 @@ def test_validate_policy_reports_shape_errors():
     assert "required_packs must be a list" in errors
 
 
-def test_policy_status_records_invalid_cached_policy(tmp_path, monkeypatch):
+def test_policy_status_reports_invalid_cached_policy_without_writes(tmp_path, monkeypatch):
     from agentlint.agentchute import policy
 
     monkeypatch.setenv("AGENTLINT_AGENTCHUTE_POLICY_DIR", str(tmp_path))
     (tmp_path / "policy.json").write_text("{not-json", encoding="utf-8")
 
     assert policy.load_cached_policy() is None
-    meta = json.loads((tmp_path / "policy-meta.json").read_text())
-
-    assert "invalid cached policy" in meta["error"]
+    assert policy.policy_status()["error"] == "Cannot read cached policy."
+    assert not (tmp_path / "policy-meta.json").exists()
 
 
 def test_declarative_policy_rules_match_supported_operators():
@@ -249,9 +248,9 @@ def test_empty_or_unreadable_queue():
     assert status["oldest_pending_age_s"] is None
     assert status["next_attempt_in_s"] is None
     queue._save_json(queue._queue_path(), {"event_id": "legacy"})
-    with patch("pathlib.Path.open", side_effect=OSError("cannot read")):
+    with patch.object(queue, "open_snapshot", side_effect=OSError("cannot read")):
         with pytest.raises(ValueError, match="Cannot read legacy queue"):
-            queue._read_lines()
+            list(queue._read_lines())
         assert queue.queue_status()["pending"] is None
     with patch("pathlib.Path.unlink", side_effect=OSError("cannot unlink")):
         queue._clear_retry()
@@ -267,7 +266,6 @@ def test_policy_diagnostics_reports_local_rules_without_credentials(tmp_path, mo
         "rules": [
             {"id": "local", "match": match},
             {"id": "disabled", "match": match, "enabled": False},
-            {"id": "unsupported", "match": match, "source": "manual"},
         ],
         "required_packs": [{"name": "old-feed", "type": "cloud_feed"}],
     }
@@ -282,7 +280,7 @@ def test_policy_diagnostics_reports_local_rules_without_credentials(tmp_path, mo
     with patch.object(policy, "load_cached_policy", wraps=policy.load_cached_policy) as read:
         report = CliRunner().invoke(main, ["policy", "explain", "--format", "json"])
         assert report.exit_code == 0 and json.loads(report.output)["rule_ids"] == ["local"]
-        read.assert_called_once_with()
+        read.assert_called_once_with(strict=True)
     assert policy.missing_required_packs() == []
     assert [rule.id for rule in policy.build_policy_rules()] == ["local"]
 
@@ -293,6 +291,12 @@ def test_queue_status_tolerates_damaged_legacy_data():
     queue._cursor_path().write_text('{"offset": "bad"}')
     queue._health_path().write_text("[]")
     queue._retry_path().write_text('{"next_attempt_at": "bad"}')
+    status = queue.queue_status()
+    assert status["pending"] is None
+    with pytest.raises(ValueError, match="cursor"):
+        queue.mark_existing_events_delivered()
+    assert queue._cursor_path().read_text() == '{"offset": "bad"}'
+    queue._cursor_path().unlink()
     status = queue.queue_status()
     assert status["pending"] == 3
     assert status["oldest_pending_age_s"] is None

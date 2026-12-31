@@ -220,7 +220,7 @@ class _Outputs(ast.NodeVisitor):
         self.generic_visit(node)
 
 
-def python_credentials(content, *, shell, analysis, file_path):
+def python_credentials(content, *, shell, analysis, file_path, snapshot=None):
     """Locate nonliteral assignments and unredacted output without exempting a program."""
     flags = set()
     logged = []
@@ -232,7 +232,9 @@ def python_credentials(content, *, shell, analysis, file_path):
             tree = (
                 ast.parse(source)
                 if shell
-                else analysis.python_tree(source, "no-secrets", file_path, status="partial")
+                else analysis.python_tree(
+                    source, "no-secrets", file_path, status="partial", snapshot=snapshot
+                )
             )
             if tree is None:
                 continue

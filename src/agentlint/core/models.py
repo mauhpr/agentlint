@@ -362,6 +362,8 @@ class FileMove:
     removed: int | None
     # A changed destination can also contain edits outside this patch.
     snapshot_counts: tuple[int, int] | None = None
+    # Net growth still bounds the change when exact comparison exceeds its budget.
+    net_change: int | None = None
 
 
 # None on RuleContext means the rule can derive the change from two snapshots.
@@ -380,7 +382,6 @@ class RuleContext:
     file_content: str | None = None
     config: dict = field(default_factory=dict)
     session_state: dict = field(default_factory=dict)
-    # v0.4.0 — additional context for new hook events
     prompt: str | None = None  # UserPromptSubmit
     subagent_output: str | None = None  # SubagentStop
     notification_type: str | None = None  # Notification
@@ -390,14 +391,11 @@ class RuleContext:
     agent_transcript_path: str | None = None  # SubagentStop — path to JSONL transcript
     agent_type: str | None = None  # SubagentStart/SubagentStop — agent type name
     agent_id: str | None = None  # SubagentStart/SubagentStop — unique ID
-    # v2.0.0 — agent-agnostic platform identification
     agent_platform: str = "unknown"  # "claude", "cursor", "openai", "mcp", etc.
     working_directory: str | None = None  # Native tool cwd; may be below project_dir.
     # v2.9.0 — PostToolUse tool result (used only for exit status / evidence).
     tool_response: dict | None = None
-    related_files: dict[str, str] = field(
-        default_factory=dict
-    )  # Inspected files in this operation.
+    related_files: dict[str, str] = field(default_factory=dict)
 
     # Live hooks isolate named agents without partitioning shared policy state.
     drift_state: dict | None = None
@@ -415,6 +413,7 @@ class RuleContext:
     edit_counts: EditCounts | None = None
     # Canonical name awaiting tool preparation. None on per-rule contexts.
     rule_tool_name: str | None = field(default=None, repr=False)
+    workspace_required: bool = False
 
     @property
     def file_path(self) -> str | None:

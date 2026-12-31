@@ -61,6 +61,22 @@
     "chain-mutation": "function List(props) { const other = props.items; const alias = other; if (!props.items.length) return <p>Empty</p>; alias.splice(0); return <ul>{props.items.map(x => <li key={x}>{x}</li>)}</ul> }",
     "chain-copy": "function List(props) { const other = props.items.slice(); const alias = other; if (!props.items.length) return <p>Empty</p>; alias.splice(0); return <ul>{props.items.map(x => <li key={x}>{x}</li>)}</ul> }",
     "var-shadow": "const rows = [1];\nfunction List({items, expanded}) { if (items) { var rows = items; } return <ul>{rows.map(x => <li key={x}>{x}</li>)}</ul> }",
-    "var-guard": "const rows = [1];\nfunction List({items, expanded}) { if (items) { var rows = items; } if (!rows.length) return <p>Empty</p>; return <ul>{rows.map(x => <li key={x}>{x}</li>)}</ul> }"
+    "var-guard": "const rows = [1];\nfunction List({items, expanded}) { if (items) { var rows = items; } if (!rows.length) return <p>Empty</p>; return <ul>{rows.map(x => <li key={x}>{x}</li>)}</ul> }",
+    "conditional-direct": "function List({items, expanded}) { return items.length ? <ul>{items.map(x => <li key={x}>{x}</li>)}</ul> : expanded && <p>Empty</p> }",
+    "conditional-length": "function List({items, expanded}) { return items.length ? <ul>{items.map(x => <li key={x}>{x}</li>)}</ul> : !items.length && <p>Empty</p> }",
+    "conditional-child": "function List({items, expanded}) { return items.length ? <ul>{items.map(x => <li key={x}>{x}</li>)}</ul> : <p>{!expanded && \"Empty\"}</p> }",
+    "fixed-sibling": "function List({items, expanded}) { return items.length ? <ul>{items.map(x => <li key={x}>{x}</li>)}</ul> : <p>Empty{!expanded && \" now\"}</p> }",
+    "nullable-child": "function List({items, expanded}) { return items.length ? <ul>{items.map(x => <li key={x}>{x}</li>)}</ul> : <p>{expanded ? \"Empty\" : null}</p> }",
+    "nonnullable-child": "function List({items, expanded}) { return items.length ? <ul>{items.map(x => <li key={x}>{x}</li>)}</ul> : <p>{expanded ? \"Empty\" : \"None\"}</p> }",
+    "optional-hidden": "function List({items, expanded}) { return items.length ? <ul>{items.map(x => <li key={x}>{x}</li>)}</ul> : <p hidden={expanded}>Nothing here</p> }",
+    "length-hidden": "function List({items, expanded}) { return items.length ? <ul>{items.map(x => <li key={x}>{x}</li>)}</ul> : <p hidden={items.length > 0}>Nothing here</p> }",
+    "parenthesized-null": "function List({items}) { if (!items.length) return <p>Empty</p>; return <ul>{items.map((x => x ? <li key={x}>{x}</li> : null))}</ul> }",
+    "parenthesized-visible": "function List({items}) { if (!items.length) return <p>Empty</p>; return <ul>{items.map((x => x ? <li key={x}>{x}</li> : <li key={x}>Zero</li>))}</ul> }",
+    "destructured-alias": "function List(props) { const {items: rows} = props; if (!props.items.length) return <p>Empty</p>; rows.splice(0); return <ul>{props.items.map(x => <li key={x}>{x}</li>)}</ul> }",
+    "destructured-reverse": "function List(props) { const {items: rows} = props; if (!props.items.length) return <p>Empty</p>; rows.reverse(); return <ul>{props.items.map(x => <li key={x}>{x}</li>)}</ul> }",
+    "mutable-alias": "function List(props) { let rows = props.items; if (!props.items.length) return <p>Empty</p>; rows.pop(); return <ul>{props.items.map(x => <li key={x}>{x}</li>)}</ul> }",
+    "mutable-copy": "function List(props) { let rows = [...props.items]; if (!props.items.length) return <p>Empty</p>; rows.pop(); return <ul>{props.items.map(x => <li key={x}>{x}</li>)}</ul> }",
+    "late-pop": "function List() { rows.pop(); return <ul>{rows.map(x => <li key={x}>{x}</li>)}</ul> }\nconst rows = [1];",
+    "late-reverse": "function List() { rows.reverse(); return <ul>{rows.map(x => <li key={x}>{x}</li>)}</ul> }\nconst rows = [1];"
   }
 }

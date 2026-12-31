@@ -542,3 +542,34 @@ def test_optional_live_command_reports_missing_isolation(tmp_path, monkeypatch):
     [notice] = CliIntegration().evaluate(context)
     assert notice.rule_id == "cli-integration/local"
     assert "Offline execution unavailable" in notice.message
+
+
+def test_signal_exit_can_never_pass_a_diff_only_check(tmp_path, monkeypatch):
+    repo = GitRepo()
+    repo._run_ci(
+        tmp_path,
+        files={"demo.py": "x=1\n"},
+        config="""packs: [universal]
+rules:
+  cli-integration:
+    commands:
+      - name: lint
+        severity: error
+        command: localcheck {file.path}
+        diff_only: true
+""",
+    )
+    (tmp_path / "demo.py").write_text("x=1\ny=2\n")
+    repo.git(tmp_path, "add", "demo.py")
+    monkeypatch.setattr(
+        "agentlint.offline.run_offline",
+        lambda argv, **kw: subprocess.CompletedProcess(argv, -9, "demo.py:1: warning", ""),
+    )
+    data = scan(tmp_path, "--staged", "--require-complete", exit_code=1)
+    assert data["status"] == "incomplete"
+    [check] = data["external_checks"]
+    assert check["status"] == "error" and "signal 9" in check["reason"]
+    assert any(
+        v["severity"] == "error" and v["rule_id"] == "cli-integration/lint"
+        for v in data["violations"]
+    )

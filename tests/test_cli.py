@@ -570,7 +570,7 @@ class TestLocalMigration:
         monkeypatch.setenv("AGENTLINT_AGENTCHUTE_QUEUE_DIR", str(tmp_path / "queue"))
         result = CliRunner().invoke(main, invocation.split())
         assert result.exit_code == 1 and "local-only" in result.output
-        assert "integrations/agentchute" in result.output
+        assert "agentlint policy status" in result.output and "integrations/" not in result.output
         assert "synthetic-legacy-key" not in result.output
         assert not (tmp_path / "queue").exists()
 
@@ -651,7 +651,7 @@ class TestLocalMigration:
         result = runner.invoke(main, ["policy", "explain"])
 
         assert result.exit_code == 0
-        assert "Cloud feeds: agentchute-compromised-packages" in result.output
+        assert "Local snapshots: agentchute-compromised-packages" in result.output
         assert "Missing custom packs: definitely-missing-agentlint-pack" in result.output
 
     def test_agentchute_policy_missing_cache_exits_one(self, tmp_path, monkeypatch) -> None:
@@ -661,11 +661,11 @@ class TestLocalMigration:
         result = runner.invoke(main, ["agentchute", "policy"])
 
         assert result.exit_code == 1
-        assert "No AgentChute policy cache found." in result.output
+        assert "No cached workspace policy found." in result.output
 
         result = runner.invoke(main, ["policy", "explain"])
         assert result.exit_code == 1
-        assert "No AgentChute policy cache found." in result.output
+        assert "No cached workspace policy found." in result.output
 
 
 class TestMagicalUxCommands:
@@ -1048,7 +1048,14 @@ class TestMagicalUxCommands:
         workflow = tmp_path / ".github" / "workflows" / "agentlint.yml"
         assert result.exit_code == 0
         assert workflow.exists()
-        assert "uvx agentlint ci --format text" in workflow.read_text()
+        assert (
+            f'--from agentlint=={__version__} agentlint ci --diff "$range" --format text'
+            in workflow.read_text()
+        )
+        preview = runner.invoke(
+            main, ["ci-setup", "github", "--project-dir", str(tmp_path), "--dry-run"]
+        )
+        assert preview.exit_code == 0 and preview.output == workflow.read_text()
 
     def test_ci_setup_dry_run_does_not_write_workflow(self, tmp_path) -> None:
         runner = CliRunner()
@@ -1111,7 +1118,8 @@ class TestMagicalUxCommands:
         assert status_result.exit_code == 0
         assert "Pending: 1" in status_result.output
         assert inspect_result.exit_code == 0
-        assert "AgentLintTest agentlint session=session-1 violations=1" in inspect_result.output
+        assert "AgentLintTest agentlint violations=1" in inspect_result.output
+        assert "session-1" not in inspect_result.output
 
     def test_queue_inspect_empty_and_poison_lines(self, tmp_path, monkeypatch) -> None:
         monkeypatch.setenv("AGENTLINT_AGENTCHUTE_QUEUE_DIR", str(tmp_path / "queue"))
@@ -1194,7 +1202,11 @@ class TestMagicalUxCommands:
         )
         assert result.exit_code == 0
         assert "retry due" not in result.output and "delivery enabled" not in result.output
-        assert "Cached policy: v12 updated unknown (error: stale cache)" in result.output
+        assert (
+            "Cached policy: v12 updated unknown (error: Legacy policy metadata reports an error.)"
+            in result.output
+        )
+        assert "stale cache" not in result.output
         assert "AgentChute: off" in result.output
         assert "Cached policy needs attention" in result.output
 
@@ -1205,11 +1217,13 @@ class TestMagicalUxCommands:
         (policy_dir / "policy-meta.json").write_text(json.dumps({"error": "invalid cache"}))
         explain = CliRunner().invoke(main, ["policy", "explain"])
         assert explain.exit_code == 1
-        assert "Policy error: invalid cache" in explain.output
+        assert "Policy error: Legacy policy metadata reports an error." in explain.output
+        assert "invalid cache" not in explain.output
 
         status = CliRunner().invoke(main, ["policy", "status"])
         assert status.exit_code == 0
-        assert "Error: invalid cache" in status.output
+        assert "Error: Legacy policy metadata reports an error." in status.output
+        assert "invalid cache" not in status.output
 
 
 class TestDoctorCommand:
@@ -1267,15 +1281,13 @@ class TestDoctorCommand:
         assert "not installed" in result.output
 
     def test_doctor_reports_local_agentchute_credentials(self, tmp_path, monkeypatch) -> None:
-        from agentlint.agentchute.settings import save_local_credentials
+        from agentlint.agentchute.settings import local_credentials_path
 
         monkeypatch.delenv("AGENTCHUTE_LICENSE_KEY", raising=False)
         monkeypatch.delenv("AGENTCHUTE_ENABLED", raising=False)
         (tmp_path / "agentlint.yml").write_text("stack: auto\n")
-        save_local_credentials(
-            api_url="https://api.agentchute.com/v1",
-            license_key="ac_team_stored",
-            enabled=True,
+        local_credentials_path().write_text(
+            json.dumps({"license_key": "synthetic", "enabled": True})
         )
 
         result = CliRunner().invoke(main, ["doctor", "--project-dir", str(tmp_path)])

@@ -3,7 +3,7 @@
 ## Supported versions
 
 Security fixes ship on the latest minor release. Run `agentlint update` for
-installer instructions and review the [migration guide](docs/agentchute.md).
+installer instructions and review the [migration guide](docs/offline.md).
 
 ## Reporting a vulnerability
 

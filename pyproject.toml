@@ -1,6 +1,6 @@
 [project]
 name = "agentlint"
-version = "3.0.0"
+version = "3.0.1"
 description = "Real-time quality guardrails for AI coding agents"
 readme = "README.md"
 license = "MIT"
@@ -63,9 +63,6 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/agentlint"]
-
-[tool.hatch.build.targets.sdist]
-exclude = ["/integrations/agentchute", "/tests/test_agentchute_degraded.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

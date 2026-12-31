@@ -92,9 +92,9 @@ dangerous controls. New reports should include a safe counterexample, a
 small change that flips the outcome and all affected host formats.
 
 For visual checks, pytest compares the parser with recorded visible text
-from 60 synthetic React components. The 720 views include empty, singleton,
+from 76 synthetic React components. The 912 views include empty, singleton,
 zero and negative rows, filters, aliases, mutations and hidden ancestors.
-Chrome observed 162 blank views across 31 components. A component warrants
+Chrome and WebKit observed 196 blank views across 39 components. A component warrants
 a warning if at least one tested view was blank. These examples test a
 specific behavior. They cannot establish accessibility or general accuracy.
 

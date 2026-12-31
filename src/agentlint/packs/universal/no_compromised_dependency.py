@@ -2,40 +2,13 @@
 
 from __future__ import annotations
 
-import re
-
+from agentlint import feeds
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
-from agentlint.utils.bash import strip_string_args
-
-# Match `npm install <pkg>`, `npm i <pkg>`, `yarn add <pkg>`, `pnpm add <pkg>`,
-# `pip install <pkg>`, `pip3 install <pkg>`, `gem install <pkg>`, `cargo add <pkg>`,
-# capturing the FIRST package name. Skip flags (-r, -e, -u, etc.).
-_INSTALL_PATTERNS = [
-    # npm/yarn/pnpm
-    re.compile(r"\bnpm\s+(?:install|i|add)\s+(?!-)([@\w][\w@/\-\.]*)", re.IGNORECASE),
-    re.compile(r"\byarn\s+add\s+(?!-)([@\w][\w@/\-\.]*)", re.IGNORECASE),
-    re.compile(r"\bpnpm\s+add\s+(?!-)([@\w][\w@/\-\.]*)", re.IGNORECASE),
-    # pip / pip3
-    re.compile(r"\bpip3?\s+install\s+(?!-)([\w][\w\-\.]*)", re.IGNORECASE),
-    # gem
-    re.compile(r"\bgem\s+install\s+(?!-)([\w][\w\-\.]*)", re.IGNORECASE),
-    # cargo
-    re.compile(r"\bcargo\s+(?:add|install)\s+(?!-)([\w][\w\-\.]*)", re.IGNORECASE),
-]
+from agentlint.packs.universal.install_operands import install_operands
 
 
 def _extract_packages(command: str) -> list[str]:
-    """Return all package names mentioned in install-like commands.
-    Returns lowercase strings. Multiple installs in one command (e.g.,
-    `npm install foo bar`) yield multiple matches via re-scanning."""
-    out: list[str] = []
-    for pattern in _INSTALL_PATTERNS:
-        for match in pattern.finditer(command):
-            pkg = match.group(1).lower()
-            # Skip empty captures and obviously-bad matches
-            if pkg and pkg not in {".", "..", "-r", "-e"}:
-                out.append(pkg)
-    return out
+    return [name for ecosystem, name, _ in install_operands(command) if ecosystem != "Debian"]
 
 
 class NoCompromisedDependency(Rule):
@@ -58,25 +31,11 @@ class NoCompromisedDependency(Rule):
         if not command:
             return []
 
-        # Quick path: only do the cloud lookup if we see an install pattern.
-        # Saves the import + cache file-read on every Bash invocation.
-        stripped = strip_string_args(command)
-        packages = _extract_packages(stripped)
+        packages = _extract_packages(command)
         if not packages:
             return []
 
-        # Lazy import to avoid loading the agentchute module on cold start
-        # for OSS users who don't use AgentChute.
-        try:
-            from agentlint.agentchute import cloud_feed
-        except ImportError:
-            # agentchute module not present (very old OSS install) — no-op.
-            return []
-
-        # default=set() means: with no AgentChute license, the lookup returns
-        # an empty set, the `in` check below is always False, and the
-        # rule fires zero violations. Self-degrading by construction.
-        feed_data = cloud_feed.get("compromised-packages", default=set(), allow_network=False)
+        feed_data = feeds.get("compromised-packages", default=set())
         if not feed_data:
             return []
 
@@ -90,6 +49,7 @@ class NoCompromisedDependency(Rule):
             deny_list = set(feed_data)
         else:
             deny_list = set()
+        deny_list = {item.lower() for item in deny_list if isinstance(item, str)}
         if not deny_list:
             return []
 
@@ -100,15 +60,12 @@ class NoCompromisedDependency(Rule):
                     Violation(
                         rule_id=self.id,
                         message=(
-                            f"Package '{pkg}' is on the AgentChute "
+                            f"Package '{pkg}' is on the local "
                             f"compromised-packages deny list. Install blocked."
                         ),
                         severity=self.severity,
                         suggestion=(
-                            "Verify the package source and version. If you "
-                            "believe this is a false positive, report it at "
-                            "incidents@agentchute.com. To override locally, "
-                            "use AgentLint's inline-ignore directive."
+                            "Verify the package source and version with the maintainer of the local deny list."
                         ),
                     )
                 )

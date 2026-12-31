@@ -80,63 +80,65 @@ class TestExtract:
 
 class TestVersionParsing:
     def test_basic(self):
-        assert _parse_version("1.2.3") == (1, 2, 3)
-        assert _parse_version("0.0.1") == (0, 0, 1)
+        assert _parse_version("1.2.3").release == (1, 2, 3)
+        assert _parse_version("0.0.1").release == (0, 0, 1)
 
     def test_v_prefix(self):
-        assert _parse_version("v1.0.0") == (1, 0, 0)
+        assert _parse_version("v1.0.0").release == (1, 0, 0)
 
     def test_prerelease(self):
-        # Crude tuple: pre-release suffixes lose their tag, only digits remain
-        assert _parse_version("2.0.0-beta.1") == (2, 0, 0, 1)
+        version = _parse_version("2.0.0-beta.1")
+        assert version.pre == ("b", 1)
+        assert _matches_any_range(version, [{"events": [{"introduced": "1"}, {"fixed": "2.0.0"}]}])
+        assert not _matches_any_range(_parse_version("2"), [{"events": [{"fixed": "2.0.0"}]}])
 
     def test_unparseable(self):
-        assert _parse_version("weirdstring") == (0,)
+        assert _parse_version("weirdstring") is None
 
     def test_empty(self):
-        assert _parse_version("") == (0,)
+        assert _parse_version("") is None
 
 
 class TestRangeMatching:
     def test_introduced_only_matches(self):
         # range = [{"introduced": "0"}] means "everything from 0 onward"
         assert _matches_any_range(
-            (1, 2, 3),
+            _parse_version("1.2.3"),
             [{"events": [{"introduced": "0"}]}],
         )
 
     def test_below_introduced_misses(self):
         assert not _matches_any_range(
-            (0, 5, 0),
+            _parse_version("0.5.0"),
             [{"events": [{"introduced": "1.0.0"}]}],
         )
 
     def test_introduced_fixed_window(self):
         # vulnerable in [1.0.0, 2.0.0)
         ranges = [{"events": [{"introduced": "1.0.0"}, {"fixed": "2.0.0"}]}]
-        assert _matches_any_range((1, 0, 0), ranges)
-        assert _matches_any_range((1, 5, 7), ranges)
-        assert not _matches_any_range((2, 0, 0), ranges)
-        assert not _matches_any_range((0, 9, 9), ranges)
+        assert _matches_any_range(_parse_version("1.0.0"), ranges)
+        assert _matches_any_range(_parse_version("1.5.7"), ranges)
+        assert not _matches_any_range(_parse_version("2.0.0"), ranges)
+        assert not _matches_any_range(_parse_version("0.9.9"), ranges)
 
     def test_last_affected(self):
         ranges = [{"events": [{"introduced": "1.0.0"}, {"last_affected": "1.5.0"}]}]
-        assert _matches_any_range((1, 5, 0), ranges)
-        assert not _matches_any_range((1, 5, 1), ranges)
+        assert _matches_any_range(_parse_version("1.5.0"), ranges)
+        assert not _matches_any_range(_parse_version("1.5.1"), ranges)
 
     def test_multiple_ranges_or(self):
         ranges = [
             {"events": [{"introduced": "1.0.0"}, {"fixed": "1.2.0"}]},
             {"events": [{"introduced": "2.0.0"}, {"fixed": "2.1.0"}]},
         ]
-        assert _matches_any_range((1, 1, 0), ranges)
-        assert _matches_any_range((2, 0, 5), ranges)
-        assert not _matches_any_range((1, 5, 0), ranges)
-        assert not _matches_any_range((3, 0, 0), ranges)
+        assert _matches_any_range(_parse_version("1.1.0"), ranges)
+        assert _matches_any_range(_parse_version("2.0.5"), ranges)
+        assert not _matches_any_range(_parse_version("1.5.0"), ranges)
+        assert not _matches_any_range(_parse_version("3.0.0"), ranges)
 
     def test_malformed_ranges_do_not_match(self):
-        assert not _matches_any_range((1, 0, 0), None)
-        assert not _matches_any_range((1, 0, 0), ["bad", {"events": "bad"}])
+        assert not _matches_any_range(_parse_version("1.0.0"), None)
+        assert not _matches_any_range(_parse_version("1.0.0"), ["bad", {"events": "bad"}])
 
 
 # ---------- self-degrading ----------

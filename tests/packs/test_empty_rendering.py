@@ -203,6 +203,15 @@ def test_bad_syntax_below_a_parent_node_never_looks_clean():
     ("fallback", "needs_notice"),
     [
         ("<li>Empty</li>", False),
+        ('<p>{expanded && "Empty"}</p>', True),
+        ('<p>{expanded ? "Empty" : null}</p>', True),
+        ('<p>{expanded ? "Empty" : "None"}</p>', False),
+        ('<p>{!items.length && "Empty"}</p>', False),
+        ('<p>{items.length || "Empty"}</p>', False),
+        ('<p>{items.length ? null : "Empty"}</p>', False),
+        ('<p>{expanded && "Empty"}None</p>', False),
+        ('<p>{expanded || "Empty"}</p>', True),
+        ('<p>{expanded ? <i hidden>Empty</i> : "None"}</p>', True),
         ("<li hidden>Empty</li>", True),
         ("<li><span hidden>Empty</span></li>", True),
         ("<li>{/* hidden */}<span hidden>Empty</span></li>", True),
@@ -238,6 +247,8 @@ def test_fallback_visibility_on_each_render_path(ext, fallback, needs_notice):
     ("callback", "needs_notice"),
     [
         ("item => item.enabled ? <Row/> : null", True),
+        ("(item => item.enabled ? <Row/> : null)", True),
+        ("(item => item.enabled ? <Row/> : <Placeholder/>)", False),
         ("item => item > 0 ? <Row/> : null", True),  # A list of zeroes can be blank.
         ("item => item.enabled && <Row/>", True),
         ("item => { return item ? <Row/> : false }", True),
@@ -389,3 +400,13 @@ def test_large_component_fanout_keeps_the_notice():
         f"function Menu({{items}}) {{ if (!items.length) return null; return <>{callers}</> }}"
     )
     assert not diagnostics and len(found) == 1
+
+
+def test_deep_conditional_fallback_is_not_a_proof():
+    nested = "expanded ? <p>Empty</p> : " * 40 + "<p>None</p>"
+    source = f"function View(items){{return items.length ? items.map(render) : {nested}}}"
+    assert scan(source)[0]
+
+
+def test_missing_mapper_has_no_nonempty_proof():
+    assert scan("function View(items){return items.map()}")[0]

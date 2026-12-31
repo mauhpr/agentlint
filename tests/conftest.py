@@ -40,6 +40,8 @@ def isolate_agentlint_state(monkeypatch, tmp_path):
         "AGENTLINT_AGENTCHUTE_CREDENTIALS_FILE",
         str(tmp_path / "agentchute.json"),
     )
+    monkeypatch.delenv("AGENTLINT_LOCAL_FEEDS_DIR", raising=False)
+    monkeypatch.setenv("AGENTLINT_FEEDS_DIR", str(tmp_path / "legacy-feeds"))
     monkeypatch.delenv("AGENTCHUTE_API_URL", raising=False)
     monkeypatch.delenv("AGENTCHUTE_ENABLED", raising=False)
     monkeypatch.delenv("AGENTCHUTE_LICENSE_KEY", raising=False)
