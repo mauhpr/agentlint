@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 import tomllib
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from pathlib import Path
 from platform import python_version
 from typing import Any
@@ -60,7 +60,6 @@ from agentlint.packs import (
     load_project_rules,
     load_rules,
 )
-from agentlint.packs.file_patterns import JS_TS_EXTENSIONS, NATIVE_HANDLERS
 from agentlint.reporter import Reporter
 from agentlint.session import (
     cleanup_session,
@@ -71,6 +70,7 @@ from agentlint.session import (
 )
 from agentlint.session_review import OUTCOMES as FEEDBACK_OUTCOMES
 from agentlint.session_review import summarize as session_summary
+from agentlint.tool_calls import evaluate_tool_call as _evaluate_tool_call
 from agentlint.utils.git import get_changed_files
 
 logger = logging.getLogger("agentlint")
@@ -548,226 +548,6 @@ def main():
     _configure_logging()
 
 
-def _edit_preview(tool_input: dict, before: str | None) -> str | None:
-    """Return the exact result only for a uniquely determined native replacement."""
-    old, new = tool_input.get("old_string"), tool_input.get("new_string")
-    if before is None or not isinstance(old, str) or not old or not isinstance(new, str):
-        return None
-    pos = before.find(old)
-    if pos < 0:
-        return None
-    if tool_input.get("replace_all") is True or before.find(old, pos + 1) < 0:
-        return before.replace(old, new)
-    return None
-
-
-def _pair_size_advice(context, result, required):
-    """Collapse only identical advice for an explicitly paired call and snapshot."""
-    if not context.tool_use_id or not context.file_path or context.file_content is None:
-        return
-    from agentlint.session import edit_key, remember_edit
-
-    advice = [
-        v
-        for v in result.violations
-        if v.rule_id in {"max-file-size", "no-large-diff"}
-        and v.severity == Severity.WARNING
-        and v.rule_id not in required
-    ]
-    cache = context.session_state.setdefault("_size_advice", {})
-    key = edit_key(context, context.file_path)
-    previous = cache.pop(key, None)
-    if not advice:
-        return
-    digest = hashlib.sha256(context.file_content.encode()).hexdigest()
-    messages = [hashlib.sha256(f"{v.rule_id}\0{v.message}".encode()).hexdigest() for v in advice]
-    if context.event == HookEvent.POST_TOOL_USE and previous and previous["digest"] == digest:
-        for finding, fingerprint in zip(advice, messages, strict=True):
-            if fingerprint in previous["messages"]:
-                result.violations.remove(finding)
-    remember_edit(cache, key, {"digest": digest, "messages": messages})
-
-
-def _evaluate_tool_context(context, config, rules, *, file_checks=None, expanded_patch=False):
-    """Evaluate one translated tool context, retaining file evidence and exceptions."""
-    session_state = context.session_state
-    project_dir = context.project_dir
-    hook_event = context.event
-    tool_input = context.tool_input
-    native_edit = (
-        context.tool_name == "Edit"
-        and "old_string" in tool_input
-        and "new_string" in tool_input
-        and tool_input.get("content") is None
-    )
-    preview_pending = False
-    # Track files touched during the session for the Stop report
-    if context.file_path:
-        touched = session_state.setdefault("files_touched", [])
-        if context.file_path not in touched:
-            touched.append(context.file_path)
-
-    # Codex expansion already read and paired its snapshots. Reopening the path
-    # here could overwrite that evidence with content from a concurrent edit.
-    if (
-        not expanded_patch
-        and hook_event == HookEvent.PRE_TOOL_USE
-        and context.tool_name in ("Write", "Edit")
-    ):
-        file_path = context.file_path
-        file_content_before = None
-        if file_path:
-            from agentlint.session import edit_key, remember_edit
-
-            file_cache = session_state.setdefault("file_cache", {})
-            key = edit_key(context, file_path)
-            file_cache.pop(key, None)
-            try:
-                with open(file_path, encoding="utf-8", errors="replace") as f:
-                    file_content_before = f.read()
-            except FileNotFoundError:
-                if context.tool_name == "Write":
-                    remember_edit(file_cache, key, None)
-            except OSError:
-                pass
-            else:
-                remember_edit(file_cache, key, file_content_before)
-
-        # Preview only a deterministic native edit. Ambiguous edits retain the
-        # post-tool check; the hook must not guess which occurrence will change.
-        content = tool_input.get("content")
-        if native_edit:
-            content = _edit_preview(tool_input, file_content_before)
-            preview_pending = content is None
-        if isinstance(content, str):
-            context = replace(
-                context,
-                file_content=content,
-                file_content_before=file_content_before,
-                session_state=session_state,
-            )
-
-    # For PostToolUse on file operations, try to read file content
-    if not expanded_patch and hook_event == HookEvent.POST_TOOL_USE and context.file_path:
-        file_path = context.file_path
-        # Validate path is relative to project dir
-        try:
-            resolved = os.path.realpath(file_path)
-            project_real = os.path.realpath(project_dir)
-            if not resolved.startswith(project_real + os.sep) and resolved != project_real:
-                logger.warning("Path traversal blocked: %s", file_path)
-                file_content = None
-            else:
-                with open(file_path, encoding="utf-8", errors="replace") as f:
-                    file_content = f.read()
-        except OSError:
-            file_content = None
-
-        # Retrieve cached pre-edit content for diff-based rules
-        from agentlint.session import edit_key
-
-        file_cache = session_state.get("file_cache", {})
-        key = edit_key(context, file_path)
-        paired = key in file_cache
-        file_content_before = file_cache.pop(key, context.file_content_before)
-
-        if file_content is not None:
-            context = replace(
-                context,
-                file_content=file_content,
-                file_content_before=file_content_before,
-                edit_counts=None if paired or file_content_before is not None else "unknown",
-                deferred_edit=native_edit
-                and _edit_preview(tool_input, file_content_before) != file_content,
-                session_state=session_state,
-            )
-
-    engine = Engine(config=config, rules=rules)
-    start_time = time.time()
-    result = engine.evaluate(context)
-    elapsed_ms = (time.time() - start_time) * 1000
-    if not isinstance(result, EvaluationResult):
-        raise RuntimeError("Missing hook decision")
-    if file_checks is not None and context.file_path and context.tool_name in {"Write", "Edit"}:
-        # Capture before inline filtering. Ignored or incomplete analysis
-        # cannot count as a clean recheck of a previous recommendation.
-        completed = set(result.rule_ids_evaluated) - {
-            d.rule_id for d in result.analysis_diagnostics
-        }
-        completed.difference_update(context.analysis.skipped_rules)
-        completed.difference_update(session_state.get("suppressed_rules", []))
-        file_checks.append((context, completed, {v.rule_id for v in result.violations}))
-    if preview_pending or (
-        native_edit and hook_event == HookEvent.POST_TOOL_USE and context.file_content is None
-    ):
-        result.violations.append(
-            Violation(
-                rule_id="edit-preview",
-                severity=Severity.INFO,
-                file_path=context.file_path,
-                message=(
-                    "Cannot determine the exact edit. File checks are pending the completed tool result."
-                    if preview_pending
-                    else "Cannot read the completed edit. File checks are incomplete."
-                ),
-            )
-        )
-
-    # Apply inline ignore directives (# agentlint:ignore-file, etc.).
-    # Pass file_path + session_state so reasons surface in the summary.
-    from agentlint.filters import filter_inline_ignores
-
-    result.violations = filter_inline_ignores(
-        result.violations,
-        context.file_content,
-        file_path=context.file_path,
-        session_state=session_state,
-        required_rules=config.required_rules,
-    )
-    _pair_size_advice(context, result, config.required_rules)
-    if result.analysis_diagnostics:
-        from agentlint.python_guidance import python_guidance
-
-        result.analysis_diagnostics = python_guidance(result.analysis_diagnostics, project_dir)
-    for issue in result.analysis_diagnostics:
-        if issue.rule_id == "no-large-diff":
-            result.violations.append(
-                Violation(
-                    rule_id="analysis-incomplete",
-                    severity=Severity.INFO,
-                    message=f"[{issue.rule_id}] {issue.reason}",
-                    file_path=issue.file_path,
-                    suggestion="Review the full Git comparison with agentlint ci --diff HEAD.",
-                )
-            )
-            continue
-        module_language = NATIVE_HANDLERS.get(Path(issue.file_path).suffix)
-        if issue.file_path.endswith(JS_TS_EXTENSIONS):
-            module_language = "JavaScript/TypeScript"
-        language = module_language or f"Python {python_version()}"
-        result.violations.append(
-            Violation(
-                rule_id="analysis-incomplete",
-                severity=Severity.INFO,
-                message=(
-                    f"{language}  [{issue.rule_id}] "
-                    f"{issue.status} ({issue.snapshot}, {issue.reason})"
-                ),
-                file_path=issue.file_path,
-                line=issue.line,
-                suggestion=(
-                    issue.python_project.describe()
-                    if issue.python_project
-                    else "Check the module syntax and file suffix."
-                    if module_language
-                    else "Check the source syntax and run AgentLint with the project's Python version."
-                ),
-            )
-        )
-
-    return result, elapsed_ms
-
-
 def _record_test_evidence(context):
     """Write a test-run receipt when a recognized test command finished."""
     if context.tool_name != "Bash" or context.event not in (
@@ -817,50 +597,6 @@ def _record_test_evidence(context):
         if storage_full(exc):
             raise
         logger.debug("Failed to record test evidence", exc_info=True)
-
-
-def _patch_violation(exc) -> Violation:
-    """Turn a patch inspection failure into an actionable, located denial."""
-    return Violation(
-        rule_id="codex-patch-inspection",
-        message=f"{exc.describe()} (patch inspection error)",
-        severity=Severity.ERROR,
-        file_path=exc.path,
-        line=exc.line,
-        operation=f"apply_patch hunk {exc.hunk}" if exc.hunk else "apply_patch",
-        policy_source="Codex patch inspection (built-in, always on)",
-        suggestion=exc.correction() + " No files were changed by AgentLint.",
-    )
-
-
-def _evaluate_tool_call(context, config, rules, *, patch: bool, file_checks=None):
-    """Evaluate a tool call, expanding apply_patch into per-file contexts when enabled.
-
-    Shared by the live hook (`check`) and the read-only preview (`check-patch`)
-    so both apply the exact same patch validator and rules.
-    """
-    contexts = [context]
-    result = EvaluationResult()
-    elapsed_ms = 0.0
-    expanded_patch = patch and context.tool_name == "apply_patch"
-    if expanded_patch:
-        from agentlint.adapters.codex_patch import PatchError, patch_contexts
-
-        try:
-            contexts = patch_contexts(context)
-        except PatchError as exc:
-            contexts = []
-            result.violations.append(_patch_violation(exc))
-    for file_context in contexts:
-        evaluated, elapsed = _evaluate_tool_context(
-            file_context, config, rules, file_checks=file_checks, expanded_patch=expanded_patch
-        )
-        result.violations.extend(evaluated.violations)
-        result.analysis_diagnostics.extend(evaluated.analysis_diagnostics)
-        result.rules_evaluated += evaluated.rules_evaluated
-        result.rule_ids_evaluated.extend(evaluated.rule_ids_evaluated)
-        elapsed_ms += elapsed
-    return result, elapsed_ms
 
 
 @main.command()
@@ -923,35 +659,28 @@ def check(
     except (json.JSONDecodeError, EOFError):
         raw = {}
 
-    working_directory = None
-    if adapter_obj.platform_name == "codex":
-        if not isinstance(raw, dict) or not isinstance(raw.get("tool_input", {}), dict):
-            click.echo("AgentLint: malformed Codex hook input", err=True)
-            sys.exit(2)
-        session_cwd = raw.get("cwd") or project_dir
-        tool_cwd = raw.get("tool_input", {}).get("workdir") or raw.get("tool_input", {}).get("cwd")
-        if not isinstance(session_cwd, str) or (
-            tool_cwd is not None and not isinstance(tool_cwd, str)
-        ):
-            click.echo("AgentLint: malformed Codex working directory", err=True)
-            sys.exit(2)
-        working_directory = os.path.abspath(os.path.join(session_cwd, tool_cwd or "."))
-        if not explicit_project_dir and not os.environ.get("AGENTLINT_PROJECT_DIR"):
-            project_dir = os.environ.get("CODEX_PROJECT_DIR") or working_directory
-    elif isinstance(raw, dict):
-        cwd = raw.get("cwd")
-        inputs = raw.get("tool_input") or {}
-        tool_dir = inputs.get("workdir") or inputs.get("cwd") if isinstance(inputs, dict) else None
-        if isinstance(cwd, str) or isinstance(tool_dir, str):
-            working_directory = os.path.abspath(
-                os.path.join(
-                    cwd if isinstance(cwd, str) else project_dir,
-                    tool_dir if isinstance(tool_dir, str) else ".",
-                )
-            )
-    from agentlint.adapters.normalize import activity_payload
+    from agentlint.adapters.normalize import activity_payload, hook_context, tool_directory
 
-    native = activity_payload(adapter_obj, raw)
+    platform = adapter_obj.platform_name
+    if not isinstance(raw, dict) or not isinstance(raw.get("tool_input", {}), dict):
+        name = "Codex" if platform == "codex" else platform
+        click.echo(f"AgentLint: malformed {name} hook input", err=True)
+        sys.exit(2)
+    native = activity_payload(adapter_obj, raw, native_event=event)
+    if not isinstance(native["tool_input"], dict) or not isinstance(native["tool_name"], str):
+        click.echo(f"AgentLint: malformed {platform} tool call", err=True)
+        sys.exit(2)
+    try:
+        working_directory = tool_directory(native, project_dir, platform)
+    except ValueError as exc:
+        click.echo(f"AgentLint: {exc}", err=True)
+        sys.exit(2)
+    if (
+        platform == "codex"
+        and not explicit_project_dir
+        and not os.environ.get("AGENTLINT_PROJECT_DIR")
+    ):
+        project_dir = os.environ.get("CODEX_PROJECT_DIR") or working_directory
     if adapter_obj.platform_name in {"claude", "codex"}:
         _bind_native_session(native, adapter_obj.platform_name)
 
@@ -1006,30 +735,11 @@ def check(
         read_error = exc
         session_state, drift_state = {}, None
     tool_name, tool_input = native["tool_name"], native["tool_input"]
-    context = RuleContext(
-        event=hook_event,
-        tool_name=tool_name,
-        tool_input=tool_input,
-        project_dir=project_dir,
-        config=rules_config,
-        session_state=session_state,
-        prompt=raw.get("prompt"),
-        # Claude Code sends "last_assistant_message" for SubagentStop;
-        # "subagent_output" is a legacy field name kept for backward compatibility.
-        subagent_output=raw.get("last_assistant_message") or raw.get("subagent_output"),
-        notification_type=raw.get("notification_type"),
-        compact_source=raw.get("compact_source"),
-        agent_transcript_path=raw.get("agent_transcript_path"),
-        agent_type=raw.get("agent_type"),
-        agent_id=agent_id,
-        drift_state=drift_state,
-        agent_platform=adapter_obj.platform_name,
-        tool_use_id=native.get("tool_use_id"),
-        working_directory=working_directory,
-        tool_response=native.get("tool_response")
-        if isinstance(native.get("tool_response"), dict)
-        else None,
+    context = hook_context(
+        platform, hook_event, native, project_dir, session_state, working_directory
     )
+    context.config = rules_config
+    context.drift_state = drift_state
 
     file_checks = []
     evaluated = False
@@ -1073,7 +783,7 @@ def check(
         )
     try:
         adapter_obj.observe_activity(
-            agent_event,
+            event,
             raw,
             project_dir,
             blocked_rules=tuple(
@@ -2021,6 +1731,7 @@ def ci(
     project_commands = set()
     previous_paths = {}
     coverage = {}
+    verified = []
     unfinished_statuses = {"timeout", "error", "skipped", "incomplete"}
     engine = Engine(config=config, rules=rules)
     # A removed path can select a project command without being a file to
@@ -2105,6 +1816,7 @@ def ci(
             diagnostics.extend(analysis.diagnostics)
             if rule_coverage:
                 record_rule_coverage(coverage, file_path, analysis)
+                verified.extend(asdict(fact) for fact in analysis.verified)
             if analysis.diagnostics or any(
                 row["file_path"] and row["status"] in unfinished_statuses
                 for row in scan.external_checks[first_check:]
@@ -2117,6 +1829,7 @@ def ci(
     guard_index.annotate(all_violations, project_dir)
     if rule_coverage:
         metadata["rule_coverage"] = dict(sorted(coverage.items()))
+        metadata["verified_facts"] = verified
     if review:
         metadata["review_scope"] = review.report(all_violations)
     if projects:
@@ -2203,6 +1916,9 @@ def ci(
                 f"{context_counts['unattributed']} unattributed · baseline {context_counts['baseline']}"
             )
         if rule_coverage:
+            click.echo(f"Verified facts · {len(verified)}")
+            for fact in verified:
+                click.echo(f"  {fact['file_path']}  [{fact['rule_id']}] {fact['reason']}")
             click.echo("Quality checks by suffix (completed / evaluated files)")
             for suffix, row in metadata["rule_coverage"].items():
                 details = []
@@ -2378,7 +2094,7 @@ def _print_ci_findings(heading: str, findings: list[Violation], *, expand: bool 
             loc = f"{v.file_path}" if v.file_path else "?"
             if v.line is not None:
                 loc = f"{loc}:{v.line}"
-            click.echo(f"{loc}  [{v.rule_id}] {sev}  {v.message}")
+            click.echo(f"{loc}  [{v.rule_id}] {sev}  {v.message} ({v.certainty.value})")
             if v.rule_id == "no-secrets" and v.operation:
                 click.echo(f"  {v.operation}")
             if v.suggestion:
@@ -2393,7 +2109,7 @@ def _print_ci_findings(heading: str, findings: list[Violation], *, expand: bool 
         suggestions = sorted({v.suggestion for v in group if v.suggestion})
         for v in group:
             line = f"line {v.line}: " if v.line is not None else ""
-            click.echo(f"  - {line}{v.message}")
+            click.echo(f"  - {line}{v.message} ({v.certainty.value})")
             if v.rule_id == "no-secrets" and v.operation:
                 click.echo(f"    {v.operation}")
             if len(suggestions) > 1 and v.review_sites and v.suggestion:

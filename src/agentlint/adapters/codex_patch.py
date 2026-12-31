@@ -12,7 +12,7 @@ from agentlint.core.models import EditCounts, FileMove
 from agentlint.models import HookEvent, RuleContext
 from agentlint.session import edit_key, remember_edit
 from agentlint.utils.git import snapshot_counts
-from agentlint.utils.paths import is_safe_path
+from agentlint.utils.paths import is_safe_path, read_snapshot
 
 MAX_PATCH_BYTES = 2_000_000
 MAX_FILE_BYTES = 5_000_000
@@ -153,7 +153,7 @@ def _read(path: Path) -> str:
     try:
         if path.stat().st_size > MAX_FILE_BYTES:
             raise PatchError("File exceeds the patch inspection size limit")
-        return path.read_text(encoding="utf-8")
+        return read_snapshot(path)
     except (OSError, UnicodeError) as exc:
         raise PatchError(
             "Could not read a patch input file", path=str(path), reason="read"
@@ -330,7 +330,13 @@ def _post_counts(
 def patch_contexts(context: RuleContext) -> list[RuleContext]:
     """Inspect all add/update/delete/rename targets, including both sides of a move."""
     patch = context.tool_input.get("command")
-    if not isinstance(patch, str) or len(patch.encode()) > MAX_PATCH_BYTES:
+    if not isinstance(patch, str) or "\0" in patch:
+        raise PatchError("Expected UTF-8 patch text without NUL characters")
+    try:
+        size = len(patch.encode())
+    except UnicodeError:
+        raise PatchError("Expected UTF-8 patch text") from None
+    if size > MAX_PATCH_BYTES:
         raise PatchError("Missing or oversized patch")
     lines = patch.strip().splitlines()
     if len(lines) < 3 or lines[0] != "*** Begin Patch" or lines[-1] != "*** End Patch":

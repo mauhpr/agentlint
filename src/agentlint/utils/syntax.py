@@ -1,5 +1,6 @@
 """Tree-sitter languages shared by syntax-aware rules. Parsers stay local to each scan."""
 
+import re
 from collections.abc import Iterator
 from functools import cache
 
@@ -25,14 +26,22 @@ def language(suffix: str) -> Language:
     return Language(js.language())
 
 
-def jsx_root(source: str, suffix: str) -> Node:
+def parse(content: str, suffix: str) -> Node:
     parser = Parser(language(suffix))
-    raw = source.encode()
-    root = parser.parse(raw).root_node
-    if root.has_error and source.lstrip().startswith("<"):
-        # A patch can contain adjacent JSX siblings without their parent.
-        return parser.parse(b"<>" + raw + b"</>").root_node
-    return root
+    source = content.encode()
+    root = parser.parse(source).root_node
+    if suffix != ".kt" or not root.has_error:
+        return root
+
+    # Kotlin permits the soft keyword open as a function name. The grammar can
+    # misread a standalone open() call as an inheritance modifier. Quote only
+    # misparsed call identifiers and require a clean reparse of the whole file.
+    def quote_call(match: re.Match[bytes]) -> bytes:
+        token = root.descendant_for_byte_range(*match.span())
+        return b"`open`" if token.type in {"open", "ERROR"} else match.group()
+
+    retry = re.sub(rb"\bopen(?=[ \t]*\()", quote_call, source)
+    return parser.parse(retry).root_node if retry != source else root
 
 
 def expression(node: Node) -> Node:

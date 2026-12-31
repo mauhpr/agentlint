@@ -143,7 +143,7 @@ class NoUnnecessaryAsync(Rule):
         )
         ignore_routes = get_rule_setting(context.config, self.id, "ignore_fastapi_routes", True)
         receivers, dependencies = _fastapi_names(tree)
-        contracts = protocol_matches(tree)
+        contracts = protocol_matches(tree, context.analysis)
         violations = []
         for scope, function in scoped_statements(tree):
             if not isinstance(function, ast.AsyncFunctionDef):

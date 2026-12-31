@@ -39,7 +39,7 @@ With the default universal rules, you should see `{"blocked": true, "violations"
 
 | Field | Used for |
 |-------|----------|
-| `tool_name` | Tool being called. Use Claude-style names: `Bash`, `Write`, `Edit`. Built-in rules match these names exactly, so `file_write` or `shell` match no tool-specific rules. |
+| `tool_name` | Use `Bash`, `Write` or `Edit`. The generic adapter also maps `shell`, `file_write` and `file_edit` to those canonical names. |
 | `tool_input` | Tool arguments: `{"command": "..."}` for `Bash`; `{"file_path": "...", "content": "..."}` for `Write`/`Edit`. |
 | `tool_response` | Optional, post-tool events: the tool result object. |
 | `prompt` | Prompt text for `user_prompt`. |
@@ -119,6 +119,6 @@ Remove the `agentlint check` call from your integration. `agentlint uninstall ge
 
 ## Troubleshooting
 
-- **Nothing is ever flagged:** check `tool_name`. Rules match `Bash`, `Write` and `Edit`, not normalized names.
+- If nothing is flagged, check the tool name and the selected policy. Use `--format decision` on a pre-tool call to see the rules that ran.
 - **`Unknown generic event`:** use one of the event names listed above.
 - General issues: [Diagnostics](../diagnostics.md).

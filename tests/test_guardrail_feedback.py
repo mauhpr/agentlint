@@ -5,11 +5,11 @@ from __future__ import annotations
 import pytest
 
 from agentlint.adapters.codex_patch import PatchError, _path, _read, _update
-from agentlint.cli import _patch_violation
 from agentlint.config import AgentLintConfig
 from agentlint.engine import Engine
 from agentlint.models import HookEvent, RuleContext
 from agentlint.packs import load_rules
+from agentlint.tool_calls import _patch_violation
 
 
 def _command_rules(command, state=None):

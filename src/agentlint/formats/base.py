@@ -88,6 +88,7 @@ class OutputFormatter(ABC):
             lines.append(f"{indent}Finding: {v.finding_id}")
         if v.operation:
             lines.append(f"{indent}Operation: {v.operation}")
+        lines.append(f"{indent}Certainty: {v.certainty.value}")
         if v.policy_source:
             lines.append(f"{indent}Policy: {v.policy_source}")
         if v.suggestion:

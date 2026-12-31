@@ -10,7 +10,7 @@ from fnmatch import fnmatch
 from agentlint.ci_changes import classify_findings
 from agentlint.circuit_breaker import apply_circuit_breaker
 from agentlint.config import AgentLintConfig, get_rule_setting
-from agentlint.core.analysis import AnalysisDiagnostic
+from agentlint.core.analysis import AnalysisDiagnostic, Certainty
 from agentlint.exceptions import applies as exception_applies
 from agentlint.exceptions import audit_use
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
@@ -100,8 +100,19 @@ class Engine:
 
     def evaluate(self, context: RuleContext) -> EvaluationResult:
         """Evaluate all applicable rules against the context."""
+        if context.rule_tool_name is not None:
+            from agentlint.tool_calls import evaluate_tool_call
+
+            result, _ = evaluate_tool_call(
+                context, self.config, self.rules, patch=context.agent_platform == "codex"
+            )
+            return result
         result = EvaluationResult()
-        diagnostic_start = len(context.analysis.diagnostics)
+        # An earlier phase may have inspected the same invalid syntax. Share
+        # parse caches while collecting fresh evidence for each evaluation.
+        analysis = context.analysis
+        if analysis.diagnostics:
+            context = replace(context, analysis=replace(analysis, diagnostics=[]))
         required = set(self.config.required_rules)
         active_packs = self.config.resolve_packs_for_file(
             context.file_path or "", context.project_dir
@@ -293,6 +304,7 @@ class Engine:
                             rule_id=rule.id,
                             severity=Severity.ERROR,
                             message="Required workspace rule could not complete its check",
+                            certainty=Certainty.UNKNOWN,
                         )
                     )
                 continue
@@ -367,7 +379,11 @@ class Engine:
                 if not exempted:
                     result.violations.append(v)
 
-        result.analysis_diagnostics = context.analysis.diagnostics[diagnostic_start:]
+        result.analysis_diagnostics = list(context.analysis.diagnostics)
+        if context.analysis is not analysis:
+            for issue in result.analysis_diagnostics:
+                if issue not in analysis.diagnostics:
+                    analysis.diagnostics.append(issue)
         # CI must retain the full set of policy findings, independent of order or
         # how often a rule fired. Session controls only manage live interruptions.
         if context.ci_scan is not None:

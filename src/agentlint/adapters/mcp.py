@@ -18,9 +18,7 @@ from agentlint.models import (
     AgentEvent,
     HookEvent,
     NormalizedTool,
-    RuleContext,
     to_agent_event,
-    to_hook_event,
 )
 from agentlint.packs import load_project_rules
 
@@ -89,25 +87,6 @@ class MCPAdapter(AgentAdapter):
         }
         return mapping.get(native_tool.lower(), NormalizedTool.UNKNOWN).value
 
-    def build_rule_context(
-        self,
-        event: AgentEvent,
-        raw_payload: dict[str, Any],
-        project_dir: str,
-        session_state: dict,
-    ) -> RuleContext:
-        tool_input = raw_payload.get("tool_input", raw_payload.get("arguments", {}))
-        return RuleContext(
-            event=to_hook_event(raw_payload.get("event", event)),
-            tool_name=raw_payload.get("tool_name", raw_payload.get("name", "")),
-            tool_input=tool_input,
-            project_dir=project_dir,
-            config={},
-            session_state=session_state,
-            prompt=raw_payload.get("prompt"),
-            agent_platform="mcp",
-        )
-
     def install_hooks(
         self,
         project_dir: str,
@@ -152,38 +131,34 @@ class MCPAdapter(AgentAdapter):
         event: str = "PreToolUse",
     ) -> list[dict[str, Any]]:
         """MCP server mode: check content against rules."""
-        from agentlint.models import to_hook_event
+        shell = self.normalize_tool_name(tool_name) == NormalizedTool.SHELL.value
+        tool_input = {"command": content} if shell else {"file_path": file_path, "content": content}
+        return self.check_event(event, tool_name, tool_input, None if shell else content)
 
-        project_dir = self.resolve_project_dir()
-        config = load_config(project_dir)
-
-        rules = load_project_rules(config, project_dir)
-
+    def check_event(
+        self, event: str, tool_name: str, tool_input: dict, file_content: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Evaluate native, generic and hook event names using the same project rules."""
         try:
-            agent_event = AgentEvent.from_string(event)
+            agent_event = self.translate_event(event)
         except ValueError:
             try:
                 agent_event = to_agent_event(HookEvent.from_string(event))
             except ValueError as exc:
                 return [{"error": str(exc)}]
-        hook_event = to_hook_event(agent_event)
 
-        tool_input = {"file_path": file_path, "content": content}
-        if tool_name == "Bash":
-            tool_input = {"command": content}
-
-        context = RuleContext(
-            event=hook_event,
-            tool_name=tool_name,
-            tool_input=tool_input,
-            project_dir=project_dir,
-            file_content=content if tool_name != "Bash" else None,
-            config=config.rules,
-            agent_platform="mcp",
+        project_dir = os.path.abspath(self.resolve_project_dir())
+        config = load_config(project_dir)
+        rules = load_project_rules(config, project_dir)
+        context = self.build_rule_context(
+            agent_event,
+            {"tool_name": tool_name, "tool_input": tool_input},
+            project_dir,
+            {},
         )
-
-        engine = Engine(config=config, rules=rules)
-        result = engine.evaluate(context)
+        if file_content is not None:
+            context.file_content = file_content
+        result = Engine(config=config, rules=rules).evaluate(context)
         return [v.to_dict() for v in result.violations]
 
     def list_rules(self, pack: str | None = None) -> list[dict[str, Any]]:

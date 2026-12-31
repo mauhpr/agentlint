@@ -126,6 +126,7 @@ class TestViolation:
             "rule_id": "R001",
             "message": "bad thing",
             "severity": "error",
+            "certainty": "possible",
             "file_path": "/tmp/foo.py",
             "line": 10,
             "suggestion": "do better",

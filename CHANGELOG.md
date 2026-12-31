@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v2.19.0 (2026-12-30) — Shared analysis and clearer evidence
+
+- Reuse Python syntax trees and JavaScript and TypeScript binding information within each evaluation. Distinguish a reference to an import from a shadowing parameter, and retain uncertainty across mutations and partial parses.
+- Normalize tool names, arguments, working directories and lifecycle fields across all ten adapters. A shell's printed JSON cannot certify its own exit code.
+- Separate confirmed findings, possible problems, unknown coverage and verified facts from policy severity. Use `agentlint ci --staged --rule-coverage --format json` to inspect the evidence for an individual rule.
+- Keep enforcement for unresolved write destinations. A checkout reached through a symlink now uses the same project identity for evidence.
+
 ## v2.18.5 (2026-12-30) — Reliable patch counts, guarded lists and Python operations
 
 - Pair live patch events by operation and file. Count insertions and removals separately, even for overlapping updates. A missing baseline no longer turns an existing file into a newly created one.

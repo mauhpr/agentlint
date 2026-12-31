@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import posixpath
+import stat
 
 # Default ephemeral/scratch path prefixes recognised as "safe" across rules.
 # - ``/tmp/`` and ``/private/tmp/`` are POSIX scratch.
@@ -58,3 +59,16 @@ def is_safe_path(path: str, extra_prefixes: list[str] | None = None) -> bool:
         if path.startswith(resolved):
             return True
     return False
+
+
+def read_snapshot(path: str | os.PathLike, *, errors: str = "strict") -> str:
+    """Read a resolved source path without waiting for pipes or following a swapped link."""
+
+    def opener(name: str, flags: int) -> int:
+        flags |= getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+        return os.open(name, flags)
+
+    with open(path, encoding="utf-8", errors=errors, opener=opener) as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise OSError("Expected a regular source file.")
+        return stream.read()

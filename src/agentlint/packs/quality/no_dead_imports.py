@@ -5,13 +5,13 @@ from __future__ import annotations
 import ast
 import os
 import re
+from collections import defaultdict
 
-from tree_sitter import Node, Parser
+from tree_sitter import Node
 
-from agentlint.core.analysis import AnalysisDiagnostic, FileAnalysis
+from agentlint.core.analysis import FileAnalysis
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.file_patterns import JS_TS_EXTENSIONS
-from agentlint.utils.syntax import language
 
 _FILE_TOOLS = {"Write", "Edit"}
 
@@ -82,44 +82,108 @@ def _unused_js_names(
     """Tree-sitter separates property names from expressions and shorthand reads."""
     if "import" not in content and "require" not in content:
         return []
-    root = Parser(language(os.path.splitext(file_path)[1])).parse(content.encode()).root_node
-    if root.has_error:
-        error = root
-        while not (error.is_error or error.is_missing):
-            error = next(child for child in error.children if child.has_error)
-        if analysis:
-            analysis.diagnostics.append(
-                AnalysisDiagnostic(
-                    NoDeadImports.id,
-                    file_path,
-                    analysis.snapshot,
-                    "skipped",
-                    "JS/TS syntax error",
-                    error.start_point.row + 1,
-                )
-            )
+    analysis = analysis or FileAnalysis()
+    root = analysis.syntax_root(content, NoDeadImports.id, file_path)
+    if root is None:
         return None
+    facts = analysis.script_facts(root)
     names = []
-    used = set()
+    references: dict[bytes, list[Node]] = defaultdict(list)
     pending = [root]
     while pending:
         node = pending.pop()
         if node.type == "import_statement":
-            names.extend(_import_names(node))
+            names.extend((name, None) for name in _import_names(node))
             continue
         if node.type == "variable_declarator" and (binding := _require_binding(node)):
-            names.extend(_import_names(binding))
+            names.extend(
+                (name, facts.scope(binding, name.encode())) for name in _import_names(binding)
+            )
             continue
         if node.type == "export_statement" and node.child_by_field_name("source"):
             continue  # Re-exports refer to the other module.
         if node.type == "export_specifier":
             if name := node.child_by_field_name("name"):
-                used.add(name.text.decode())
+                references[name.text].append(name)
             continue
         if node.type in {"identifier", "type_identifier", "shorthand_property_identifier"}:
-            used.add(node.text.decode())
+            references[node.text].append(node)
         pending.extend(reversed(node.named_children))
-    return [name for name in names if not name.startswith("_") and name not in used]
+
+    # Resolve each reference once even when many functions bind the same require name.
+    bindings = {
+        (key, facts.scope(ref, key))
+        for key in {name.encode() for name, _ in names}
+        for ref in references.get(key, ())
+    }
+    return [
+        name
+        for name, scope in names
+        if not name.startswith("_") and (name.encode(), scope) not in bindings
+    ]
+
+
+def _implicit_reads(node: ast.AST):
+    """Recognize forward references and exports without treating every string as a use."""
+    values = []
+    if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+        values.append(node.returns)
+    elif isinstance(node, ast.AnnAssign | ast.arg):
+        values.append(node.annotation)
+    elif isinstance(node, ast.Call) and node.args:
+        func = node.func
+        if (
+            isinstance(func, ast.Name)
+            and func.id == "cast"
+            or isinstance(func, ast.Attribute)
+            and func.attr == "cast"
+        ):
+            values.append(node.args[0])
+    if isinstance(node, ast.Assign | ast.AnnAssign | ast.AugAssign):
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        if any(isinstance(t, ast.Name) and t.id == "__all__" for t in targets):
+            values.append(node.value)
+    for value in values:
+        if value is None:
+            continue
+        for part in ast.walk(value):
+            if isinstance(part, ast.Name):
+                yield part.id
+            elif isinstance(part, ast.Constant) and isinstance(part.value, str):
+                yield from re.findall(r"\b[A-Za-z_]\w*\b", part.value)
+
+
+def _shadowed_only(source: str, names: set[str]) -> set[str]:
+    """Use Python's lexical scopes only if the AST found competing bindings."""
+    if not names:
+        return names
+    import symtable
+
+    try:
+        pending = [(symtable.symtable(source, "<agentlint>", "exec"), set())]
+    except (SyntaxError, ValueError, RecursionError):
+        # The module may still be in progress. Retain ambiguous reads.
+        return set()
+    while pending and names:
+        table, captured = pending.pop()
+        inherited = captured.copy()
+        for symbol in table.get_symbols():
+            name = symbol.get_name()
+            if name not in names:
+                continue
+            if symbol.is_referenced() and (
+                symbol.is_global()
+                or symbol.is_imported()
+                or (symbol.is_free() and name in captured)
+                or table.get_type() == "class"
+            ):
+                names.discard(name)
+            if symbol.is_imported():
+                inherited.add(name)
+            elif symbol.is_local():
+                inherited.discard(name)
+        pending.extend((child, inherited) for child in table.get_children())
+    return names
 
 
 def _find_unused(
@@ -127,18 +191,23 @@ def _find_unused(
 ) -> list[str] | None:
     """Return unused names, or None if the file could not be analyzed."""
     if file_path.endswith(".py"):
-        tree = (analysis or FileAnalysis()).python_tree(content, NoDeadImports.id, file_path)
+        analysis = analysis or FileAnalysis()
+        tree = analysis.python_tree(content, NoDeadImports.id, file_path)
         if tree is None:
             return None
         names = _python_import_names(tree)
-        used = {
-            node.id
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
-        }
+        if not names:
+            return []
+        used = set()
+        implicit = set()
         for node in ast.walk(tree):
-            if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                used.update(re.findall(r"\b[A-Za-z_]\w*\b", node.value))
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                used.add(node.id)
+            elif isinstance(node, ast.stmt | ast.arg | ast.Call):
+                implicit.update(_implicit_reads(node))
+        ambiguous = {name for name in names if name in used and analysis.bindings(tree)[name] > 1}
+        used.difference_update(_shadowed_only(content, ambiguous))
+        used.update(implicit)
         return [name for name in names if not name.startswith("_") and name not in used]
     if file_path.endswith(JS_TS_EXTENSIONS):
         return _unused_js_names(file_path, content, analysis)

@@ -67,11 +67,15 @@ class Markup(HTMLParser):
     def end(self, tag):
         """Close a visible element."""
 
-    def read(self, content: str, path: str) -> None:
+    def read(self, content: str, path: str, analysis, rule_id: str) -> None:
         suffix = Path(path).suffix
-        if suffix not in {".tsx", ".jsx"} or not _jsx(self, content, suffix):
-            self.feed(content)
-            self.close()
+        if suffix in {".tsx", ".jsx"}:
+            root = analysis.syntax_root(content, rule_id, path, language="JSX", fragment=True)
+            if root is not None:
+                _jsx(self, root)
+                return
+        self.feed(content)
+        self.close()
 
     def handle_starttag(self, tag, attrs):
         self.start(tag, {k: (v or "").strip() for k, v in attrs}, self.getpos()[0])
@@ -121,13 +125,8 @@ def jsx_attributes(node) -> dict[str, str]:
     return attrs
 
 
-def _jsx(form: Markup, source: str, suffix: str) -> bool:
+def _jsx(form: Markup, root) -> None:
     """Feed JSX tags and label text only. JavaScript strings and comments are data."""
-    from agentlint.utils.syntax import jsx_root
-
-    root = jsx_root(source, suffix)
-    if root.has_error:
-        return False
     pending = [root]
     while pending:
         node = pending.pop()
@@ -147,4 +146,3 @@ def _jsx(form: Markup, source: str, suffix: str) -> bool:
             form.handle_data(_jsx_value(node))
         else:
             pending.extend(reversed(node.named_children))
-    return True

@@ -9,7 +9,9 @@ calls matched no built-in rule at all.
 
 from __future__ import annotations
 
-from agentlint.core.models import NormalizedTool
+import os
+
+from agentlint.core.models import AgentEvent, HookEvent, NormalizedTool, RuleContext, to_hook_event
 
 _CANONICAL = {
     NormalizedTool.SHELL.value: "Bash",
@@ -26,26 +28,38 @@ _INPUT_ALIASES = {
     "old_string": ("old_str", "oldText", "old_text", "search"),
     "new_string": ("new_str", "newText", "new_text", "replace", "replacement"),
 }
+_TOOL_FIELDS = {
+    "Bash": ("command",),
+    "Write": ("file_path", "content"),
+    "Edit": ("file_path", "content", "old_string", "new_string"),
+}
+
+
+def native_tool_name(raw: dict) -> str:
+    return raw.get("tool_name") or raw.get("function_name") or raw.get("name") or ""
 
 
 def canonical_tool_call(adapter, tool_name: str, tool_input: dict) -> tuple[str, dict]:
     """Return (canonical tool name, tool input with canonical keys added)."""
-    if not isinstance(tool_name, str) or tool_name in {"Bash", "Write", "Edit"}:
+    if (
+        not isinstance(tool_name, str)
+        or not isinstance(tool_input, dict)
+        or tool_name == "apply_patch"
+    ):
         return tool_name, tool_input
-    try:
-        normalized = adapter.normalize_tool_name(tool_name)
-    except Exception:  # noqa: BLE001 - unknown tools keep their native name
-        return tool_name, tool_input
-    canonical = _CANONICAL.get(normalized)
-    if canonical is None or not isinstance(tool_input, dict):
-        return tool_name, tool_input
-    if tool_name == "apply_patch":
-        return tool_name, tool_input  # Codex patches are expanded separately
+    canonical = tool_name
+    if tool_name not in _TOOL_FIELDS:
+        try:
+            canonical = _CANONICAL.get(adapter.normalize_tool_name(tool_name))
+        except Exception:  # noqa: BLE001 - unknown tools keep their native name
+            return tool_name, tool_input
+        if canonical is None:
+            return tool_name, tool_input
     translated = dict(tool_input)
-    for key, aliases in _INPUT_ALIASES.items():
+    for key in _TOOL_FIELDS[canonical]:
         if key in translated:
             continue
-        for alias in aliases:
+        for alias in _INPUT_ALIASES[key]:
             value = translated.get(alias)
             if isinstance(value, str):
                 translated[key] = value
@@ -53,10 +67,15 @@ def canonical_tool_call(adapter, tool_name: str, tool_input: dict) -> tuple[str,
     return canonical, translated
 
 
-def activity_payload(adapter, raw: dict) -> dict:
+def activity_payload(
+    adapter,
+    raw: dict,
+    *,
+    native_event: str | AgentEvent | None = None,
+    observation_only: bool = False,
+) -> dict:
     """Normalize documented host lifecycle fields without reading transcripts or messages."""
     import json
-    import os
 
     payload = dict(raw)
     payload["agent_id"] = (
@@ -70,19 +89,97 @@ def activity_payload(adapter, raw: dict) -> dict:
         payload["agent_id"] = raw.get("subagent_id") or payload["agent_id"]
     if platform == "kimi":
         payload["tool_use_id"] = raw.get("tool_call_id") or raw.get("tool_use_id")
+    tool = native_tool_name(raw)
+    inputs = raw.get("tool_input") or raw.get("arguments") or {}
+    if platform == "cursor":
+        event = native_event
+        if not isinstance(event, str):
+            event = raw.get("hook_event_name") or event
+        shell = event in ("beforeShellExecution", "afterShellExecution")
+        flat = not tool and event in (
+            AgentEvent.PRE_TOOL_USE,
+            AgentEvent.POST_TOOL_USE,
+            "preToolUse",
+            "postToolUse",
+            "pre_tool_use",
+            "post_tool_use",
+        )
+        if (shell or flat) and isinstance(raw.get("command"), str):
+            tool, inputs = "Shell", {"command": raw["command"]}
+        elif (
+            event in ("afterFileEdit", AgentEvent.POST_TOOL_USE)
+            and isinstance(raw.get("file_path"), str)
+            and not tool
+        ):
+            tool, inputs = "Edit", {"file_path": raw["file_path"]}
+        payload["agent_type"] = raw.get("agent_type") or raw.get("subagent_type")
+        payload["subagent_output"] = raw.get("subagent_output") or raw.get("summary")
+    payload["tool_name"], payload["tool_input"] = canonical_tool_call(adapter, tool, inputs)
     if platform in {"cursor", "kimi", "grok"} and "tool_response" not in payload:
         response = raw.get("tool_output")
-        if isinstance(response, str):
+        # Serialized host data can close a passive observation. Its contents
+        # must never provide the authoritative exit status for a shell test.
+        if observation_only and isinstance(response, str):
             try:
                 response = json.loads(response)
             except ValueError:
                 response = None
-        payload["tool_response"] = response if isinstance(response, dict) else None
-    tool = raw.get("tool_name") or raw.get("function_name") or raw.get("name") or ""
-    inputs = raw.get("tool_input") or raw.get("arguments") or {}
-    payload["tool_name"], payload["tool_input"] = canonical_tool_call(adapter, tool, inputs)
-    # A native shell can return only the process output. It is untrusted
-    # text even when it happens to look like a JSON tool envelope.
-    if payload["tool_name"] == "Bash" and isinstance(payload.get("tool_response"), str):
-        payload["tool_response"] = {"output": payload["tool_response"]}
+        payload["tool_response"] = response
     return payload
+
+
+def tool_directory(payload: dict, project_dir: str, platform: str) -> str | None:
+    """Resolve the host and tool directories once for evidence and policy checks."""
+    cwd = payload.get("cwd")
+    inputs = payload["tool_input"]
+    workdir = inputs.get("workdir") or inputs.get("cwd")
+    if platform == "codex":
+        cwd = cwd or "."
+        if not isinstance(cwd, str) or (workdir is not None and not isinstance(workdir, str)):
+            raise ValueError("malformed Codex working directory")
+    if not isinstance(cwd, str) and not isinstance(workdir, str):
+        return None
+    return os.path.abspath(
+        os.path.join(
+            os.path.join(project_dir, cwd) if isinstance(cwd, str) else project_dir,
+            workdir if isinstance(workdir, str) else ".",
+        )
+    )
+
+
+def hook_context(platform, event, payload, project_dir, session_state, working_directory):
+    """All evaluation paths use the same normalized hook metadata."""
+    project_dir = os.path.abspath(project_dir)
+    event = to_hook_event(event)
+    content = None
+    inputs = payload["tool_input"]
+    if payload["tool_name"] in ("Write", "Edit", "Read"):
+        name = inputs.get("file_path")
+        if isinstance(name, str) and name and not os.path.isabs(name):
+            base = working_directory or os.path.abspath(project_dir)
+            inputs = {**inputs, "file_path": os.path.join(base, name)}
+        if event == HookEvent.PRE_TOOL_USE and payload["tool_name"] != "Read":
+            content = inputs.get("content")
+    response = payload.get("tool_response")
+    if isinstance(response, str) and payload["tool_name"] == "Bash":
+        # A text summary can explain a reminder. It cannot certify a run.
+        response = {"output": response, "text_only": True}
+    return RuleContext(
+        event=event,
+        tool_name=payload["tool_name"],
+        tool_input=inputs,
+        file_content=content if isinstance(content, str) else None,
+        project_dir=project_dir,
+        session_state=session_state,
+        prompt=payload.get("prompt"),
+        subagent_output=payload.get("last_assistant_message") or payload.get("subagent_output"),
+        notification_type=payload.get("notification_type"),
+        compact_source=payload.get("compact_source"),
+        agent_transcript_path=payload.get("agent_transcript_path"),
+        agent_type=payload.get("agent_type"),
+        agent_id=payload.get("agent_id"),
+        agent_platform=platform,
+        tool_use_id=payload.get("tool_use_id"),
+        working_directory=working_directory,
+        tool_response=response if isinstance(response, dict) else None,
+    )

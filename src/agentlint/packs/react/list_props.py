@@ -2,7 +2,7 @@
 
 from tree_sitter import Node
 
-from agentlint.packs.react.list_sources import FUNCTIONS, REORDER, Lists
+from agentlint.core.script import FUNCTIONS, REORDER, ScriptFacts
 from agentlint.utils.syntax import expression
 
 _MAX_LOCAL_CALLS = 16
@@ -23,7 +23,7 @@ def _reorders_only(ref: Node) -> bool:
     )
 
 
-def _isolated_alias(ref: Node, lists: Lists) -> bool:
+def _isolated_alias(ref: Node, lists: ScriptFacts) -> bool:
     """A simple alias used solely to reorder the array cannot remove a row."""
     decl = ref.parent
     if decl.type != "variable_declarator" or decl.child_by_field_name("value") != ref:
@@ -39,11 +39,11 @@ def _isolated_alias(ref: Node, lists: Lists) -> bool:
     )
 
 
-def _stable(source: Node, allowed: set[Node], lists: Lists) -> bool:
+def _stable(source: Node, allowed: set[Node], lists: ScriptFacts) -> bool:
     """Every reference to this binding must be accounted for, including aliases."""
     name = source.text
     binding = lists.scope(source, name)
-    if not binding or binding.type not in FUNCTIONS or (binding, name) in lists.changed:
+    if not binding or binding.type not in FUNCTIONS or lists.changes(binding, name):
         return False
     for ref in lists.identifiers[name]:
         if ref in allowed or lists.scope(ref, name) != binding:
@@ -59,7 +59,7 @@ def _stable(source: Node, allowed: set[Node], lists: Lists) -> bool:
     return True
 
 
-def _spread_prop(spread: Node, prop: bytes, lists: Lists) -> Node | None:
+def _spread_prop(spread: Node, prop: bytes, lists: ScriptFacts) -> Node | None:
     """Only resolve a single-use local const object without overrides or escapes."""
     ref = spread.named_child(0)
     if ref.type != "identifier" or len(lists.identifiers[ref.text]) != 2:
@@ -75,7 +75,7 @@ def _spread_prop(spread: Node, prop: bytes, lists: Lists) -> Node | None:
     return None
 
 
-def _argument(tag: Node, prop: bytes, lists: Lists) -> Node | None:
+def _argument(tag: Node, prop: bytes, lists: ScriptFacts) -> Node | None:
     if tag.type != "jsx_self_closing_element" or tag.named_child_count != 2:
         return None
     attr = tag.named_child(1)
@@ -91,7 +91,7 @@ def _argument(tag: Node, prop: bytes, lists: Lists) -> Node | None:
     return _spread_prop(value, prop, lists) if value.type == "spread_element" else value
 
 
-def local_arguments(target: Node, lists: Lists) -> list[tuple[Node, bytes]]:
+def local_arguments(target: Node, lists: ScriptFacts) -> list[tuple[Node, bytes]]:
     """Resolve all uses or none. A named export or indirect reference can escape."""
     if target.type != "identifier":
         return []

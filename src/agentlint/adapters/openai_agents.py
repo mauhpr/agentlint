@@ -29,11 +29,8 @@ from agentlint.config import load_config
 from agentlint.engine import Engine
 from agentlint.models import (
     AgentEvent,
-    HookEvent,
     NormalizedTool,
-    RuleContext,
     Severity,
-    to_hook_event,
 )
 from agentlint.packs import load_project_rules
 
@@ -100,25 +97,6 @@ class OpenAIAgentsAdapter(AgentAdapter):
     def normalize_tool_name(self, native_tool: str) -> str:
         return _OPENAI_TOOL_MAP.get(native_tool, NormalizedTool.UNKNOWN).value
 
-    def build_rule_context(
-        self,
-        event: AgentEvent,
-        raw_payload: dict[str, Any],
-        project_dir: str,
-        session_state: dict,
-    ) -> RuleContext:
-        tool_input = raw_payload.get("tool_input", raw_payload.get("arguments", {}))
-        return RuleContext(
-            event=to_hook_event(raw_payload.get("event", event)),
-            tool_name=raw_payload.get("tool_name", raw_payload.get("function_name", "")),
-            tool_input=tool_input,
-            project_dir=project_dir,
-            config={},
-            session_state=session_state,
-            prompt=raw_payload.get("prompt"),
-            agent_platform="openai",
-        )
-
     def install_hooks(
         self,
         project_dir: str,
@@ -173,23 +151,15 @@ agent = Agent(name="builder", tools=[run_shell])
 
         Returns a guardrail-compatible result dict.
         """
-        from agentlint.adapters.normalize import canonical_tool_call
-
-        project_dir = project_dir or self.resolve_project_dir()
+        project_dir = os.path.abspath(project_dir or self.resolve_project_dir())
         config = load_config(project_dir)
         rules = load_project_rules(config, project_dir)
-        tool_name, tool_input = canonical_tool_call(self, tool_name, tool_input)
-
-        context = RuleContext(
-            event=HookEvent.PRE_TOOL_USE,
-            tool_name=tool_name,
-            tool_input=tool_input,
-            project_dir=project_dir,
-            file_content=tool_input.get("content") if isinstance(tool_input, dict) else None,
-            config=config.rules,
-            agent_platform="openai",
+        context = self.build_rule_context(
+            AgentEvent.PRE_TOOL_USE,
+            {"tool_name": tool_name, "tool_input": tool_input},
+            project_dir,
+            {},
         )
-
         engine = Engine(config=config, rules=rules)
         result = engine.evaluate(context)
 

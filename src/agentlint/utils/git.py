@@ -42,13 +42,21 @@ def snapshot_counts(before: str | None, after: str) -> tuple[int, int]:
 def ignored_output(project_dir: str, path: str | Path, directories: set[str]) -> bool:
     """Require an ignored, untracked file in a known output folder in this checkout."""
     candidate = Path(path)
+    if ".." in candidate.parts or not directories.intersection(candidate.parts[:-1]):
+        return False
     if candidate.is_absolute():
         try:
             candidate = candidate.relative_to(project_dir)
         except ValueError:
+            # The host can spell a checkout differently to Git (e.g. macOS
+            # /tmp). Match a real ancestor, never follow links inside the repo.
+            try:
+                alias = next(parent for parent in candidate.parents if parent.samefile(project_dir))
+                candidate = candidate.relative_to(alias)
+            except (OSError, StopIteration):
+                return False
+        if not directories.intersection(candidate.parts[:-1]):
             return False
-    if ".." in candidate.parts or not directories.intersection(candidate.parts[:-1]):
-        return False
     path = candidate.as_posix()
     try:
         # check-ignore excludes indexed files. A staged deletion can also

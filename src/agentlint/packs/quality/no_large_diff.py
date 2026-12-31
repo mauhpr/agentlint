@@ -13,7 +13,7 @@ from __future__ import annotations
 import os
 
 from agentlint.config import get_rule_setting
-from agentlint.core.analysis import AnalysisDiagnostic
+from agentlint.core.analysis import AnalysisDiagnostic, Certainty, VerifiedFact
 from agentlint.models import HookEvent, Rule, RuleContext, Severity, Violation
 from agentlint.packs.file_patterns import CODE_EXTENSIONS, exempt_test_file
 from agentlint.utils.git import snapshot_counts
@@ -183,4 +183,17 @@ class NoLargeDiff(Rule):
                 )
             )
 
+        measured = context.diff_counts is not None or isinstance(context.edit_counts, tuple)
+        if measured and not violations:
+            context.analysis.verified.append(
+                VerifiedFact(
+                    self.id,
+                    context.file_path or "",
+                    context.analysis.snapshot,
+                    f"+{added} -{removed} {scope}, within limits of +{max_added} -{max_removed}",
+                )
+            )
+        elif measured:
+            for violation in violations:
+                violation.certainty = Certainty.CONFIRMED
         return violations

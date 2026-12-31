@@ -107,7 +107,7 @@ class A11yHeadingHierarchy(Rule):
         max_h1 = get_rule_setting(context.config, self.id, "max_h1", 1)
         violations: list[Violation] = []
         parser = _Headings()
-        parser.read(content, context.file_path)
+        parser.read(content, context.file_path, context.analysis, self.id)
         for level, ln, count, previous in parser.headings:
             if level == 1 and count > max_h1:
                 violations.append(

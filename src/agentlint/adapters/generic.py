@@ -8,10 +8,9 @@ See docs/agents/generic.md for the input and output shapes.
 from __future__ import annotations
 
 import os
-from typing import Any
 
 from agentlint.adapters.base import AgentAdapter
-from agentlint.models import AgentEvent, NormalizedTool, RuleContext, to_hook_event
+from agentlint.models import AgentEvent, NormalizedTool
 
 
 class GenericAdapter(AgentAdapter):
@@ -53,30 +52,6 @@ class GenericAdapter(AgentAdapter):
             return NormalizedTool(native_tool).value
         except ValueError:
             return NormalizedTool.UNKNOWN.value
-
-    def build_rule_context(
-        self,
-        event: AgentEvent,
-        raw_payload: dict[str, Any],
-        project_dir: str,
-        session_state: dict,
-    ) -> RuleContext:
-        tool_input = raw_payload.get("tool_input", {})
-        return RuleContext(
-            event=to_hook_event(raw_payload.get("event", event)),
-            tool_name=raw_payload.get("tool_name", ""),
-            tool_input=tool_input,
-            project_dir=project_dir,
-            config={},
-            session_state=session_state,
-            prompt=raw_payload.get("prompt"),
-            subagent_output=raw_payload.get("subagent_output"),
-            notification_type=raw_payload.get("notification_type"),
-            agent_transcript_path=raw_payload.get("agent_transcript_path"),
-            agent_type=raw_payload.get("agent_type"),
-            agent_id=raw_payload.get("agent_id"),
-            agent_platform="generic",
-        )
 
     def install_hooks(
         self,

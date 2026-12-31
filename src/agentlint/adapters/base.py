@@ -49,7 +49,6 @@ class AgentAdapter(ABC):
     def normalize_tool_name(self, native_tool: str) -> str:
         """Map a vendor-specific tool name to a normalized identifier."""
 
-    @abstractmethod
     def build_rule_context(
         self,
         event: AgentEvent,
@@ -57,7 +56,29 @@ class AgentAdapter(ABC):
         project_dir: str,
         session_state: dict,
     ) -> RuleContext:
-        """Construct a RuleContext from the agent's native payload."""
+        """Keep the 2.x native name for callers. Engine rules see the canonical call."""
+        from agentlint.adapters.normalize import (
+            activity_payload,
+            hook_context,
+            native_tool_name,
+            tool_directory,
+        )
+
+        payload = activity_payload(self, raw_payload, native_event=event)
+        context = hook_context(
+            self.platform_name,
+            event,
+            payload,
+            project_dir,
+            session_state,
+            tool_directory(payload, project_dir, self.platform_name),
+        )
+        native = native_tool_name(raw_payload)
+        # Keep the host name until preparation. Flat calls can lack a native name.
+        context.rule_tool_name = context.tool_name
+        if native:
+            context.tool_name = native
+        return context
 
     @abstractmethod
     def install_hooks(
@@ -90,11 +111,12 @@ class AgentAdapter(ABC):
         from agentlint.adapters.normalize import activity_payload
         from agentlint.models import to_hook_event
 
+        payload = activity_payload(self, raw_payload, native_event=event, observation_only=True)
         if isinstance(event, str):
             with suppress(ValueError):
                 event = self.translate_event(event)
         observe(
-            activity_payload(self, raw_payload),
+            payload,
             event=to_hook_event(event).value,
             project_dir=project_dir or self.resolve_project_dir(),
             platform=self.platform_name,
